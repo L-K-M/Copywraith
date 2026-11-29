@@ -33,8 +33,11 @@ is run through `contains_sensitive_data`. If it matches, the entry's `sensitive`
 flag is set, and from then on:
 
 - **Previews and full text are masked** before leaving Rust: the UI never
-  receives the full secret. Masking shows the first few characters followed by
-  bullet characters (`mask_sensitive`).
+  receives the full secret. Masking reveals the first and last four characters
+  with one mask character per hidden character, so the value's shape and length
+  stay recognizable (`mask_sensitive`). A value too short to hide at least eight
+  characters is replaced by mask characters alone, because revealing its
+  endpoints would expose most of it.
 - The **server masks** sensitive text in API responses too
   (`mask_sensitive_entry` in `server/src/api.rs`), and drops the HTML/RTF/file
   flavors for sensitive entries so the secret can't leak through an alternate

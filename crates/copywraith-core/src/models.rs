@@ -361,7 +361,8 @@ impl ClipboardEntry {
     /// Returns a short preview of the content for display.
     /// `max_len` is measured in characters, not bytes.
     /// HTML and RTF content is stripped to plain text.
-    /// Sensitive entries show a fixed placeholder.
+    /// Sensitive entries show a mask that reveals the first and last few
+    /// characters and the hidden length (`mask_sensitive`).
     pub fn preview(&self, max_len: usize) -> String {
         if self.sensitive {
             if let Some(plain) = self.best_plain_text() {

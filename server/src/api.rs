@@ -776,7 +776,8 @@ fn get_dek(state: &AppState) -> Option<[u8; 32]> {
 }
 
 /// Mask text payloads on sensitive entries so the server never sends
-/// the full secret over the wire. Shows first 3 characters + bullets.
+/// the full secret over the wire. Shows the first and last four characters
+/// with one mask character per hidden character.
 fn mask_sensitive_entry(
     mut entry: copywraith_core::models::ClipboardEntry,
 ) -> copywraith_core::models::ClipboardEntry {
@@ -914,12 +915,15 @@ mod tests {
         entry.sensitive = true;
 
         let masked = project_list_entry(entry.clone(), false);
-        assert_ne!(masked.text_content.as_deref(), Some(secret.as_str()));
-        assert!(!masked
-            .text_content
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty());
+        // 26 characters: first four + 18 hidden + last four.
+        assert_eq!(
+            masked.text_content.as_deref(),
+            Some("sk-e******************alue")
+        );
+        assert_eq!(
+            masked.flavors.text_plain.as_deref(),
+            Some("sk-e******************alue")
+        );
 
         let full = project_list_entry(entry, true);
         assert_eq!(full.text_content.as_deref(), Some(secret.as_str()));
