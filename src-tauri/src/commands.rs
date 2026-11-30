@@ -1175,9 +1175,12 @@ mod tests {
 
         let projected = project_entry(entry);
 
-        assert!(!projected.preview.contains(&"9".repeat(10)));
+        // The mask reveals the endpoints, hides the middle with one star per
+        // hidden character, and stays bounded by the preview length.
+        let expected = format!("sk-9{}9999", "*".repeat(LIST_PREVIEW_CHARS - 8));
+        assert_eq!(projected.preview, expected);
         let full_text = projected.full_text.expect("a mask is still shown");
-        assert!(!full_text.contains(&"9".repeat(10)));
+        assert_eq!(full_text, expected);
         // A mask is already bounded, so there is nothing more to fetch — the
         // dialog must not call get_entry_text and expect the real value.
         assert!(!projected.full_text_truncated);

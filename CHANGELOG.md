@@ -55,6 +55,10 @@ Earlier history lives in the commit log and any GitHub releases.
   images and files no longer fail after 30 seconds. (#157)
 - Pasting as plain text keeps the copied indentation and trailing newlines.
   (#159)
+- Sensitive entries show a mask that reveals the first and last four
+  characters and one mask character per hidden character, so the value's
+  length stays recognizable. Values too short to hide at least eight
+  characters show mask characters alone.
 
 ### Fixed
 
