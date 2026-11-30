@@ -423,8 +423,7 @@ const SENSITIVE_MIN_HIDDEN_CHARS: usize = 8;
 /// budget is truncated, so the length indication is exact only up to the bound.
 pub fn mask_sensitive(text: &str, max_len: usize) -> String {
     let trimmed = text.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let len = chars.len();
+    let len = trimmed.chars().count();
 
     if len == 0 {
         return "[Sensitive]".to_string();
@@ -438,8 +437,13 @@ pub fn mask_sensitive(text: &str, max_len: usize) -> String {
         return "*".repeat(len.min(max_len));
     }
 
-    let prefix: String = chars[..SENSITIVE_REVEAL_CHARS].iter().collect();
-    let suffix: String = chars[len - SENSITIVE_REVEAL_CHARS..].iter().collect();
+    // Only the endpoints and the length are needed, so the value is never
+    // collected into a full `Vec`: a large secret would otherwise allocate one
+    // `char` per input character to build a mask bounded by `max_len`.
+    let prefix: String = trimmed.chars().take(SENSITIVE_REVEAL_CHARS).collect();
+    let mut suffix: Vec<char> = trimmed.chars().rev().take(SENSITIVE_REVEAL_CHARS).collect();
+    suffix.reverse();
+    let suffix: String = suffix.into_iter().collect();
     let stars = "*".repeat(hidden.min(star_budget));
     format!("{prefix}{stars}{suffix}")
 }
