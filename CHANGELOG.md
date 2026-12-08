@@ -79,6 +79,10 @@ Earlier history lives in the commit log and any GitHub releases.
   it automatically. Missing Android Rust targets are added with rustup, and
   `scripts/android-dev-bootstrap.sh` installs all four instead of only
   aarch64.
+- `scripts/build.sh --install` for Android names the attached devices when it
+  cannot choose one: several ready devices or an unknown `ANDROID_SERIAL` are
+  listed with their models, and the command to rerun with `ANDROID_SERIAL` is
+  printed.
 - Server setup and password change reject passwords that cannot be sent in
   an HTTP header (non-ASCII, or a leading or trailing space), which
   previously locked every client out. (#152)

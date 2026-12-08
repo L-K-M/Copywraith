@@ -27,7 +27,8 @@
 #
 # --install semantics per target:
 #   desktop    .deb -> sudo apt install; otherwise AppImage -> ~/Applications
-#   android    adb install -r (a device or emulator must be connected)
+#   android    adb install -r on the one ready device or emulator (several
+#              attached are listed, and ANDROID_SERIAL picks one)
 #   server     cargo install --path server --force (lands in ~/.cargo/bin)
 #   docker     docker compose up -d --build (local stack redeploy)
 #   frontend, server-ui  nothing to install (reported, not an error)
@@ -529,20 +530,59 @@ build_android() {
   BUILT+=("android -> dist/android ($(ls "$DIST/android" | tr '\n' ' '))")
 }
 
+# Prints adb's device listing under a heading, so a failed choice names the
+# devices instead of leaving the reader to run adb by hand.
+report_devices() {
+  local listing="$1" heading="$2"
+  [ -n "$listing" ] || return 0
+  say "$heading" >&2
+  printf '%s\n' "$listing" | sed 's/^/   /' >&2
+}
+
 install_android() {
   step "install: APK -> connected device"
   local adb="${ANDROID_HOME:-}/platform-tools/adb"
   [ -x "$adb" ] || adb=$(command -v adb 2>/dev/null || true)
   [ -n "$adb" ] || { FAILED+=("install android: adb not found"); return 1; }
-  if ! "$adb" devices | grep -q "device$"; then
+  # Enumerate devices ourselves: adb reports only that there are several,
+  # without naming them. A failing adb keeps its own message and is not
+  # reported as "no device".
+  local listing ready_serials ready_count serial
+  if ! listing="$("$adb" devices -l | sed -e '1d' -e '/^[[:space:]]*$/d')"; then
+    FAILED+=("install android: adb devices failed")
+    return 1
+  fi
+  ready_serials="$(printf '%s\n' "$listing" | awk '$2 == "device" { print $1 }')"
+  ready_count="$(printf '%s\n' "$ready_serials" | awk 'NF { n++ } END { print n + 0 }')"
+  if [ -n "${ANDROID_SERIAL:-}" ]; then
+    if ! printf '%s\n' "$ready_serials" | grep -qxF -- "$ANDROID_SERIAL"; then
+      err "install android: ANDROID_SERIAL=$ANDROID_SERIAL is not an attached, authorized device or emulator"
+      report_devices "$listing" 'adb devices -l reports:'
+      FAILED+=("install android: ANDROID_SERIAL is not ready")
+      return 1
+    fi
+    serial="$ANDROID_SERIAL"
+  elif [ "$ready_count" -eq 0 ]; then
+    err "install android: no device or emulator is ready"
+    report_devices "$listing" 'Attached but not ready:'
     FAILED+=("install android: no device/emulator connected")
     return 1
+  elif [ "$ready_count" -gt 1 ]; then
+    err "install android: more than one device or emulator is attached:"
+    report_devices "$listing" 'adb devices -l reports:'
+    say "   Set ANDROID_SERIAL to choose one, for example:" >&2
+    say "   ANDROID_SERIAL=$(printf '%s\n' "$ready_serials" | awk 'NR == 1') scripts/build.sh --install" >&2
+    FAILED+=("install android: several devices are attached")
+    return 1
+  else
+    serial="$ready_serials"
   fi
   local apk
   apk=$(ls -t "$DIST"/android/*.apk 2>/dev/null | head -n1)
   [ -n "$apk" ] || { FAILED+=("install android: no APK in dist/android"); return 1; }
-  "$adb" install -r "$apk" \
-    && INSTALLED+=("android -> $(basename "$apk") via adb") \
+  note "adb -s $serial install -r $(basename "$apk")"
+  "$adb" -s "$serial" install -r "$apk" \
+    && INSTALLED+=("android -> $(basename "$apk") via adb on $serial") \
     || FAILED+=("install android: adb install failed")
 }
 
