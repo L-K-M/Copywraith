@@ -184,36 +184,17 @@ impl ClipboardFlavors {
             }
         }
 
-        let has_plain = self.text_plain.is_some();
-        let has_html = self.text_html.is_some();
-        let has_rtf = self.text_rtf.is_some();
-        let has_files = self.file_list.is_some();
-
-        // Keep legacy hash behavior for single-flavor entries so migration remains
-        // stable with existing content_hash values.
-        if blob_hash.is_none() {
-            match content_type {
-                ContentType::Text if has_plain && !has_html && !has_rtf && !has_files => {
-                    if let Some(text) = self.text_plain.as_deref() {
-                        return crate::content::hash_text(text);
-                    }
-                }
-                ContentType::Html if !has_plain && has_html && !has_rtf && !has_files => {
-                    if let Some(html) = self.text_html.as_deref() {
-                        return crate::content::hash_text(html);
-                    }
-                }
-                ContentType::Rtf if !has_plain && !has_html && has_rtf && !has_files => {
-                    if let Some(rtf) = self.text_rtf.as_deref() {
-                        return crate::content::hash_text(rtf);
-                    }
-                }
-                ContentType::File if !has_plain && !has_html && !has_rtf && has_files => {
-                    if let Some(file_list) = self.file_list.as_ref() {
-                        return crate::content::hash_text(&file_list.join("\n"));
-                    }
-                }
-                _ => {}
+        // Preserve the existing plain-text identity. Markup and file lists
+        // need their type and field boundaries, even with only one flavor:
+        // copying a path as text must not replace a copied file.
+        if content_type == ContentType::Text
+            && blob_hash.is_none()
+            && self.text_html.is_none()
+            && self.text_rtf.is_none()
+            && self.file_list.is_none()
+        {
+            if let Some(text) = self.text_plain.as_deref() {
+                return crate::content::hash_text(text);
             }
         }
 
@@ -406,6 +387,44 @@ mod tests {
             ..Default::default()
         };
         assert!(flavors.contains_sensitive_data());
+    }
+
+    #[test]
+    fn file_lists_and_text_with_the_same_spelling_remain_distinct() {
+        let text = ClipboardFlavors {
+            text_plain: Some("/tmp/alpha\n/tmp/beta".into()),
+            ..ClipboardFlavors::default()
+        };
+        let files = ClipboardFlavors {
+            file_list: Some(vec!["/tmp/alpha".into(), "/tmp/beta".into()]),
+            ..ClipboardFlavors::default()
+        };
+        let single = ClipboardFlavors {
+            file_list: text.text_plain.clone().map(|name| vec![name]),
+            ..ClipboardFlavors::default()
+        };
+        let identity = files.payload_hash(ContentType::File, None);
+        assert_ne!(identity, text.payload_hash(ContentType::Text, None));
+        assert_ne!(identity, single.payload_hash(ContentType::File, None));
+        assert_eq!(
+            identity,
+            files.clone().payload_hash(ContentType::File, None)
+        );
+    }
+
+    #[test]
+    fn markup_and_its_plain_source_are_distinct_entries() {
+        for (kind, source) in [
+            (ContentType::Html, "<b>bold</b>"),
+            (ContentType::Rtf, r"{\rtf1 bold}"),
+        ] {
+            let rich = ClipboardFlavors::from_legacy(kind, Some(source));
+            let text = ClipboardFlavors::from_legacy(ContentType::Text, Some(source));
+            assert_ne!(
+                rich.payload_hash(kind, None),
+                text.payload_hash(ContentType::Text, None)
+            );
+        }
     }
 
     #[test]
