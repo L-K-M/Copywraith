@@ -65,6 +65,8 @@ Earlier history lives in the commit log and any GitHub releases.
 
 ### Fixed
 
+- The AppImage starts on distributions with a recent Mesa, such as Fedora 45.
+  An old Wayland library inside it left the window empty there.
 - On an Android phone in dark mode the status bar clock and battery, and
   the navigation buttons, were drawn white on Copywraith's white window
   and could not be seen. They are now dark (the navigation buttons from
