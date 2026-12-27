@@ -273,6 +273,7 @@ jobs:
           name: linux-bundles
           path: |
             target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 7
@@ -311,10 +312,10 @@ jobs:
             test -s /ui/dist/Third-Party-Notices.txt
           '
 
-  # Repack the same .deb as a Flatpak bundle — identical files under /app,
-  # so this exercises the packaging path without a second toolchain build.
+  # Install the .rpm in clean containers and repack the .deb as a Flatpak
+  # bundle: identical files under /app, without a second toolchain build.
   linux-flatpak:
-    name: Linux Flatpak bundle
+    name: Linux rpm check and Flatpak
     needs: linux-bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -326,6 +327,9 @@ jobs:
         with:
           name: linux-bundles
           path: dist/flatpak-deb/
+
+      - name: Install the .rpm on Fedora and openSUSE
+        run: scripts/test-rpm.sh dist/flatpak-deb/rpm/*.rpm
 
       - name: Install Flatpak tooling
         run: |

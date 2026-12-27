@@ -6,6 +6,9 @@ Earlier history lives in the commit log and any GitHub releases.
 
 ### Added
 
+- The Flatpak carries its description and version, so software centers and
+  `flatpak list` show them. Releases wait for the Flatpak and check the `.rpm`
+  on Fedora and openSUSE before they go out.
 - Pause clipboard capture for 5 minutes, 1 hour or until resumed from the
   status bar. A restart always resumes capture. (#161)
 - Popup keyboard shortcuts: Mod+1 to Mod+9 paste a row, Mod+S stars,
