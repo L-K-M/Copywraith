@@ -53,7 +53,8 @@ pub fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
 /// Tell the user the content is on the clipboard and they should paste manually.
 fn notify_manual_paste(app: &tauri::AppHandle) {
     // The popup is already hidden. Deliver native guidance without focusing it.
-    if let Err(error) = notifications::manual_paste() {
+    let flatpak_id = flatpak_id();
+    if let Err(error) = notifications::manual_paste(flatpak_id.as_deref()) {
         log::warn!("Native paste notification failed: {error}");
         if which("notify-send").is_some() {
             let _ = Command::new("notify-send")
@@ -61,7 +62,7 @@ fn notify_manual_paste(app: &tauri::AppHandle) {
                     "--app-name=Copywraith",
                     "--icon=copywraith",
                     "Copied to clipboard",
-                    notifications::guidance(),
+                    notifications::guidance(flatpak_id.as_deref()),
                 ])
                 .spawn();
         }

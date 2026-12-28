@@ -334,7 +334,8 @@ jobs:
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder elfutils
+          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder elfutils \
+            xvfb xauth xdotool dbus
           # Ubuntu 24.04 denies the unprivileged user namespaces bubblewrap
           # (flatpak's sandbox helper) builds in.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true   # absent on kernels without the knob
@@ -347,6 +348,10 @@ jobs:
           [ "${#DEBS[@]}" -eq 1 ] || { echo "::error::expected exactly one .deb in linux-bundles artifact, got ${#DEBS[@]}:" >&2; printf '%s\n' "${DEBS[@]}" >&2; exit 1; }
           DEB="${DEBS[0]}"
           ./scripts/build-flatpak.sh "$DEB"
+
+      # Copywraith starts without a window; --toggle opens it.
+      - name: Start the Flatpak
+        run: scripts/test-flatpak.sh dist/*.flatpak ch.lkmc.copywraith --toggle
 
       - name: Checksum and upload Flatpak bundle
         run: |

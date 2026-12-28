@@ -10,19 +10,19 @@ const SERVER_DEFAULT_EXPIRY: i32 = -1;
 const NEW_NOTIFICATION: u32 = 0;
 
 /// What to do now. A Flatpak cannot use ydotool, so there it is no advice.
-pub(super) fn guidance() -> &'static str {
-    if super::flatpak_id().is_some() {
+pub(super) fn guidance(flatpak_id: Option<&str>) -> &'static str {
+    if flatpak_id.is_some() {
         "Press Ctrl+V to paste."
     } else {
         "Press Ctrl+V to paste. Install ydotool for automatic paste."
     }
 }
 
-pub(super) fn manual_paste() -> Result<(), String> {
+pub(super) fn manual_paste(flatpak_id: Option<&str>) -> Result<(), String> {
     let connection = Connection::new_session().map_err(|e| e.to_string())?;
     let proxy = connection.with_proxy(SERVICE, PATH, TIMEOUT);
     // A Flatpak's icon is installed under its app ID.
-    let icon = super::flatpak_id().unwrap_or_else(|| "copywraith".to_string());
+    let icon = flatpak_id.unwrap_or("copywraith");
     // Empty actions cannot activate our window; the target keeps keyboard focus.
     let hints: HashMap<String, dbus::arg::Variant<Box<dyn dbus::arg::RefArg>>> = HashMap::new();
     let (_id,): (u32,) = proxy
@@ -34,7 +34,7 @@ pub(super) fn manual_paste() -> Result<(), String> {
                 NEW_NOTIFICATION,
                 icon,
                 "Copied to clipboard",
-                guidance(),
+                guidance(flatpak_id),
                 Vec::<String>::new(),
                 hints,
                 SERVER_DEFAULT_EXPIRY,
@@ -50,6 +50,15 @@ mod tests {
     use dbus::channel::{MatchingReceiver, Sender};
     use dbus::message::MatchRule;
     use std::sync::mpsc;
+
+    #[test]
+    fn guidance_suggests_ydotool_only_where_it_can_run() {
+        assert!(guidance(None).contains("ydotool"));
+        assert_eq!(
+            guidance(Some("ch.lkmc.copywraith")),
+            "Press Ctrl+V to paste."
+        );
+    }
 
     #[test]
     #[ignore = "requires isolated dbus-run-session"]
@@ -86,7 +95,7 @@ mod tests {
             }
         });
         ready_rx.recv().unwrap();
-        manual_paste().unwrap();
+        manual_paste(None).unwrap();
         let received = called_rx.recv_timeout(Duration::from_secs(4));
         daemon.join().unwrap();
         received.expect("guidance must reach the native notification daemon");
