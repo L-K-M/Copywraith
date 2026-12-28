@@ -184,13 +184,20 @@ jobs:
           XDG_CONFIG_HOME="$config" COPYWRAITH_TEST_GSETTINGS=1 \
             dbus-run-session -- cargo test -p copywraith-tauri gnome_keybinding_round_trip
 
-  # Exercise release-only setup actions before a tag can depend on them.
-  android-tooling:
-    name: Android SDK tooling
+  # The release builds the APK for four processors. One is enough to catch what
+  # a new Android Gradle plugin or Tauri version breaks before a tag does.
+  android-apk:
+    name: Android APK (arm64)
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
 
       - uses: actions/setup-java@v6.3.0
         with:
@@ -199,11 +206,46 @@ jobs:
 
       - uses: android-actions/setup-android@v4
 
+      # scripts/android_notices.py needs Python 3.11+ (tomllib); ubuntu-22.04 has 3.10.
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Install release NDK
         run: bash scripts/install-android-ndk.sh
 
-      - name: Verify release NDK installation
-        run: '"$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version'
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-apk
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project
+        run: npm run tauri -- android init --ci --skip-targets-install
+
+      - name: Add the Android notices plugin
+        run: bash scripts/add-android-notices.sh
+
+      - name: Build Android APK
+        run: npm run tauri -- android build --ci --apk --target aarch64
+
+      # The same checks as in the release workflow.
+      - name: Check third-party notices in the APK
+        run: |
+          apks=(src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)
+          python3 -I scripts/android_notices.py check "${apks[0]}" --config licenses/android/android-notices.toml \
+            --text-entry assets/licenses/Third-Party-Notices.txt
+          python3 -I scripts/android_notices.py scan "${apks[0]}" --config licenses/android/android-notices.toml \
+            --fetch-from https://dl.google.com/dl/android/maven2 \
+            --fetch-from https://repo.maven.apache.org/maven2
 
   # The Ubuntu/Linux desktop bundle is what the release workflow ships, so build
   # it here too — packaging breakage (a renamed binary, a missing icon, an
