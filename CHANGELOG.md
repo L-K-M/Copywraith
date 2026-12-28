@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The Android app builds again with version 9 of the Android build tools and
+  keeps its list of open-source licenses. Because of these errors 0.4.0 was
+  tagged but never published, so this release contains all of its changes.
+
 ## 0.4.0 - 2026-12-28
 
 ### Added
