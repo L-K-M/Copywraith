@@ -14,8 +14,10 @@ mod popup;
 pub mod shortcuts;
 mod ydotool;
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -51,7 +53,8 @@ pub fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
 /// Tell the user the content is on the clipboard and they should paste manually.
 fn notify_manual_paste(app: &tauri::AppHandle) {
     // The popup is already hidden. Deliver native guidance without focusing it.
-    if let Err(error) = notifications::manual_paste() {
+    let flatpak_id = flatpak_id();
+    if let Err(error) = notifications::manual_paste(flatpak_id.as_deref()) {
         log::warn!("Native paste notification failed: {error}");
         if which("notify-send").is_some() {
             let _ = Command::new("notify-send")
@@ -59,7 +62,7 @@ fn notify_manual_paste(app: &tauri::AppHandle) {
                     "--app-name=Copywraith",
                     "--icon=copywraith",
                     "Copied to clipboard",
-                    "Press Ctrl+V to paste. Install ydotool for automatic paste.",
+                    notifications::guidance(flatpak_id.as_deref()),
                 ])
                 .spawn();
         }
@@ -74,11 +77,75 @@ fn notify_manual_paste(app: &tauri::AppHandle) {
 }
 
 /// Resolve an executable on `PATH`, returning its full path.
-fn which(program: &str) -> Option<std::path::PathBuf> {
+fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
+}
+
+// ---------------------------------------------------------------------------
+// Packaging
+// ---------------------------------------------------------------------------
+
+/// The app ID when running as a Flatpak.
+fn flatpak_id() -> Option<String> {
+    // Every Flatpak sandbox has this file. The variable alone could be inherited.
+    if !Path::new("/.flatpak-info").exists() {
+        return None;
+    }
+    std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty())
+}
+
+/// The command, word by word, with which the desktop starts (or wakes) this
+/// copy of Copywraith.
+fn launch_words() -> std::io::Result<Vec<String>> {
+    launch_words_for(
+        flatpak_id(),
+        std::env::var_os("APPIMAGE").filter(|path| !path.is_empty()),
+        std::env::current_exe,
+    )
+}
+
+fn launch_words_for(
+    flatpak_id: Option<String>,
+    appimage: Option<OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> std::io::Result<Vec<String>> {
+    if let Some(id) = flatpak_id {
+        // Paths inside the sandbox mean nothing to the desktop.
+        return Ok(vec!["flatpak".into(), "run".into(), id]);
+    }
+    // Inside an AppImage `current_exe` points into a temporary mount that
+    // disappears on exit, so the AppImage path itself is the durable one.
+    let program = match appimage {
+        Some(path) => PathBuf::from(path),
+        None => current_exe()?,
+    };
+    Ok(vec![program.to_string_lossy().into_owned()])
+}
+
+/// The runtime directory, or the part of it that is not private. Flatpak gives
+/// every start its own runtime directory and shares only one folder of it with
+/// the app's other starts and with the desktop.
+fn shared_runtime_dir(runtime_dir: PathBuf, flatpak_id: Option<&str>) -> PathBuf {
+    match flatpak_id {
+        Some(id) => runtime_dir.join("app").join(id),
+        None => runtime_dir,
+    }
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// The folder for the tray icon's image when the default one will not do. The
+/// desktop reads the image itself, so it cannot be in a Flatpak's private part.
+pub fn tray_icon_dir() -> Option<PathBuf> {
+    flatpak_id().map(|id| shared_runtime_dir(runtime_dir(), Some(&id)).join("tray-icon"))
 }
 
 // ---------------------------------------------------------------------------
@@ -91,14 +158,13 @@ fn which(program: &str) -> Option<std::path::PathBuf> {
 // app: bind a shortcut to `copywraith --toggle` and the second launch forwards
 // `--toggle` to the instance already in the tray.
 
-fn single_instance_socket_path() -> std::path::PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(std::env::temp_dir);
+fn single_instance_socket_path() -> PathBuf {
+    socket_path(runtime_dir(), flatpak_id().as_deref(), current_uid())
+}
+
+fn socket_path(runtime_dir: PathBuf, flatpak_id: Option<&str>, uid: u32) -> PathBuf {
     // Scope by uid so multiple users on one machine don't collide in /tmp.
-    let uid = current_uid();
-    dir.join(format!("copywraith-{uid}.sock"))
+    shared_runtime_dir(runtime_dir, flatpak_id).join(format!("copywraith-{uid}.sock"))
 }
 
 // Avoid pulling in the `libc` crate just for getuid(); link it directly.
@@ -184,17 +250,17 @@ where
 
 const AUTOSTART_FILE: &str = "copywraith.desktop";
 
-fn autostart_dir() -> Option<std::path::PathBuf> {
+/// In a Flatpak `XDG_CONFIG_HOME` is private to the app, except for this
+/// directory: the manifest's `xdg-config/autostart` maps it to the desktop's.
+fn autostart_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".config"))
-        })?;
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
     Some(base.join("autostart"))
 }
 
-fn autostart_path() -> Option<std::path::PathBuf> {
+fn autostart_path() -> Option<PathBuf> {
     autostart_dir().map(|dir| dir.join(AUTOSTART_FILE))
 }
 
@@ -220,19 +286,106 @@ pub fn autostart_set_enabled(enabled: bool) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("invalid autostart path"))?;
     std::fs::create_dir_all(dir)?;
 
-    let exe = std::env::current_exe()?;
-    let exe = exe.to_string_lossy();
-    let desktop = format!(
+    let icon = flatpak_id().unwrap_or_else(|| "copywraith".to_string());
+    std::fs::write(&path, autostart_entry(&launch_words()?, &icon))?;
+    Ok(())
+}
+
+fn autostart_entry(launch_words: &[String], icon: &str) -> String {
+    let exec: Vec<String> = launch_words.iter().map(|word| exec_quote(word)).collect();
+    format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Copywraith\n\
          Comment=Local-first clipboard manager\n\
-         Exec={exe}\n\
-         Icon=copywraith\n\
+         Exec={}\n\
+         Icon={icon}\n\
          Terminal=false\n\
          Categories=Utility;\n\
-         X-GNOME-Autostart-enabled=true\n"
-    );
-    std::fs::write(&path, desktop)?;
-    Ok(())
+         X-GNOME-Autostart-enabled=true\n",
+        exec.join(" ")
+    )
+}
+
+/// Quote one word of a desktop entry's `Exec` line. `%` starts a field code
+/// there, and the file format takes one of two backslashes for itself.
+fn exec_quote(word: &str) -> String {
+    let word = word.replace('%', "%%");
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@+=,%".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word;
+    }
+    let mut quoted = String::from('"');
+    for c in word.chars() {
+        match c {
+            '"' | '`' | '$' => quoted.push_str(r"\\"),
+            '\\' => quoted.push_str(r"\\\"),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APP_ID: &str = "ch.lkmc.copywraith";
+
+    fn words(flatpak_id: Option<&str>, appimage: Option<&str>) -> Vec<String> {
+        launch_words_for(
+            flatpak_id.map(str::to_string),
+            appimage.map(OsString::from),
+            || Ok(PathBuf::from("/tmp/.mount_CopyXY/usr/bin/copywraith")),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_flatpak_is_started_by_its_id_and_an_appimage_by_its_file() {
+        assert_eq!(words(Some(APP_ID), None), ["flatpak", "run", APP_ID]);
+        assert_eq!(
+            words(None, Some("/home/me/My Apps/Copywraith.AppImage")),
+            ["/home/me/My Apps/Copywraith.AppImage"]
+        );
+        assert_eq!(words(None, None), ["/tmp/.mount_CopyXY/usr/bin/copywraith"]);
+    }
+
+    #[test]
+    fn every_start_of_a_flatpak_finds_the_same_socket() {
+        let runtime = || PathBuf::from("/run/user/1000");
+        assert_eq!(
+            socket_path(runtime(), Some(APP_ID), 1000),
+            Path::new("/run/user/1000/app/ch.lkmc.copywraith/copywraith-1000.sock")
+        );
+        assert_eq!(
+            socket_path(runtime(), None, 1000),
+            Path::new("/run/user/1000/copywraith-1000.sock")
+        );
+    }
+
+    #[test]
+    fn the_autostart_entry_names_a_command_the_desktop_can_run() {
+        let exec = |words: &[String]| {
+            autostart_entry(words, "copywraith")
+                .lines()
+                .find_map(|line| line.strip_prefix("Exec=").map(str::to_string))
+                .unwrap()
+        };
+        assert_eq!(
+            exec(&words(Some(APP_ID), None)),
+            "flatpak run ch.lkmc.copywraith"
+        );
+        assert_eq!(
+            exec(&["/usr/bin/copywraith".to_string()]),
+            "/usr/bin/copywraith"
+        );
+        assert_eq!(
+            exec(&words(None, Some("/home/me/My Apps/100% Copy.AppImage"))),
+            "\"/home/me/My Apps/100%% Copy.AppImage\""
+        );
+        assert_eq!(exec_quote(r#"/a "b" $c \d"#), r#""/a \\"b\\" \\$c \\\\d""#);
+    }
 }

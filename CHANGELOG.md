@@ -6,6 +6,9 @@ Earlier history lives in the commit log and any GitHub releases.
 
 ### Added
 
+- A Flatpak for Linux, next to the `.deb`, the `.rpm` and the AppImage. The
+  README lists what it cannot do. Every release now installs the `.rpm` on
+  Fedora and openSUSE before it goes out.
 - Pause clipboard capture for 5 minutes, 1 hour or until resumed from the
   status bar. A restart always resumes capture. (#161)
 - Popup keyboard shortcuts: Mod+1 to Mod+9 paste a row, Mod+S stars,
@@ -62,6 +65,10 @@ Earlier history lives in the commit log and any GitHub releases.
 
 ### Fixed
 
+- The AppImage starts on distributions with a recent Mesa, such as Fedora 45.
+  An old Wayland library inside it left the window empty there.
+- "Start at login" works in the AppImage. The saved entry pointed to a
+  temporary folder that is gone after a restart.
 - On an Android phone in dark mode the status bar clock and battery, and
   the navigation buttons, were drawn white on Copywraith's white window
   and could not be seen. They are now dark (the navigation buttons from

@@ -192,7 +192,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v6.2.0
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: 17
@@ -273,6 +273,7 @@ jobs:
           name: linux-bundles
           path: |
             target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 7
@@ -311,10 +312,10 @@ jobs:
             test -s /ui/dist/Third-Party-Notices.txt
           '
 
-  # Repack the same .deb as a Flatpak bundle — identical files under /app,
-  # so this exercises the packaging path without a second toolchain build.
+  # Install the .rpm in clean containers and repack the .deb as a Flatpak
+  # bundle: identical files under /app, without a second toolchain build.
   linux-flatpak:
-    name: Linux Flatpak bundle
+    name: Linux rpm check and Flatpak
     needs: linux-bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -327,10 +328,14 @@ jobs:
           name: linux-bundles
           path: dist/flatpak-deb/
 
+      - name: Install the .rpm on Fedora and openSUSE
+        run: scripts/test-rpm.sh dist/flatpak-deb/rpm/*.rpm
+
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder elfutils
+          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder elfutils \
+            xvfb xauth xdotool dbus
           # Ubuntu 24.04 denies the unprivileged user namespaces bubblewrap
           # (flatpak's sandbox helper) builds in.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true   # absent on kernels without the knob
@@ -343,6 +348,10 @@ jobs:
           [ "${#DEBS[@]}" -eq 1 ] || { echo "::error::expected exactly one .deb in linux-bundles artifact, got ${#DEBS[@]}:" >&2; printf '%s\n' "${DEBS[@]}" >&2; exit 1; }
           DEB="${DEBS[0]}"
           ./scripts/build-flatpak.sh "$DEB"
+
+      # Copywraith starts without a window; --toggle opens it.
+      - name: Start the Flatpak
+        run: scripts/test-flatpak.sh dist/*.flatpak ch.lkmc.copywraith --toggle
 
       - name: Checksum and upload Flatpak bundle
         run: |

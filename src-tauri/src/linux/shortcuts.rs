@@ -566,16 +566,11 @@ fn next_free_path(paths: &[String]) -> String {
         .expect("an unused custom keybinding slot always exists")
 }
 
-/// The absolute command that starts (or wakes) Copywraith.
-///
-/// Inside an AppImage `current_exe` points into a temporary mount that
-/// disappears on exit, so the AppImage path itself is the durable one.
+/// The command line that starts (or wakes) Copywraith.
 fn launch_command() -> Result<String, String> {
-    let exe = match std::env::var_os("APPIMAGE") {
-        Some(appimage) if !appimage.is_empty() => std::path::PathBuf::from(appimage),
-        _ => std::env::current_exe().map_err(|e| format!("cannot resolve our own path: {e}"))?,
-    };
-    Ok(shell_quote(&exe.to_string_lossy()))
+    let words = super::launch_words().map_err(|e| format!("cannot resolve our own path: {e}"))?;
+    let quoted: Vec<String> = words.iter().map(|word| shell_quote(word)).collect();
+    Ok(quoted.join(" "))
 }
 
 // ---------------------------------------------------------------------------

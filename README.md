@@ -22,6 +22,18 @@ It has three main pieces:
 
 Do not expose the Copywraith server directly to the Internet. It is intended for a trusted local network or secure VPN such as Tailscale or Netbird. The server is single-user and password-protected, but it does not implement rate limiting or brute-force protection.
 
+## Install on Linux
+
+The [latest release](https://github.com/L-K-M/Copywraith/releases/latest) has x86_64 packages:
+
+- Debian, Ubuntu: `sudo apt install ./Copywraith_<version>_amd64.deb`
+- Fedora: `sudo dnf install ./Copywraith-<version>-1.x86_64.rpm`
+- openSUSE: `sudo zypper install --allow-unsigned-rpm ./Copywraith-<version>-1.x86_64.rpm`
+- Flatpak: `flatpak install ./Copywraith-<version>-linux.flatpak`. It uses the GNOME runtime from [Flathub](https://flathub.org/setup). It cannot use `ydotool`, so you paste with Ctrl+V. On GNOME with Wayland it cannot register the keyboard shortcuts either: bind the commands that Settings shows.
+- AppImage: make the file executable and run it.
+
+The pages for [GNOME](README.ubuntu.md) and [KDE](README.kde.md) describe shortcuts and automatic paste.
+
 ## Quick Start
 
 Install shared frontend dependencies from the repository root:

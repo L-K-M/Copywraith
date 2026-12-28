@@ -18,7 +18,108 @@ finish-args:
   - --share=network
   # Tray icon via StatusNotifier.
   - --talk-name=org.kde.StatusNotifierWatcher
+  # "Copied to clipboard. Press Ctrl+V to paste."
+  - --talk-name=org.freedesktop.Notifications
+  # Shortcuts on KDE, which the user assigns in System Settings. GNOME's cannot
+  # be reached from a sandbox; Settings shows the commands to bind instead.
+  - --talk-name=org.kde.kglobalaccel
+  # "Start at login" writes an entry for the desktop.
+  - --filesystem=xdg-config/autostart:create
 modules:
+  # The tray library. Copywraith loads it when it starts, and the runtime does
+  # not have it. The recipe follows Flathub's shared-modules.
+  - name: intltool
+    cleanup:
+      - "*"
+    sources:
+      - type: archive
+        url: https://launchpad.net/intltool/trunk/0.51.0/+download/intltool-0.51.0.tar.gz
+        mirror-urls:
+          - https://gstreamer.freedesktop.org/src/mirror/intltool-0.51.0.tar.gz
+        sha256: 67c74d94196b153b774ab9f89b2fa6c6ba79352407037c8c14d5aeb334e959cd
+      # Perl 5.26 and later reject an unescaped brace.
+      - type: shell
+        commands:
+          - sed -i 's:\\\${:\\\$\\{:' intltool-update.in
+  - name: libdbusmenu
+    build-options:
+      cflags: -Wno-error
+      env:
+        # configure only defines these two when it builds the tests.
+        HAVE_VALGRIND_TRUE: "#"
+        HAVE_VALGRIND_FALSE: ""
+    config-opts:
+      - --with-gtk=3
+      - --disable-dumper
+      - --disable-static
+      - --disable-tests
+      - --disable-gtk-doc
+      - --disable-vala
+      - --enable-introspection=no
+    cleanup:
+      - "*.la"
+      - /include
+      - /lib/pkgconfig
+      - /libexec
+      - /share/doc
+      - /share/gtk-doc
+      - /share/libdbusmenu
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libdbusmenu COPYING*
+    sources:
+      - type: archive
+        url: https://launchpad.net/libdbusmenu/16.04/16.04.0/+download/libdbusmenu-16.04.0.tar.gz
+        mirror-urls:
+          - https://ftp.fr.openbsd.org/pub/OpenBSD/distfiles/libdbusmenu-16.04.0.tar.gz
+        sha256: b9cc4a2acd74509435892823607d966d424bd9ad5d0b00938f27240a1bfa878a
+  - name: ayatana-ido
+    buildsystem: cmake-ninja
+    config-opts: &ayatana
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_INSTALL_LIBDIR=lib
+      - -DENABLE_TESTS=OFF
+    cleanup: &headers
+      - /include
+      - /lib/girepository-1.0
+      - /lib/pkgconfig
+      - /libexec
+      - /share/gir-1.0
+      - /share/vala
+    post-install:
+      - install -Dm644 -t /app/share/licenses/ayatana-ido COPYING*
+    sources:
+      - type: git
+        url: https://github.com/AyatanaIndicators/ayatana-ido.git
+        tag: 0.10.4
+        commit: f968079b09e2310fefc3fc307359025f1c74b3eb
+  - name: libayatana-indicator
+    buildsystem: cmake-ninja
+    config-opts: *ayatana
+    cleanup: *headers
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libayatana-indicator COPYING*
+    sources:
+      - type: git
+        url: https://github.com/AyatanaIndicators/libayatana-indicator.git
+        tag: 0.9.5
+        commit: 0db7877be8c61953b50540183d5932ab159181f1
+  - name: libayatana-appindicator
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_INSTALL_LIBDIR=lib
+      - -DENABLE_TESTS=OFF
+      - -DENABLE_BINDINGS_MONO=NO
+      - -DENABLE_BINDINGS_VALA=NO
+      - -DENABLE_GTKDOC=NO
+    cleanup: *headers
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libayatana-appindicator COPYING*
+    sources:
+      - type: git
+        url: https://github.com/AyatanaIndicators/libayatana-appindicator.git
+        tag: 0.6.1
+        commit: 836356daa20c833cbc051c77c6b4f97c94de5e61
   - name: copywraith
     buildsystem: simple
     sources:

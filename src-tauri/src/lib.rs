@@ -852,6 +852,9 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);
     }
+    if let Some(dir) = linux::tray_icon_dir() {
+        tray = tray.temp_dir_path(dir);
+    }
 
     tray.build(app)?;
     Ok(())
