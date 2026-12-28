@@ -102,6 +102,9 @@ COMMAND_NAME="$(sed -n '/^command:[[:space:]]*/{s///;p;q}' "$MANIFEST")"
 [ -n "$COMMAND_NAME" ] || die "no command: key in $MANIFEST"
 flatpak-builder --run "$WORK/build" "$MANIFEST" \
   sh -c 'bin="/app/bin/$1"; test -x "$bin" || { echo "missing $bin" >&2; ls -l /app/bin >&2; exit 1; }; bad="$(ldd "$bin" 2>/dev/null | grep "not found" || true)"; [ -z "$bad" ] || { printf "unresolved libraries:\n%s\n" "$bad" >&2; exit 1; }; for f in copyright Third-Party-Notices.txt Rust-Licenses.html; do test -s "/app/share/doc/copywraith/$f" || { echo "missing /app/share/doc/copywraith/$f" >&2; exit 1; }; done' _ "$COMMAND_NAME"
+# Copywraith loads the tray library while it starts, where ldd cannot see it.
+flatpak-builder --run "$WORK/build" "$MANIFEST" \
+  python3 -c 'import ctypes; ctypes.CDLL("libayatana-appindicator3.so.1")'
 
 BUNDLE="$ROOT/dist/Copywraith-$VERSION-linux.flatpak"
 flatpak build-bundle --runtime-repo="$FLATHUB_REPO" \
