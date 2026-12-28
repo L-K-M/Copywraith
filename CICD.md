@@ -2,13 +2,17 @@
 
 Copywraith is a cross-platform Tauri app (Rust backend + Svelte frontend) with a companion server. CI validates the frontend and Rust workspace on every change, and the release workflow builds desktop bundles, an Android APK, and a server container image, then publishes a GitHub Release.
 
+**Mac jobs.** GitHub has few Mac machines, so the Mac jobs run only for releases and
+when started by hand (`gh workflow run clipboard.yml --ref <branch>`). On pull requests
+and pushes to `main` they are skipped.
+
 ## Workflows
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | Pull requests, pushes to `main`, and manual `workflow_dispatch` | Type-check & build the frontends; format, lint, and test the Rust workspace. |
 | `.github/workflows/release.yml` | Pushing a `v*.*.*` tag | Build desktop/Android/server artifacts and publish them in a GitHub Release. |
-| `.github/workflows/clipboard.yml` | Pull requests, pushes to `main`, and manual dispatch | Run native clipboard tests on Linux, macOS and Windows. |
+| `.github/workflows/clipboard.yml` | Pull requests, pushes to `main`, and manual dispatch | Run native clipboard tests on Linux and Windows, and on macOS when started by hand. |
 | `.github/workflows/kde.yml` | Pull requests, pushes to `main`, and manual dispatch | Run mock D-Bus and real Plasma 5/6 shortcut tests. |
 
 ## Continuous integration (`ci.yml`)
