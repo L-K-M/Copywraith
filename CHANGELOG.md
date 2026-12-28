@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-Earlier history lives in the commit log and any GitHub releases.
+## 0.4.0 - 2026-12-28
 
 ### Added
 
@@ -111,3 +109,5 @@ Earlier history lives in the commit log and any GitHub releases.
   than the window, and the shaded popup is 39px tall so the title bar is not
   clipped. Dialogs keep their 12px margin and Android toasts their position
   through the library's new safe-area and toast offset tokens.
+
+Earlier history lives in the commit log and any GitHub releases.
