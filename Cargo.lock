@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "copywraith-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "copywraith-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "copywraith-share-target"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "tauri",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "copywraith-tauri"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
