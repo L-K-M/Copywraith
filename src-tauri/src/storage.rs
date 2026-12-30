@@ -34,7 +34,6 @@ struct ExportHeaderRecord {
     format: String,
     version: u32,
     exported_at: String,
-    server_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -63,7 +62,6 @@ struct ExportEntryRecord {
     source_app: Option<String>,
     starred: bool,
     sensitive: bool,
-    synced: bool,
     local_only: bool,
     created_at: String,
     updated_at: String,
@@ -104,27 +102,13 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-fn known_server_id(db: &Connection) -> Option<String> {
-    for key in ["sync_last_seen_server_id", "server_id"] {
-        if let Ok(value) = db.query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            params![key],
-            |row| row.get::<_, String>(0),
-        ) {
-            if !value.trim().is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
-
-fn export_entry_record(entry: ClipboardEntry, synced: bool, local_only: bool) -> ExportEntryRecord {
+fn export_entry_record(entry: ClipboardEntry, local_only: bool) -> ExportEntryRecord {
     let content_type = entry.content_type;
     let resolved = entry
         .flavors
         .clone()
         .merge_legacy(content_type, entry.text_content.as_deref());
+    let sensitive = entry.sensitive || resolved.contains_sensitive_data();
     ExportEntryRecord {
         record_type: "entry".to_string(),
         id: entry.id,
@@ -138,8 +122,7 @@ fn export_entry_record(entry: ClipboardEntry, synced: bool, local_only: bool) ->
         blob_size: entry.blob_size,
         source_app: entry.source_app,
         starred: entry.starred,
-        sensitive: entry.sensitive,
-        synced,
+        sensitive,
         local_only,
         created_at: entry.created_at.to_rfc3339(),
         updated_at: entry.updated_at.to_rfc3339(),
@@ -801,16 +784,11 @@ impl LocalStorage {
     ) -> anyhow::Result<HistoryExportSummary> {
         let mut hasher = Sha256::new();
         let mut bytes_written = 0u64;
-        let server_id = {
-            let db = self.db.lock().unwrap();
-            known_server_id(&db)
-        };
         let header = ExportHeaderRecord {
             record_type: "header".to_string(),
             format: HISTORY_EXPORT_FORMAT.to_string(),
             version: HISTORY_EXPORT_VERSION,
             exported_at: Utc::now().to_rfc3339(),
-            server_id,
         };
         bytes_written += write_export_line(&mut writer, &mut hasher, &header)?;
 
@@ -834,7 +812,7 @@ impl LocalStorage {
                     "0"
                 };
                 let sql = format!(
-                    "SELECT {}, synced, {}, rowid FROM entries
+                    "SELECT {}, {}, rowid FROM entries
                      WHERE rowid > ?1{} ORDER BY rowid ASC LIMIT ?2",
                     ENTRY_SELECT_COLUMNS, local_only_expr, active_filter
                 );
@@ -843,16 +821,15 @@ impl LocalStorage {
                     params![last_rowid, HISTORY_EXPORT_PAGE_SIZE as i64],
                     |row| {
                         let entry = row_to_entry(row)?;
-                        let synced = row.get::<_, i32>(13)? != 0;
-                        let local_only = row.get::<_, Option<i32>>(14)?.unwrap_or(0) != 0;
-                        let rowid = row.get::<_, i64>(15)?;
-                        Ok((rowid, entry, synced, local_only))
+                        let local_only = row.get::<_, Option<i32>>(13)?.unwrap_or(0) != 0;
+                        let rowid = row.get::<_, i64>(14)?;
+                        Ok((rowid, entry, local_only))
                     },
                 )?;
                 let mut page = Vec::new();
                 for row in rows {
-                    let (rowid, entry, synced, local_only) = row?;
-                    page.push((rowid, export_entry_record(entry, synced, local_only)));
+                    let (rowid, entry, local_only) = row?;
+                    page.push((rowid, export_entry_record(entry, local_only)));
                 }
                 page
             };
@@ -1041,9 +1018,9 @@ impl LocalStorage {
         if reader.read(&mut trailing)? != 0 {
             anyhow::bail!("Unexpected data after the history export end line");
         }
-        let Some(header) = header else {
+        if header.is_none() {
             anyhow::bail!("History export has no header");
-        };
+        }
         let Some(footer) = footer else {
             anyhow::bail!("History export is incomplete: no end line");
         };
@@ -1066,15 +1043,6 @@ impl LocalStorage {
             );
         }
 
-        let local_server_id = {
-            let db = self.db.lock().unwrap();
-            known_server_id(&db)
-        };
-        let keep_synced = matches!(
-            (&header.server_id, &local_server_id),
-            (Some(exported), Some(local)) if exported == local
-        );
-
         let mut reader = BufReader::new(File::open(path)?);
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
@@ -1096,7 +1064,7 @@ impl LocalStorage {
                 "end" => break,
                 "blob" => {
                     if !batch.is_empty() {
-                        self.insert_import_batch(&batch, keep_synced, &mut imported, &mut skipped)?;
+                        self.insert_import_batch(&batch, &mut imported, &mut skipped)?;
                         batch.clear();
                     }
                     let parsed: ExportBlobRecord = serde_json::from_slice(&line)?;
@@ -1131,7 +1099,7 @@ impl LocalStorage {
                     }
                     batch.push(parsed);
                     if batch.len() >= HISTORY_IMPORT_BATCH_SIZE {
-                        self.insert_import_batch(&batch, keep_synced, &mut imported, &mut skipped)?;
+                        self.insert_import_batch(&batch, &mut imported, &mut skipped)?;
                         batch.clear();
                     }
                 }
@@ -1140,7 +1108,7 @@ impl LocalStorage {
             }
         }
         if !batch.is_empty() {
-            self.insert_import_batch(&batch, keep_synced, &mut imported, &mut skipped)?;
+            self.insert_import_batch(&batch, &mut imported, &mut skipped)?;
         }
 
         Ok(HistoryImportResult {
@@ -1153,7 +1121,6 @@ impl LocalStorage {
     fn insert_import_batch(
         &self,
         batch: &[ExportEntryRecord],
-        keep_synced: bool,
         imported: &mut u32,
         skipped: &mut u32,
     ) -> anyhow::Result<()> {
@@ -1206,7 +1173,6 @@ impl LocalStorage {
                 })?
                 .with_timezone(&Utc)
                 .to_rfc3339();
-            let synced = keep_synced && record.synced;
             if has_local_only {
                 tx.execute(
                     "INSERT INTO entries (id, content_type, text_content, text_plain, text_html, text_rtf, search_text, blob_hash, blob_size, content_hash, source_app, starred, sensitive, synced, local_only, created_at, updated_at)
@@ -1225,7 +1191,7 @@ impl LocalStorage {
                         record.source_app,
                         record.starred as i32,
                         sensitive as i32,
-                        synced as i32,
+                        0i32,
                         record.local_only as i32,
                         created_at,
                         updated_at,
@@ -1249,7 +1215,7 @@ impl LocalStorage {
                         record.source_app,
                         record.starred as i32,
                         sensitive as i32,
-                        synced as i32,
+                        0i32,
                         created_at,
                         updated_at,
                     ],
@@ -1932,18 +1898,6 @@ mod tests {
             .unwrap()
     }
 
-    fn set_server_id(storage: &LocalStorage, server_id: &str) {
-        storage
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('sync_last_seen_server_id', ?1)",
-                params![server_id],
-            )
-            .unwrap();
-    }
-
     fn export_file(
         source: &LocalStorage,
         include_sensitive: bool,
@@ -1960,7 +1914,7 @@ mod tests {
         (dir, path, summary)
     }
 
-    const TEST_HEADER: &str = r#"{"type":"header","format":"copywraith-local-history","version":1,"exported_at":"2026-01-01T00:00:00Z","server_id":null}"#;
+    const TEST_HEADER: &str = r#"{"type":"header","format":"copywraith-local-history","version":1,"exported_at":"2026-01-01T00:00:00Z"}"#;
 
     fn valid_fixture(path: &std::path::Path, body: &[String], entries: u32, blobs: u32) {
         let mut prefix = String::new();
@@ -1989,7 +1943,6 @@ mod tests {
     #[test]
     fn export_import_round_trip_preserves_entries_stars_sync_and_files() {
         let (_source_dir, source) = temp_storage();
-        set_server_id(&source, "server-A");
         let plain = insert_text_entry(&source, "plain note");
         source.set_starred(&plain.id, true).unwrap();
         let secret = insert_text_entry(&source, "password: invented-secret");
@@ -2026,7 +1979,7 @@ mod tests {
         let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(header["format"], HISTORY_EXPORT_FORMAT);
         assert_eq!(header["version"], HISTORY_EXPORT_VERSION);
-        assert_eq!(header["server_id"], "server-A");
+        assert!(header.get("server_id").is_none());
         let last_line = content.lines().last().unwrap();
         let footer: serde_json::Value = serde_json::from_str(last_line).unwrap();
         assert_eq!(footer["type"], "end");
@@ -2034,9 +1987,7 @@ mod tests {
         assert_eq!(footer["blobs"], 1);
         assert_eq!(footer["left_out_missing"], 0);
 
-        // Same server id keeps the synced flag.
         let (_target_dir, target) = temp_storage();
-        set_server_id(&target, "server-A");
         let imported = target.import_history_file(&path).unwrap();
         assert_eq!(imported.imported, 3);
         assert_eq!(imported.skipped, 0);
@@ -2057,21 +2008,12 @@ mod tests {
             Some(&bytes[..])
         );
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 3);
-        assert_eq!(target.get_unsynced_entries().unwrap().len(), 2);
+        assert_eq!(target.get_unsynced_entries().unwrap().len(), 3);
 
         let repeated = target.import_history_file(&path).unwrap();
         assert_eq!(repeated.imported, 0);
         assert_eq!(repeated.skipped, 3);
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 3);
-
-        // A different server (or unknown server) imports everything unsynced.
-        let (_other_dir, other) = temp_storage();
-        set_server_id(&other, "server-B");
-        assert_eq!(other.import_history_file(&path).unwrap().imported, 3);
-        assert_eq!(other.get_unsynced_entries().unwrap().len(), 3);
-        let (_blank_dir, blank) = temp_storage();
-        assert_eq!(blank.import_history_file(&path).unwrap().imported, 3);
-        assert_eq!(blank.get_unsynced_entries().unwrap().len(), 3);
     }
 
     #[test]
@@ -2099,6 +2041,36 @@ mod tests {
         let result = target2.import_history_file(&with_path).unwrap();
         assert_eq!(result.imported, 2);
         assert!(target2.get_entry(&secret.id).unwrap().unwrap().sensitive);
+    }
+
+    #[test]
+    fn export_treats_detected_sensitive_text_as_sensitive_even_when_row_flag_is_clear() {
+        let (_source_dir, source) = temp_storage();
+        let entry = insert_text_entry(&source, "password: invented-secret");
+        source
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET sensitive = 0 WHERE id = ?1",
+                params![entry.id],
+            )
+            .unwrap();
+
+        let (_without_dir, without_path, without) = export_file(&source, false);
+        assert_eq!(without.entries, 0);
+        let without_text = std::fs::read_to_string(&without_path).unwrap();
+        assert!(!without_text.contains("password: invented-secret"));
+
+        let (_with_dir, with_path, with) = export_file(&source, true);
+        assert_eq!(with.entries, 1);
+        let with_text = std::fs::read_to_string(&with_path).unwrap();
+        let entry_line = with_text
+            .lines()
+            .find(|line| line.contains(r#""type":"entry""#))
+            .expect("entry line");
+        let parsed: serde_json::Value = serde_json::from_str(entry_line).unwrap();
+        assert_eq!(parsed["sensitive"], true);
     }
 
     #[test]

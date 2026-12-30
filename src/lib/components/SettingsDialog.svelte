@@ -8,6 +8,7 @@
 	import type { ShortcutStatus } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
 	import { loadEntries } from '#lib/util/clipboardStore.ts';
+	import { readBlobInChunks } from '#lib/util/readBlobInChunks.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -255,12 +256,12 @@
 		backupMessage = '';
 		let token: string | null = null;
 		try {
-			token = await TauriService.beginHistoryImport();
-			for (let offset = 0; offset < file.size; offset += IMPORT_CHUNK_BYTES) {
-				const chunk = await file.slice(offset, offset + IMPORT_CHUNK_BYTES).text();
-				await TauriService.appendHistoryImportChunk(token, chunk);
-			}
-			const result = await TauriService.importHistory(token);
+			const activeToken = await TauriService.beginHistoryImport();
+			token = activeToken;
+			await readBlobInChunks(file, IMPORT_CHUNK_BYTES, async (chunk) => {
+				await TauriService.appendHistoryImportChunk(activeToken, chunk);
+			});
+			const result = await TauriService.importHistory(activeToken);
 			token = null;
 			await loadEntries();
 			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${formatPicturesAndFiles(result.blobs)} verified).`;
