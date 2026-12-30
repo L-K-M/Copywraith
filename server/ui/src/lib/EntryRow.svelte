@@ -111,7 +111,7 @@
 			type="button"
 			class={entry.starred ? 'star-btn starred' : 'star-btn'}
 			title={entry.starred ? 'Unstar' : 'Star'}
-			aria-label={entry.starred ? `Unstar entry: ${entrySummary}` : `Star entry: ${entrySummary}`}
+			aria-label={`Star entry: ${entrySummary}`}
 			aria-pressed={entry.starred}
 			onclick={handleStarClick}
 		>
