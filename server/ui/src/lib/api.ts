@@ -130,11 +130,14 @@ export async function unlockServer(password: string): Promise<void> {
 }
 
 export async function lockServer(): Promise<void> {
+	const headers = buildHeaders();
+	// Clear before the request so a network error cannot leave the password in
+	// the tab. Reloading must not silently return to the unlocked list.
+	clearSession();
 	const resp = await fetch(apiUrl('/auth/lock'), {
 		method: 'POST',
-		headers: buildHeaders()
+		headers
 	});
-	clearSession();
 	if (!resp.ok && resp.status !== 401) throw new Error(`HTTP ${resp.status}`);
 }
 
