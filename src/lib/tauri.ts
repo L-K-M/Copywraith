@@ -8,6 +8,11 @@ export interface SyncNowResult {
 	endpoint_status: SyncEndpointStatusInput;
 }
 
+export interface RefusedPushCounts {
+	too_large: number;
+	refused: number;
+}
+
 export interface ImportPendingSharesResult {
 	imported: number;
 	skipped: number;
@@ -127,6 +132,11 @@ export class TauriService {
 	/** Push local changes and pull the latest entries from the server now. */
 	static async syncNow(): Promise<SyncNowResult> {
 		return await invoke('sync_now');
+	}
+
+	/** Clips the server refused, split into too-large (413) and other refusals. */
+	static async getRefusedPushCounts(): Promise<RefusedPushCounts> {
+		return await invoke('get_refused_push_counts');
 	}
 
 	/** Reset pull cursor so the next sync re-scans server entries. */

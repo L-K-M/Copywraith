@@ -726,6 +726,22 @@ impl LocalStorage {
         Ok(rows)
     }
 
+    /// Number of clips the server refused as too large (HTTP 413), and number
+    /// refused for another reason.
+    pub fn push_error_counts(&self) -> anyhow::Result<(usize, usize)> {
+        let db = self.db.lock().unwrap();
+        let (too_large, total): (i64, i64) = db.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN push_error = 'HTTP 413' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM entries WHERE push_error IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let other = (total - too_large).max(0) as usize;
+        Ok((too_large.max(0) as usize, other))
+    }
+
     pub fn get_settings(&self) -> Settings {
         let db = self.db.lock().unwrap();
         let defaults = Settings::default();
@@ -1331,14 +1347,17 @@ mod tests {
         assert!(storage
             .record_push_error_if_unchanged(&entry.id, changed.updated_at, "HTTP 413")
             .unwrap());
+        assert_eq!(storage.push_error_counts().unwrap(), (1, 0));
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
         assert_eq!(storage.clear_push_errors().unwrap(), 1);
+        assert_eq!(storage.push_error_counts().unwrap(), (0, 0));
         assert_eq!(storage.get_unsynced_entries().unwrap().len(), 1);
 
         // Re-copying the same content clears its remembered refusal too.
         assert!(storage
-            .record_push_error_if_unchanged(&entry.id, changed.updated_at, "HTTP 413")
+            .record_push_error_if_unchanged(&entry.id, changed.updated_at, "HTTP 400")
             .unwrap());
+        assert_eq!(storage.push_error_counts().unwrap(), (0, 1));
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
         storage
             .insert_entry(ContentType::Text, &flavors, None, &hash, None)

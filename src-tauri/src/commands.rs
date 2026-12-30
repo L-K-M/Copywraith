@@ -1076,6 +1076,24 @@ pub async fn hide_popup(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Count of clips the server refused as too large and for other reasons.
+#[derive(Debug, serde::Serialize)]
+pub struct RefusedPushCounts {
+    pub too_large: usize,
+    pub refused: usize,
+}
+
+#[tauri::command]
+pub async fn get_refused_push_counts(
+    state: State<'_, AppState>,
+) -> Result<RefusedPushCounts, String> {
+    let (too_large, refused) = state
+        .storage
+        .push_error_counts()
+        .map_err(|e| e.to_string())?;
+    Ok(RefusedPushCounts { too_large, refused })
+}
+
 /// Event emitted whenever capture is paused or resumed.
 const CAPTURE_PAUSE_CHANGED: &str = "capture-pause-changed";
 
