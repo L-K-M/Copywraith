@@ -31,6 +31,12 @@ pub enum RemoteReconcile {
     Revived,
 }
 
+/// How long after a local deletion a remote copy must be updated before it
+/// revives the row. `updated_at` is the server's clock while `deleted_at` is
+/// this device's, so a small skew must not let an older remote copy bring a
+/// just-deleted password back.
+const REMOTE_REVIVE_MARGIN_MINUTES: i64 = 2;
+
 fn graveyard_cutoff(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
     now - chrono::Duration::hours(GRAVEYARD_RETENTION_HOURS)
 }
@@ -623,7 +629,10 @@ impl LocalStorage {
             let deleted_at = chrono::DateTime::parse_from_rfc3339(&deleted_text)
                 .ok()
                 .map(|value| value.with_timezone(&Utc));
-            let newer = deleted_at.is_some_and(|deleted_at| remote_updated_at > deleted_at);
+            let newer = deleted_at.is_some_and(|deleted_at| {
+                remote_updated_at
+                    > deleted_at + chrono::Duration::minutes(REMOTE_REVIVE_MARGIN_MINUTES)
+            });
             if !newer {
                 return Ok(RemoteReconcile::Existing);
             }
@@ -1870,6 +1879,13 @@ mod tests {
                 .unwrap(),
             RemoteReconcile::Existing
         ));
+        // Exactly the margin is still within clock skew, not newer.
+        assert!(matches!(
+            storage
+                .reconcile_remote_entry_by_content_hash(&hash, ts("2026-06-01T11:02:00Z"), true,)
+                .unwrap(),
+            RemoteReconcile::Existing
+        ));
         assert!(storage.get_entry(&entry.id).unwrap().is_none());
         let listed = storage
             .get_deleted_entries_at(10, ts("2026-06-01T12:00:00Z"))
@@ -1877,16 +1893,15 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].entry.starred);
 
-        // A copy made after the deletion brings the row back with its remote
-        // timestamp and star.
+        // One second beyond the margin counts as a newer remote copy.
         assert!(matches!(
             storage
-                .reconcile_remote_entry_by_content_hash(&hash, ts("2026-06-01T12:00:00Z"), true,)
+                .reconcile_remote_entry_by_content_hash(&hash, ts("2026-06-01T11:02:01Z"), true,)
                 .unwrap(),
             RemoteReconcile::Revived
         ));
         let revived = storage.get_entry(&entry.id).unwrap().unwrap();
-        assert_eq!(revived.updated_at, ts("2026-06-01T12:00:00Z"));
+        assert_eq!(revived.updated_at, ts("2026-06-01T11:02:01Z"));
         assert!(revived.starred);
         assert!(storage
             .get_deleted_entries_at(10, ts("2026-06-01T12:00:00Z"))

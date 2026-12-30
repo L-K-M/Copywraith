@@ -155,7 +155,7 @@
 <MovableDialog title="Graveyard" {onclose} width={$isMobile ? '720px' : '420px'}>
 	<div class="graveyard" class:mobile={$isMobile}>
 		<p class="graveyard-note">
-			Deleted clips stay on this computer for 24 hours. Restore one to put it back, or delete it
+			Deleted clips stay on this device for 24 hours. Restore one to put it back, or delete it
 			now to remove it for good.
 		</p>
 
