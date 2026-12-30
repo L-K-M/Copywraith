@@ -21,6 +21,13 @@ pub struct EntryForFrontend {
     pub source_app: Option<String>,
 }
 
+/// A soft-deleted entry in the local graveyard, with the time it was deleted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeletedEntryForFrontend {
+    pub entry: EntryForFrontend,
+    pub deleted_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Settings {

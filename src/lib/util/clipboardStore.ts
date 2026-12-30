@@ -11,8 +11,36 @@ export const hasMoreEntries = writable(false);
 export const filterText = writable('');
 export const starredOnly = writable(false);
 export const selectedEntryId = writable<string | null>(null);
+export interface RecentlyDeleted {
+	id: string;
+	preview: string;
+}
+export const recentlyDeleted = writable<RecentlyDeleted | null>(null);
 
 const PAGE_SIZE = 100;
+const UNDO_NOTICE_MS = 10_000;
+let undoNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearUndoNoticeTimer() {
+	if (undoNoticeTimer) {
+		clearTimeout(undoNoticeTimer);
+		undoNoticeTimer = null;
+	}
+}
+
+export function clearRecentlyDeleted() {
+	clearUndoNoticeTimer();
+	recentlyDeleted.set(null);
+}
+
+function showRecentlyDeleted(notice: RecentlyDeleted) {
+	clearUndoNoticeTimer();
+	recentlyDeleted.set(notice);
+	undoNoticeTimer = setTimeout(() => {
+		recentlyDeleted.set(null);
+		undoNoticeTimer = null;
+	}, UNDO_NOTICE_MS);
+}
 const LOAD_ENTRIES_TIMEOUT_MS = 10_000;
 const ERROR_NOTIFY_DEBOUNCE_MS = 5_000;
 
@@ -258,17 +286,39 @@ export async function toggleStar(id: string) {
 }
 
 export async function deleteEntry(id: string) {
+	const removed = get(entries).find((entry) => entry.id === id) ?? null;
 	try {
-		await TauriService.deleteEntry(id);
+		const deleted = await TauriService.deleteEntry(id);
 		entries.update((list) => {
 			const updated = list.filter((entry) => entry.id !== id);
 			nextOffset = Math.min(nextOffset, updated.length);
 			syncSelection(updated);
 			return updated;
 		});
+		if (deleted) {
+			showRecentlyDeleted({ id, preview: removed?.preview ?? 'Clip' });
+		}
 	} catch (e) {
 		console.error('Failed to delete entry:', e);
 		notify('error', 'Failed to delete entry');
+	}
+}
+
+export async function undoDelete() {
+	const notice = get(recentlyDeleted);
+	if (!notice) return;
+	clearRecentlyDeleted();
+	try {
+		const restored = await TauriService.restoreEntry(notice.id);
+		if (restored) {
+			await loadEntries();
+			notify('success', 'Clip restored');
+		} else {
+			notify('error', 'That clip is no longer in the graveyard');
+		}
+	} catch (e) {
+		console.error('Failed to restore entry:', e);
+		notify('error', 'Failed to restore clip');
 	}
 }
 

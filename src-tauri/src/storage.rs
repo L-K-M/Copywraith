@@ -11,6 +11,16 @@ use crate::models::Settings;
 const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
 
+/// How long a deleted entry stays in the local graveyard before purge.
+const GRAVEYARD_RETENTION_HOURS: i64 = 24;
+
+/// A soft-deleted entry waiting in the graveyard, with the time it was deleted.
+#[derive(Debug, Clone)]
+pub struct DeletedEntry {
+    pub entry: ClipboardEntry,
+    pub deleted_at: chrono::DateTime<Utc>,
+}
+
 pub struct LocalStorage {
     db: Mutex<Connection>,
     blob_dir: std::path::PathBuf,
@@ -69,6 +79,15 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
             .parse()
             .unwrap_or_else(|_| Utc::now()),
     })
+}
+
+fn row_to_deleted_entry(row: &rusqlite::Row) -> rusqlite::Result<DeletedEntry> {
+    let entry = row_to_entry(row)?;
+    let deleted_at = row
+        .get::<_, String>(13)?
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap_or_else(|_| Utc::now());
+    Ok(DeletedEntry { entry, deleted_at })
 }
 
 /// Escape SQL LIKE wildcards so user input matches literally.
@@ -219,13 +238,27 @@ impl LocalStorage {
         ensure_entries_column(&conn, "text_html", "TEXT")?;
         ensure_entries_column(&conn, "text_rtf", "TEXT")?;
         ensure_entries_column(&conn, "search_text", "TEXT")?;
+        // Created only after the column migration above so a database written
+        // by an older version opens before the index exists.
+        ensure_entries_column(&conn, "deleted_at", "TEXT")?;
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_entries_deleted_at
+             ON entries(deleted_at) WHERE deleted_at IS NOT NULL;",
+        )?;
 
         backfill_flavor_columns(&conn)?;
 
-        Ok(Self {
+        let storage = Self {
             db: Mutex::new(conn),
             blob_dir,
-        })
+        };
+        if let Err(error) = storage
+            .purge_graveyard_before(Utc::now() - chrono::Duration::hours(GRAVEYARD_RETENTION_HOURS))
+        {
+            log::warn!("Failed to purge expired graveyard entries: {}", error);
+        }
+        Ok(storage)
     }
 
     pub fn insert_entry(
@@ -253,8 +286,10 @@ impl LocalStorage {
 
         if let Some(id) = existing_id {
             let now = Utc::now();
+            // Recopying a deleted clip revives it at the top instead of being
+            // blocked by the content-hash uniqueness constraint.
             db.execute(
-                "UPDATE entries SET updated_at = ?1 WHERE id = ?2",
+                "UPDATE entries SET updated_at = ?1, deleted_at = NULL WHERE id = ?2",
                 params![now.to_rfc3339(), id],
             )?;
             return Ok(None); // Duplicate, moved to top
@@ -435,7 +470,7 @@ impl LocalStorage {
     ) -> anyhow::Result<Vec<ClipboardEntry>> {
         let db = self.db.lock().unwrap();
 
-        let mut conditions = Vec::new();
+        let mut conditions = vec!["deleted_at IS NULL".to_string()];
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
         if starred_only {
@@ -487,7 +522,10 @@ impl LocalStorage {
         let db = self.db.lock().unwrap();
         let entry = db
             .query_row(
-                &format!("SELECT {} FROM entries WHERE id = ?1", ENTRY_SELECT_COLUMNS),
+                &format!(
+                    "SELECT {} FROM entries WHERE id = ?1 AND deleted_at IS NULL",
+                    ENTRY_SELECT_COLUMNS
+                ),
                 params![id],
                 row_to_entry,
             )
@@ -545,37 +583,89 @@ impl LocalStorage {
         Ok(updated > 0)
     }
 
+    /// Move an entry to the local graveyard. It stays restorable for 24 hours
+    /// and its blob is kept until the row is purged.
     pub fn delete_entry(&self, id: &str) -> anyhow::Result<bool> {
         let db = self.db.lock().unwrap();
+        let rows = db.execute(
+            "UPDATE entries SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(rows > 0)
+    }
 
-        // Read blob_hash before deleting so we can clean up the file
-        let blob_hash: Option<String> = db
-            .query_row(
-                "SELECT blob_hash FROM entries WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+    /// Bring a graveyard entry back to its original place in history.
+    pub fn restore_entry(&self, id: &str) -> anyhow::Result<bool> {
+        let db = self.db.lock().unwrap();
+        let rows = db.execute(
+            "UPDATE entries SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id],
+        )?;
+        Ok(rows > 0)
+    }
 
-        let rows = db.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+    /// Entries currently resting in the graveyard, most recently deleted first.
+    pub fn get_deleted_entries(&self, limit: u32) -> anyhow::Result<Vec<DeletedEntry>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {}, deleted_at FROM entries
+             WHERE deleted_at IS NOT NULL
+             ORDER BY deleted_at DESC, id DESC
+             LIMIT ?1",
+            ENTRY_SELECT_COLUMNS
+        ))?;
+        let entries = stmt
+            .query_map(params![limit as i64], row_to_deleted_entry)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
 
-        // Remove blob file if no other entry references the same hash
-        if rows > 0 {
-            if let Some(ref hash) = blob_hash {
-                let count: i64 = db.query_row(
-                    "SELECT COUNT(*) FROM entries WHERE blob_hash = ?1",
-                    params![hash],
-                    |row| row.get(0),
-                )?;
-                if count == 0 {
-                    let blob_path = self.blob_dir.join(hash);
-                    let _ = std::fs::remove_file(blob_path);
-                }
+    /// Permanently remove graveyard rows deleted before `cutoff` and any blob
+    /// files that no remaining row references.
+    pub fn purge_graveyard_before(&self, cutoff: chrono::DateTime<Utc>) -> anyhow::Result<usize> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let cutoff_text = cutoff.to_rfc3339();
+
+        let mut removed_hashes: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT blob_hash FROM entries
+                 WHERE deleted_at IS NOT NULL AND deleted_at < ?1 AND blob_hash IS NOT NULL",
+            )?;
+            let hashes = stmt.query_map(params![cutoff_text], |row| row.get::<_, String>(0))?;
+            for hash in hashes {
+                removed_hashes.push(hash?);
             }
         }
 
-        Ok(rows > 0)
+        let removed = tx.execute(
+            "DELETE FROM entries WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+            params![cutoff_text],
+        )?;
+        tx.commit()?;
+
+        for hash in removed_hashes {
+            self.remove_blob_if_unreferenced(&db, &hash);
+        }
+
+        Ok(removed)
+    }
+
+    fn remove_blob_if_unreferenced(&self, db: &Connection, hash: &str) {
+        if !copywraith_core::content::is_valid_hash(hash) {
+            return;
+        }
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE blob_hash = ?1",
+                params![hash],
+                |row| row.get(0),
+            )
+            .unwrap_or(1);
+        if count == 0 {
+            let _ = std::fs::remove_file(self.blob_dir.join(hash));
+        }
     }
 
     pub fn get_blob(&self, hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -595,7 +685,8 @@ impl LocalStorage {
         let entry = db
             .query_row(
                 &format!(
-                    "SELECT {} FROM entries ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT {} FROM entries WHERE deleted_at IS NULL
+                     ORDER BY updated_at DESC LIMIT 1",
                     ENTRY_SELECT_COLUMNS
                 ),
                 [],
@@ -608,7 +699,8 @@ impl LocalStorage {
     pub fn get_unsynced_entries(&self) -> anyhow::Result<Vec<ClipboardEntry>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(&format!(
-            "SELECT {} FROM entries WHERE synced = 0 ORDER BY created_at ASC LIMIT 50",
+            "SELECT {} FROM entries WHERE synced = 0 AND deleted_at IS NULL
+             ORDER BY created_at ASC LIMIT 50",
             ENTRY_SELECT_COLUMNS
         ))?;
 
@@ -641,7 +733,7 @@ impl LocalStorage {
         let tx = db.transaction()?;
         let current: Option<String> = tx
             .query_row(
-                "SELECT updated_at FROM entries WHERE id = ?1",
+                "SELECT updated_at FROM entries WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
                 |row| row.get(0),
             )
@@ -1250,5 +1342,207 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn delete_moves_to_graveyard_and_restore_brings_it_back() {
+        let (_dir, storage) = temp_storage();
+        let flavors = text_flavors("restore this clip");
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        let entry = storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, Some("Notes"))
+            .unwrap()
+            .unwrap();
+        storage.toggle_star(&entry.id).unwrap();
+        let before_delete = storage.get_entry(&entry.id).unwrap().unwrap();
+
+        assert!(storage.delete_entry(&entry.id).unwrap());
+        assert!(!storage.delete_entry(&entry.id).unwrap());
+        assert!(storage.get_entry(&entry.id).unwrap().is_none());
+        assert!(storage.get_entries(10, 0, false, None).unwrap().is_empty());
+        assert!(storage.get_entries(10, 0, true, None).unwrap().is_empty());
+        assert!(storage.get_most_recent_entry().unwrap().is_none());
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+
+        let deleted = storage.get_deleted_entries(10).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].entry.id, entry.id);
+        assert!(deleted[0].entry.starred);
+        assert_eq!(deleted[0].entry.source_app.as_deref(), Some("Notes"));
+
+        assert!(storage.restore_entry(&entry.id).unwrap());
+        assert!(!storage.restore_entry(&entry.id).unwrap());
+        assert!(storage.get_deleted_entries(10).unwrap().is_empty());
+
+        let restored = storage.get_entry(&entry.id).unwrap().unwrap();
+        assert!(restored.starred);
+        assert_eq!(restored.created_at, before_delete.created_at);
+        assert_eq!(restored.updated_at, before_delete.updated_at);
+        assert_eq!(storage.get_entries(10, 0, true, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_and_restoring_an_image_keeps_its_blob() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"\x89PNG\r\n\x1a\n image waiting in graveyard";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let entry = storage
+            .insert_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(bytes),
+                &hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(storage.delete_entry(&entry.id).unwrap());
+        assert_eq!(
+            storage.get_blob(&hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        assert!(dir.path().join("blobs").join(&hash).exists());
+
+        assert!(storage.restore_entry(&entry.id).unwrap());
+        assert_eq!(
+            storage.get_blob(&hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        assert_eq!(
+            storage.get_entry(&entry.id).unwrap().unwrap().blob_size,
+            Some(bytes.len() as u64)
+        );
+    }
+
+    #[test]
+    fn recopying_a_deleted_entry_revives_it_preserving_star() {
+        let (_dir, storage) = temp_storage();
+        let flavors = text_flavors("copy, delete, copy again");
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        let entry = storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .unwrap();
+        storage.toggle_star(&entry.id).unwrap();
+        let before = storage.get_entry(&entry.id).unwrap().unwrap();
+        assert!(storage.delete_entry(&entry.id).unwrap());
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .is_none());
+
+        assert!(storage.get_deleted_entries(10).unwrap().is_empty());
+        let revived = storage.get_entry(&entry.id).unwrap().unwrap();
+        assert!(revived.starred);
+        assert!(revived.updated_at > before.updated_at);
+        assert_eq!(storage.get_entries(10, 0, false, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn purge_removes_old_graveyard_rows_and_only_unreferenced_blobs() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"shared file payload";
+        let blob_hash = copywraith_core::content::hash_bytes(bytes);
+
+        let flavors_a = ClipboardFlavors {
+            file_list: Some(vec!["a.bin".into()]),
+            ..Default::default()
+        };
+        let hash_a = flavors_a.payload_hash(ContentType::File, Some(&blob_hash));
+        let entry_a = storage
+            .insert_entry(ContentType::File, &flavors_a, Some(bytes), &hash_a, None)
+            .unwrap()
+            .unwrap();
+
+        let flavors_b = ClipboardFlavors {
+            file_list: Some(vec!["b.bin".into()]),
+            ..Default::default()
+        };
+        let hash_b = flavors_b.payload_hash(ContentType::File, Some(&blob_hash));
+        let entry_b = storage
+            .insert_entry(ContentType::File, &flavors_b, Some(bytes), &hash_b, None)
+            .unwrap()
+            .unwrap();
+
+        assert!(storage.delete_entry(&entry_a.id).unwrap());
+        assert!(storage.delete_entry(&entry_b.id).unwrap());
+        {
+            let db = storage.db.lock().unwrap();
+            db.execute(
+                "UPDATE entries SET deleted_at = ?1 WHERE id = ?2",
+                params!["2000-01-01T00:00:00+00:00", entry_a.id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE entries SET deleted_at = ?1 WHERE id = ?2",
+                params!["2999-01-01T00:00:00+00:00", entry_b.id],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            storage
+                .purge_graveyard_before(ts("2026-01-01T00:00:00Z"))
+                .unwrap(),
+            1
+        );
+        let remaining = storage.get_deleted_entries(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].entry.id, entry_b.id);
+        // The surviving graveyard row still references the blob.
+        assert_eq!(
+            storage.get_blob(&blob_hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        assert!(dir.path().join("blobs").join(&blob_hash).exists());
+
+        assert_eq!(
+            storage
+                .purge_graveyard_before(ts("3000-01-01T00:00:00Z"))
+                .unwrap(),
+            1
+        );
+        assert!(storage.get_deleted_entries(10).unwrap().is_empty());
+        assert!(storage.get_blob(&blob_hash).unwrap().is_none());
+        assert!(!dir.path().join("blobs").join(&blob_hash).exists());
+    }
+
+    #[test]
+    fn expired_graveyard_rows_are_purged_when_storage_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let storage = LocalStorage::new(dir.path()).unwrap();
+            let flavors = text_flavors("old grave");
+            let hash = flavors.payload_hash(ContentType::Text, None);
+            let entry = storage
+                .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+                .unwrap()
+                .unwrap();
+            assert!(storage.delete_entry(&entry.id).unwrap());
+            storage
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE entries SET deleted_at = ?1 WHERE id = ?2",
+                    params!["2000-01-01T00:00:00+00:00", entry.id],
+                )
+                .unwrap();
+            entry.id
+        };
+
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        assert!(storage.get_deleted_entries(10).unwrap().is_empty());
+        assert!(storage.get_entry(&id).unwrap().is_none());
+        let count: i64 = storage
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

@@ -180,6 +180,8 @@ pub fn run() {
             commands::get_entry_image,
             commands::toggle_star,
             commands::delete_entry,
+            commands::restore_entry,
+            commands::get_deleted_entries,
             commands::paste_entry,
             commands::paste_entry_plaintext,
             commands::get_settings,

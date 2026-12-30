@@ -1,5 +1,5 @@
 import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/core';
-import type { ClipboardEntry, Settings, ShortcutStatus } from './types';
+import type { ClipboardEntry, DeletedEntry, Settings, ShortcutStatus } from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
 
@@ -67,6 +67,15 @@ export class TauriService {
 
 	static async deleteEntry(id: string): Promise<boolean> {
 		return await invoke('delete_entry', { id });
+	}
+
+	static async restoreEntry(id: string): Promise<boolean> {
+		return await invoke('restore_entry', { id });
+	}
+
+	/** Soft-deleted entries waiting in the 24-hour graveyard. */
+	static async getDeletedEntries(limit = 100): Promise<DeletedEntry[]> {
+		return await invoke('get_deleted_entries', { limit });
 	}
 
 	static async getEntryImage(id: string): Promise<string | null> {

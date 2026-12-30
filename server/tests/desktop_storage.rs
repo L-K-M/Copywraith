@@ -295,6 +295,30 @@ fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
 }
 
 #[test]
+fn legacy_database_gains_graveyard_and_restores_starred_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copywraith.db");
+    std::fs::write(&path, include_bytes!("fixtures/legacy.db")).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE entries ADD COLUMN synced INTEGER DEFAULT 0;")
+        .unwrap();
+    drop(conn);
+
+    let legacy: ClipboardEntry = serde_json::from_str(include_str!("fixtures/entry.json")).unwrap();
+    let db = LocalStorage::new(dir.path()).unwrap();
+    db.set_starred(&legacy.id, true).unwrap();
+    assert!(db.delete_entry(&legacy.id).unwrap());
+    assert!(db.get_entry(&legacy.id).unwrap().is_none());
+    assert_eq!(db.get_deleted_entries(10).unwrap().len(), 1);
+    assert!(db.restore_entry(&legacy.id).unwrap());
+    let restored = db.get_entry(&legacy.id).unwrap().unwrap();
+    assert_eq!(restored.id, legacy.id);
+    assert_eq!(restored.flavors.text_plain.as_deref(), Some("legacy row"));
+    assert!(restored.starred);
+    assert!(db.get_deleted_entries(10).unwrap().is_empty());
+}
+
+#[test]
 fn all_entry_generators_preserve_identifier_json_format() {
     let entries = [
         ClipboardEntry::new_text("text".into()),

@@ -34,6 +34,7 @@
 	import EntryList from '#lib/components/EntryList.svelte';
 	import EntryPreview from '#lib/components/EntryPreview.svelte';
 	import StatusBar from '#lib/components/StatusBar.svelte';
+	import UndoDeleteBar from '#lib/components/UndoDeleteBar.svelte';
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 
 	const appWindow = getCurrentWindow();
@@ -599,6 +600,7 @@
 		<main class="app-content">
 			<FilterBar bind:this={filterBar} onsettings={handleSettingsOpen} />
 			<EntryList {quickKeysVisible} onpreview={(entry) => { previewEntryId = entry.id; }} />
+			<UndoDeleteBar />
 			<StatusBar
 				progressVisible={mobileSyncProgressVisible}
 				progressValue={mobileSyncProgressValue}
