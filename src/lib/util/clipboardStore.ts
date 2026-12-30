@@ -21,6 +21,7 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let loadRequestId = 0;
 let lastLoadErrorAt = 0;
 let nextOffset = 0;
+let loadedQuery: { filter: string; starred: boolean } | null = null;
 
 async function getEntriesWithTimeout(options: {
 	limit: number;
@@ -90,12 +91,11 @@ export async function loadEntries(options?: { forceSelectFirst?: boolean }) {
 	const requestId = ++loadRequestId;
 	isLoading.set(true);
 	isLoadingMore.set(false);
-	hasMoreEntries.set(false);
 	loadError.set(false);
+	const filter = get(filterText);
+	const starred = get(starredOnly);
 
 	try {
-		const filter = get(filterText);
-		const starred = get(starredOnly);
 		// Fetch one extra row so an exact page multiple does not look like it
 		// has another page behind it.
 		const result = await getEntriesWithTimeout({
@@ -114,9 +114,29 @@ export async function loadEntries(options?: { forceSelectFirst?: boolean }) {
 		entries.set(page);
 		hasMoreEntries.set(result.length > PAGE_SIZE);
 		syncSelection(page, options?.forceSelectFirst ?? false);
+		loadedQuery = { filter, starred };
 	} catch (e) {
 		if (requestId !== loadRequestId) return;
 		console.error('Failed to load entries:', e);
+
+		// A failed background refresh for the same query must not wipe a list
+		// the person can still use; a new query or an empty list gets the
+		// persistent error state.
+		const currentEntries = get(entries);
+		const sameQuery =
+			loadedQuery !== null &&
+			loadedQuery.filter === filter &&
+			loadedQuery.starred === starred;
+		if (sameQuery && currentEntries.length > 0) {
+			syncSelection(currentEntries);
+			const now = Date.now();
+			if (now - lastLoadErrorAt > ERROR_NOTIFY_DEBOUNCE_MS) {
+				lastLoadErrorAt = now;
+				notify('error', 'Failed to load clipboard entries');
+			}
+			return;
+		}
+
 		loadError.set(true);
 		entries.set([]);
 		hasMoreEntries.set(false);

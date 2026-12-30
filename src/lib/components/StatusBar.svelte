@@ -11,6 +11,7 @@
 	} from '#lib/util/clipboardStore.ts';
 	import { isMobile, platform } from '#lib/util/platform.ts';
 	import { setSyncEndpointStatus, syncEndpointStatus } from '#lib/util/syncStatusStore.ts';
+	import { listCountLabel } from '#lib/util/listState.ts';
 	import CapturePauseControl from './CapturePauseControl.svelte';
 
 	let {
@@ -23,14 +24,15 @@
 		progressTone?: 'normal' | 'success' | 'error';
 	} = $props();
 
-	let entryCount = $derived($entries.length);
-	let countLabel = $derived.by(() => {
-		if ($loadError) return 'History unavailable';
-		if ($filterText) {
-			return `${entryCount} match${entryCount === 1 ? '' : 'es'}${$starredOnly ? ' (starred)' : ''}`;
-		}
-		return `${entryCount}${$hasMoreEntries ? '+' : ''} item${entryCount === 1 ? '' : 's'}${$starredOnly ? ' (starred)' : ''}`;
-	});
+	let countLabel = $derived(
+		listCountLabel({
+			count: $entries.length,
+			hasMore: $hasMoreEntries,
+			filter: $filterText,
+			starredOnly: $starredOnly,
+			error: $loadError
+		})
+	);
 	let mod = $derived($platform === 'macos' ? '⌘' : 'Ctrl+');
 	let shortcutHint = $derived(
 		`Enter paste · ${$platform === 'macos' ? '⇧' : 'Shift+'}Enter plain · ${mod}1–9 quick paste · ${mod}S star`

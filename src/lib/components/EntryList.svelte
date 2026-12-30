@@ -1,6 +1,10 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { listen } from '@tauri-apps/api/event';
 	import type { ClipboardEntry } from '#lib/types.ts';
+	import { TauriService } from '#lib/tauri.ts';
+	import { now } from '#lib/util/clock.ts';
+	import { isPausedAt, NOT_PAUSED, type CapturePauseStatus } from '#lib/util/capturePause.ts';
 	import {
 		entries,
 		isLoading,
@@ -15,7 +19,7 @@
 		clearFilter,
 		showAllEntries
 	} from '#lib/util/clipboardStore.ts';
-	import { emptyListState } from '#lib/util/listState.ts';
+	import { emptyListState, type ListActionKind } from '#lib/util/listState.ts';
 	import { Button, DataTable } from '@lkmc/system7-ui';
 	import EntryRow from './EntryRow.svelte';
 
@@ -60,13 +64,17 @@
 
 	let columns = $derived($isMobile ? mobileColumns : desktopColumns);
 	let loadingPlaceholder = $derived($isLoading && (!$isMobile || $entries.length === 0));
+	let captureStatus: CapturePauseStatus = $state(NOT_PAUSED);
+	let capturePaused = $derived(isPausedAt(captureStatus, $now));
 	let listState = $derived(
 		emptyListState({
 			loading: loadingPlaceholder,
 			error: $loadError,
 			count: $entries.length,
 			filter: $filterText,
-			starredOnly: $starredOnly
+			starredOnly: $starredOnly,
+			mobile: $isMobile,
+			capturePaused
 		})
 	);
 
@@ -76,6 +84,8 @@
 
 	onMount(() => {
 		let observer: MutationObserver | undefined;
+		let disposed = false;
+		let unlistenPause: (() => void) | undefined;
 
 		void tick().then(attachScrollListener);
 
@@ -84,11 +94,40 @@
 			observer.observe(entryListElement, { childList: true, subtree: true });
 		}
 
+		TauriService.getCapturePause()
+			.then((current) => {
+				if (!disposed) captureStatus = current;
+			})
+			.catch((e) => console.error('Failed to read capture pause:', e));
+
+		void listen<CapturePauseStatus>('capture-pause-changed', (event) => {
+			if (!disposed) captureStatus = event.payload;
+		})
+			.then((stop) => {
+				if (disposed) stop();
+				else unlistenPause = stop;
+			})
+			.catch((e) => console.error('Failed to watch capture pause:', e));
+
 		return () => {
+			disposed = true;
 			observer?.disconnect();
+			unlistenPause?.();
 			scrollElement?.removeEventListener('scroll', handleScroll);
 		};
 	});
+
+	function runListAction(action: ListActionKind) {
+		if (action === 'retry') {
+			void loadEntries();
+			return;
+		}
+		if (action === 'clear-filter') {
+			clearFilter();
+			return;
+		}
+		showAllEntries();
+	}
 
 	function attachScrollListener() {
 		const nextScrollElement =
@@ -141,65 +180,24 @@
 					{onpreview}
 				/>
 			{/each}
-		{:else if listState === 'error'}
+		{:else if listState}
 			<tr class="empty-state-row">
 				<td colspan={columns.length} class="empty-state-cell">
-					<div class="empty-state" role="alert">
-						<div class="empty-title">Clipboard history could not be loaded.</div>
-						<div class="empty-body">Copywraith could not read your saved clips. Try again.</div>
-						<div class="empty-actions">
-							<Button onclick={() => void loadEntries()}>Retry</Button>
-						</div>
-					</div>
-				</td>
-			</tr>
-		{:else if listState === 'empty'}
-			<tr class="empty-state-row">
-				<td colspan={columns.length} class="empty-state-cell">
-					<div class="empty-state" role="status">
-						<div class="empty-title">Nothing in your clipboard history yet.</div>
-						<div class="empty-body">
-							Copy some text, a link, or an image. It will show up here.
-						</div>
-					</div>
-				</td>
-			</tr>
-		{:else if listState === 'no-matches'}
-			<tr class="empty-state-row">
-				<td colspan={columns.length} class="empty-state-cell">
-					<div class="empty-state" role="status">
-						<div class="empty-title">No matches for "{$filterText}"</div>
-						<div class="empty-body">Check the spelling, or clear the filter to see everything again.</div>
-						<div class="empty-actions">
-							<Button onclick={clearFilter}>Clear filter</Button>
-						</div>
-					</div>
-				</td>
-			</tr>
-		{:else if listState === 'no-starred'}
-			<tr class="empty-state-row">
-				<td colspan={columns.length} class="empty-state-cell">
-					<div class="empty-state" role="status">
-						<div class="empty-title">No starred clips yet.</div>
-						<div class="empty-body">Star a clip to keep it here.</div>
-						<div class="empty-actions">
-							<Button onclick={showAllEntries}>Show all clips</Button>
-						</div>
-					</div>
-				</td>
-			</tr>
-		{:else if listState === 'no-starred-matches'}
-			<tr class="empty-state-row">
-				<td colspan={columns.length} class="empty-state-cell">
-					<div class="empty-state" role="status">
-						<div class="empty-title">No starred clips match "{$filterText}"</div>
-						<div class="empty-body">
-							Clear the filter to see your starred clips, or show the whole history.
-						</div>
-						<div class="empty-actions">
-							<Button onclick={clearFilter}>Clear filter</Button>
-							<Button onclick={showAllEntries}>Show all clips</Button>
-						</div>
+					<div
+						class="empty-state"
+						role={listState.kind === 'error' ? 'alert' : undefined}
+					>
+						<div class="empty-title">{listState.title}</div>
+						{#if listState.body}
+							<div class="empty-body">{listState.body}</div>
+						{/if}
+						{#if listState.actions.length > 0}
+							<div class="empty-actions">
+								{#each listState.actions as action (action.action)}
+									<Button onclick={() => runListAction(action.action)}>{action.label}</Button>
+								{/each}
+							</div>
+						{/if}
 					</div>
 				</td>
 			</tr>

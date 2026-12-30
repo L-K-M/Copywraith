@@ -63,6 +63,14 @@ function loadStore({ getEntries, isMobile = false } = {}) {
 	return { ...exports, requests, notifications };
 }
 
+const read = (store, key) => {
+	let value;
+	store[key].subscribe((next) => {
+		value = next;
+	})();
+	return value;
+};
+
 const entries = (count, start = 0) =>
 	Array.from({ length: count }, (_, index) => ({
 		id: `entry-${start + index}`,
@@ -116,7 +124,7 @@ test('loading more keeps 100-row pages and stops when the last page is short', a
 	assert.equal(more, false);
 });
 
-test('a failed load shows an error state and clears stale rows', async () => {
+test('a failed background refresh for the same query keeps rows, selection and reports a toast', async () => {
 	let fail = false;
 	const all = entries(5);
 	const store = loadStore({
@@ -126,6 +134,8 @@ test('a failed load shows an error state and clears stale rows', async () => {
 		}
 	});
 	await store.loadEntries();
+	store.selectEntry('entry-2');
+
 	fail = true;
 	const logError = console.error;
 	console.error = () => {};
@@ -134,20 +144,42 @@ test('a failed load shows an error state and clears stale rows', async () => {
 	} finally {
 		console.error = logError;
 	}
-	let list;
-	store.entries.subscribe((value) => { list = value; })();
-	let error;
-	store.loadError.subscribe((value) => { error = value; })();
-	assert.deepEqual(list, []);
-	assert.equal(error, true);
+	assert.equal(read(store, 'entries').length, 5);
+	assert.equal(read(store, 'selectedEntryId'), 'entry-2');
+	assert.equal(read(store, 'loadError'), false);
+	assert.deepEqual(store.notifications, [
+		{ type: 'error', message: 'Failed to load clipboard entries' }
+	]);
+});
+
+test('a failed load for a new query clears stale rows and shows the error state', async () => {
+	let fail = false;
+	const all = entries(5);
+	const store = loadStore({
+		getEntries: ({ offset }) => {
+			if (fail) throw new Error('invented load failure');
+			return all.slice(offset);
+		}
+	});
+	await store.loadEntries();
+	store.filterText.set('new query');
+	fail = true;
+	const logError = console.error;
+	console.error = () => {};
+	try {
+		await store.loadEntries();
+	} finally {
+		console.error = logError;
+	}
+	assert.deepEqual(read(store, 'entries'), []);
+	assert.equal(read(store, 'selectedEntryId'), null);
+	assert.equal(read(store, 'loadError'), true);
 	assert.equal(store.notifications.length, 0);
 
 	fail = false;
 	await store.loadEntries();
-	store.loadError.subscribe((value) => { error = value; })();
-	store.entries.subscribe((value) => { list = value; })();
-	assert.equal(error, false);
-	assert.equal(list.length, 5);
+	assert.equal(read(store, 'loadError'), false);
+	assert.equal(read(store, 'entries').length, 5);
 });
 
 test('clearing filters reloads immediately with the expected options', async () => {
