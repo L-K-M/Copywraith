@@ -82,7 +82,6 @@ const NAMED_KEYS: ReadonlySet<string> = new Set([
 const CODES: Readonly<Record<string, string>> = {
 	Space: 'Space',
 	Enter: 'Enter',
-	NumpadEnter: 'Enter',
 	Tab: 'Tab',
 	Backspace: 'Backspace',
 	Delete: 'Delete',
@@ -114,7 +113,20 @@ const CODES: Readonly<Record<string, string>> = {
 		])
 	),
 	...Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`Digit${index}`, String(index)])),
-	...Object.fromEntries(Array.from({ length: 24 }, (_, index) => [`F${index + 1}`, `F${index + 1}`]))
+	...Object.fromEntries(Array.from({ length: 24 }, (_, index) => [`F${index + 1}`, `F${index + 1}`])),
+	/*
+	 * The number pad has keys of its own. Its Enter is not the Enter above the
+	 * Shift keys: the systems tell them apart, so a shortcut recorded on one
+	 * does not fire on the other.
+	 */
+	...Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`Numpad${index}`, `Numpad${index}`])),
+	NumpadAdd: 'NumpadAdd',
+	NumpadDecimal: 'NumpadDecimal',
+	NumpadDivide: 'NumpadDivide',
+	NumpadEnter: 'NumpadEnter',
+	NumpadEqual: 'NumpadEqual',
+	NumpadMultiply: 'NumpadMultiply',
+	NumpadSubtract: 'NumpadSubtract'
 };
 
 /** How a named key is written on the screen. */
@@ -244,6 +256,16 @@ const KEY_LETTERS_STORAGE = 'copywraith.key-letters';
 
 /** What keys typed when their shortcuts were recorded on this Mac, by code. */
 let keyLetters: Readonly<Record<string, string>> | null = null;
+/** Told when a key typed something new, so that what is shown follows. */
+const letterListeners = new Set<() => void>();
+
+/** Call `listener` when a learned letter changes; the returned function stops that. */
+export function onKeyLettersChanged(listener: () => void): () => void {
+	letterListeners.add(listener);
+	return () => {
+		letterListeners.delete(listener);
+	};
+}
 
 function readKeyLetters(storage: Pick<Storage, 'getItem'>): Readonly<Record<string, string>> {
 	try {
@@ -277,8 +299,12 @@ function lettersTyped(): Readonly<Record<string, string>> {
 /**
  * Remember what a key typed, to show it on a Mac, where a key is taken by its
  * position: Settings would otherwise name it as a US keyboard does, and on a
- * Swiss keyboard `⇧⌘Y` is the key printed Z. With Option down a key types
- * something else again, so nothing is learned from that.
+ * Swiss keyboard `⇧⌘Y` is the key printed Z. Nothing is learned from a press
+ * that types something else than the key's own character: with Option down, or
+ * with Shift down for anything but a letter (`!` for 1, `:` for `;`). A digit
+ * keeps its digit as its name on every layout, as it does on the other
+ * systems. When a key typed what a US keyboard names it, what was learned
+ * for it before is forgotten, for instance after the keyboard was changed.
  */
 export function rememberKeyLetter(
 	event: RecorderKey,
@@ -286,13 +312,18 @@ export function rememberKeyLetter(
 	storage: Pick<Storage, 'getItem' | 'setItem'> = browserStorage() ?? { getItem: () => null, setItem: () => {} }
 ): void {
 	if (platform !== 'macos' || event.altKey || !US_POSITIONS.test(event.code)) return;
+	if (/^Digit\d$/.test(event.code)) return;
 	const typed = event.key;
 	if (typed.length !== 1 || typed.charCodeAt(0) < 0x20) return;
+	const letterTyped = /^[a-z]$/i.test(typed);
+	if (event.shiftKey && !(letterTyped && LETTER_POSITIONS.test(event.code))) return;
 
-	const letter = /^[a-z]$/i.test(typed) ? typed.toUpperCase() : typed;
-	if (letter === CODES[event.code]) return;
-
-	keyLetters = { ...readKeyLetters(storage), [event.code]: letter };
+	const letter = letterTyped ? typed.toUpperCase() : typed;
+	const letters = { ...readKeyLetters(storage) };
+	if (letter === CODES[event.code]) delete letters[event.code];
+	else letters[event.code] = letter;
+	keyLetters = letters;
+	for (const listener of letterListeners) listener();
 	try {
 		storage.setItem(KEY_LETTERS_STORAGE, JSON.stringify(keyLetters));
 	} catch {

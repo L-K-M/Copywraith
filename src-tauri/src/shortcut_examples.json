@@ -27,7 +27,8 @@
     "PageDown",
     "Escape",
     "CapsLock",
-    "Numpad0"
+    "Numpad0",
+    "NumpadEnter"
   ],
   "with_a_modifier": [
     "Ctrl+V",
@@ -38,6 +39,7 @@
     "CmdOrCtrl+Backspace",
     "Ctrl+Home",
     "Alt+PageDown",
-    "Ctrl+Numpad0"
+    "Ctrl+Numpad0",
+    "Ctrl+NumpadEnter"
   ]
 }

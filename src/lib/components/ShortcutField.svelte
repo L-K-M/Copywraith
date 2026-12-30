@@ -1,5 +1,11 @@
 <script lang="ts">
-	import { formatAccelerator, recordKey, rememberKeyLetter, unusableKeySentence } from '#lib/util/shortcut.ts';
+	import {
+		formatAccelerator,
+		onKeyLettersChanged,
+		recordKey,
+		rememberKeyLetter,
+		unusableKeySentence
+	} from '#lib/util/shortcut.ts';
 	import { platform } from '#lib/util/platform.ts';
 
 	interface Props {
@@ -25,7 +31,14 @@
 	/** The key whose press is about to click this button and start a recording. */
 	let clickingKey: string | null = null;
 
-	let shown = $derived(formatAccelerator(value, $platform));
+	// What a key typed is kept outside Svelte; this counts the changes so that
+	// every row shows them, not only the one that was recorded.
+	let lettersVersion = $state(0);
+	$effect(() => onKeyLettersChanged(() => (lettersVersion += 1)));
+	let shown = $derived.by(() => {
+		void lettersVersion;
+		return formatAccelerator(value, $platform);
+	});
 	let labelId = $derived(`${id}-label`);
 	let problemId = $derived(`${id}-problem`);
 	let describedBy = $derived(problem ? `${problemId} ${hintId}` : hintId);
