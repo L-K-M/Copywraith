@@ -185,10 +185,6 @@ async fn auth_setup(
         ));
     }
 
-    // Record that migration is needed before auth.json makes the server
-    // active. If the process stops during or after setup, unlocking resumes
-    // from this marker instead of leaving plaintext rows behind.
-    state.storage.set_encryption_migration_pending(true)?;
     crypto.setup_password(&req.password)?;
 
     let dek = crypto
@@ -196,15 +192,14 @@ async fn auth_setup(
         .ok_or_else(|| anyhow::anyhow!("DEK not available after setup"))?;
     drop(crypto); // release crypto lock before touching storage
 
-    match state.storage.migrate_encryption_if_pending(&dek) {
-        Ok(true) => tracing::info!("Migrated existing data to encrypted storage"),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                "Encryption migration hit an error; it will retry later: {}",
-                error
-            )
-        }
+    // Setup waits for the maintenance so a successful answer means existing
+    // rows and blobs have been processed (unless a failure was logged).
+    let _ = state.storage.claim_encryption_migration();
+    if let Err(error) = state.storage.run_encryption_migration(&dek) {
+        tracing::warn!(
+            "Encryption migration hit an error; it will retry after the next start: {}",
+            error
+        );
     }
 
     Ok(StatusCode::OK)
@@ -240,16 +235,7 @@ async fn auth_unlock(
     };
 
     if let Some(dek) = dek {
-        match state.storage.retry_encryption_migration(&dek) {
-            Ok(true) => tracing::info!("Resumed encrypted storage migration"),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(
-                    "Encryption migration hit an error; it will retry later: {}",
-                    error
-                )
-            }
-        }
+        start_encryption_migration(&state, dek);
     }
 
     Ok(StatusCode::OK)
@@ -276,7 +262,7 @@ async fn auth_change_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
 
     if req.new_password.len() < 8 {
         return Err(AppError::BadRequest(
@@ -310,7 +296,7 @@ async fn auth_lock(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
     let mut crypto = state.crypto.lock().unwrap();
     crypto.lock();
     Ok(StatusCode::OK)
@@ -364,7 +350,7 @@ async fn create_entry(
     headers: HeaderMap,
     Json(req): Json<CreateEntryRequest>,
 ) -> Result<(StatusCode, Json<CreateEntryResponse>), AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
 
     // Cap individual text fields. The global body limit
     // (COPYWRAITH_MAX_BODY_BYTES) bounds the whole request, but without a
@@ -439,7 +425,7 @@ async fn list_entries(
     headers: HeaderMap,
     Query(params): Query<ListEntriesParams>,
 ) -> Result<Json<ListEntriesResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
 
     if params.before_id.is_some() && params.before_updated_at.is_none() {
         return Err(AppError::BadRequest(
@@ -515,7 +501,7 @@ async fn get_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<EntryResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
     validate_entry_id(&id)?;
 
     let dek = get_dek(&state);
@@ -561,7 +547,7 @@ async fn update_entry(
     Path(id): Path<String>,
     Json(req): Json<UpdateEntryRequest>,
 ) -> Result<Json<EntryResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
     validate_entry_id(&id)?;
 
     if let Some(starred) = req.starred {
@@ -609,7 +595,7 @@ async fn delete_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
     validate_entry_id(&id)?;
 
     let deleted = state.storage.delete_entry(&id)?;
@@ -643,7 +629,7 @@ async fn get_blob(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    ensure_authorized(&state, &headers)?;
     validate_entry_id(&id)?;
 
     let dek = get_dek(&state);
@@ -764,9 +750,27 @@ fn validate_entry_id(id: &str) -> Result<(), AppError> {
 // Auth helpers
 // ---------------------------------------------------------------------------
 
+/// Start the one automatic encryption-maintenance run for this process on its
+/// own thread. Requests continue while rows are migrated in batches and blobs
+/// are scanned; only database lock contention can delay them.
+fn start_encryption_migration(state: &Arc<AppState>, dek: [u8; 32]) {
+    if !state.storage.claim_encryption_migration() {
+        return;
+    }
+    let state_for_thread = state.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = state_for_thread.storage.run_encryption_migration(&dek) {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry after the next start: {}",
+                error
+            );
+        }
+    });
+}
+
 /// Extract password from Bearer token and verify.
 /// Password must be configured; if not, returns 403 (setup required).
-fn ensure_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+fn ensure_authorized(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), AppError> {
     let dek = {
         let mut crypto = state.crypto.lock().unwrap();
 
@@ -788,19 +792,10 @@ fn ensure_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), AppErr
             .ok_or_else(|| anyhow::anyhow!("DEK unavailable after authorization"))?
     };
 
-    // Finish any migration interrupted by a crash before touching data. A
-    // migration error is logged and retried later rather than failing this
-    // request, which can still read migrated or still-plaintext data.
-    match state.storage.migrate_encryption_if_pending(&dek) {
-        Ok(true) => tracing::info!("Resumed encrypted storage migration"),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                "Encryption migration hit an error; it will retry later: {}",
-                error
-            )
-        }
-    }
+    // Existing servers without done markers get their plaintext remnants
+    // cleaned up in a background thread; this request keeps serving and only
+    // waits for one database batch or the VACUUM if they contend for the lock.
+    start_encryption_migration(state, dek);
 
     Ok(())
 }
@@ -1007,7 +1002,7 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!state.storage.encryption_migration_pending().unwrap());
+            assert!(state.storage.encryption_migration_complete());
 
             let conn = rusqlite::Connection::open(dir.path().join("copywraith.db")).unwrap();
             let stored_text: String = conn
@@ -1055,6 +1050,86 @@ mod tests {
 
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn an_existing_encrypted_server_cleans_plaintext_after_the_first_authorized_request() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::content::hash_bytes;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        crypto.setup_password("fixture-password").unwrap();
+        let dek = crypto.get_dek().unwrap();
+        let marker = "old-server-cleartext-marker-ABCDEFGHIJKLMNOPQRSTUV";
+        let flavors = ClipboardFlavors {
+            text_plain: Some(marker.to_string()),
+            ..Default::default()
+        };
+        let (entry, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                &hash_bytes(marker.as_bytes()),
+                None,
+            )
+            .unwrap();
+        // Old server migration encrypted rows in place without VACUUM and
+        // without the new version markers.
+        storage.encrypt_all_entries(&dek).unwrap();
+        let contains_marker = |dir: &std::path::Path| {
+            ["copywraith.db", "copywraith.db-wal", "copywraith.db-shm"]
+                .into_iter()
+                .any(|name| {
+                    std::fs::read(dir.join(name)).is_ok_and(|bytes| {
+                        bytes
+                            .windows(marker.len())
+                            .any(|window| window == marker.as_bytes())
+                    })
+                })
+        };
+        assert!(contains_marker(dir.path()));
+        assert!(storage.encryption_migration_needed());
+
+        let state = Arc::new(crate::AppState {
+            storage,
+            crypto: std::sync::Mutex::new(crypto),
+        });
+        let app = super::router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for _ in 0..200 {
+            if state.storage.encryption_migration_complete() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(state.storage.encryption_migration_complete());
+        assert!(!contains_marker(dir.path()));
+        let stored = state
+            .storage
+            .get_entry(&entry.id, Some(&dek))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.text_content.as_deref(), Some(marker));
     }
 
     #[tokio::test]

@@ -15,7 +15,8 @@ pub struct Storage {
     db: Mutex<Connection>,
     blob_dir: PathBuf,
     migration_lock: Mutex<()>,
-    migration_pending: AtomicBool,
+    rows_encrypted: AtomicBool,
+    blobs_encrypted: AtomicBool,
     migration_attempted: AtomicBool,
     blob_lock: Mutex<()>,
 }
@@ -43,12 +44,13 @@ type StoredTextFields = (
 const FLAVOR_BACKFILL_VERSION_KEY: &str = "flavor_backfill_version";
 const FLAVOR_BACKFILL_VERSION: i64 = 1;
 
-/// Set before `auth.json` is published and cleared only after every existing
-/// row and blob has been migrated to encrypted storage. If the process stops
-/// part-way, the next unlock resumes the migration from this marker.
-const ENCRYPTION_MIGRATION_KEY: &str = "encryption_migration_pending";
-const ENCRYPTION_ENTRIES_DONE_KEY: &str = "encryption_entries_done";
-const ENCRYPTION_CLEANUP_DONE_KEY: &str = "encryption_cleanup_done";
+/// Done markers for the encrypted-storage versions. They are written only
+/// after that part of the work is complete, so a crash at any point simply
+/// leaves the marker missing and the next start repeats the idempotent step.
+/// Existing servers with a password but without these markers get their
+/// plaintext remnants cleaned up once after upgrading.
+const ENCRYPTED_ROWS_VERSION_KEY: &str = "encrypted_rows_version";
+const ENCRYPTED_BLOBS_VERSION_KEY: &str = "encrypted_blobs_version";
 
 /// Rows read per batch while migrating the entries table. Keeps memory bounded
 /// on large histories.
@@ -533,21 +535,25 @@ impl Storage {
         ensure_flavor_columns_backfilled(&conn)?;
         ensure_entries_fts_schema(&conn)?;
         cleanup_stale_blob_temp_files(&blob_dir)?;
-        let migration_pending = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                params![ENCRYPTION_MIGRATION_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .as_deref()
-            == Some("1");
+        let version_marker = |key: &str| -> anyhow::Result<bool> {
+            let value: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM metadata WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(value.is_some())
+        };
+        let rows_encrypted = version_marker(ENCRYPTED_ROWS_VERSION_KEY)?;
+        let blobs_encrypted = version_marker(ENCRYPTED_BLOBS_VERSION_KEY)?;
 
         Ok(Self {
             db: Mutex::new(conn),
             blob_dir,
             migration_lock: Mutex::new(()),
-            migration_pending: AtomicBool::new(migration_pending),
+            rows_encrypted: AtomicBool::new(rows_encrypted),
+            blobs_encrypted: AtomicBool::new(blobs_encrypted),
             migration_attempted: AtomicBool::new(false),
             blob_lock: Mutex::new(()),
         })
@@ -961,188 +967,95 @@ impl Storage {
         write_file_atomic(&self.blob_dir, hash, &stored)
     }
 
-    pub fn encryption_migration_pending(&self) -> anyhow::Result<bool> {
-        Ok(self.migration_pending.load(Ordering::SeqCst))
+    /// True until both the rows/search-index cleanup and the blob scan have
+    /// completed under the current password.
+    pub fn encryption_migration_needed(&self) -> bool {
+        !self.rows_encrypted.load(Ordering::SeqCst) || !self.blobs_encrypted.load(Ordering::SeqCst)
     }
 
-    fn metadata_flag(&self, key: &str) -> anyhow::Result<bool> {
-        let db = self.db.lock().unwrap();
-        let value: Option<String> = db
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(value.as_deref() == Some("1"))
+    pub fn encryption_migration_complete(&self) -> bool {
+        self.rows_encrypted.load(Ordering::SeqCst) && self.blobs_encrypted.load(Ordering::SeqCst)
     }
 
-    fn set_metadata_flag(&self, key: &str, value: bool) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
-        if value {
-            db.execute(
-                "INSERT INTO metadata (key, value) VALUES (?1, '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key],
-            )?;
-        } else {
-            db.execute("DELETE FROM metadata WHERE key = ?1", params![key])?;
+    /// Claim this process's one automatic background migration attempt.
+    /// Returns true only for the first caller while work is still needed.
+    pub fn claim_encryption_migration(&self) -> bool {
+        if !self.encryption_migration_needed() {
+            return false;
         }
+        !self.migration_attempted.swap(true, Ordering::SeqCst)
+    }
+
+    fn set_version_marker(&self, key: &str) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key],
+        )?;
         Ok(())
     }
 
-    pub fn set_encryption_migration_pending(&self, pending: bool) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
-        if pending {
-            db.execute_batch("BEGIN IMMEDIATE;")?;
-            let result = (|| -> anyhow::Result<()> {
-                db.execute(
-                    "INSERT INTO metadata (key, value) VALUES (?1, '1')
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![ENCRYPTION_MIGRATION_KEY],
-                )?;
-                db.execute(
-                    "DELETE FROM metadata WHERE key IN (?1, ?2)",
-                    params![ENCRYPTION_ENTRIES_DONE_KEY, ENCRYPTION_CLEANUP_DONE_KEY],
-                )?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => db.execute_batch("COMMIT;")?,
-                Err(error) => {
-                    let _ = db.execute_batch("ROLLBACK;");
-                    return Err(error);
-                }
-            }
-        } else {
-            db.execute(
-                "DELETE FROM metadata WHERE key IN (?1, ?2, ?3)",
-                params![
-                    ENCRYPTION_MIGRATION_KEY,
-                    ENCRYPTION_ENTRIES_DONE_KEY,
-                    ENCRYPTION_CLEANUP_DONE_KEY
-                ],
-            )?;
-        }
-        self.migration_pending.store(pending, Ordering::SeqCst);
-        if pending {
-            self.migration_attempted.store(false, Ordering::SeqCst);
-        }
-        Ok(())
-    }
-
-    /// Resume the plaintext-to-encrypted migration once per process. A failure
-    /// on one row or file is logged and does not fail the caller; the marker
-    /// stays set for the next start or explicit unlock retry.
-    pub fn migrate_encryption_if_pending(&self, dek: &[u8; 32]) -> anyhow::Result<bool> {
-        self.run_encryption_migration(dek, false)
-    }
-
-    /// Explicit retry, used by `/auth/unlock`, even if an earlier attempt in
-    /// this process failed on an unreadable file.
-    pub fn retry_encryption_migration(&self, dek: &[u8; 32]) -> anyhow::Result<bool> {
-        self.run_encryption_migration(dek, true)
-    }
-
-    fn run_encryption_migration(&self, dek: &[u8; 32], force: bool) -> anyhow::Result<bool> {
-        if !self.migration_pending.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        if !force && self.migration_attempted.swap(true, Ordering::SeqCst) {
-            return Ok(false);
-        }
-        if force {
-            self.migration_attempted.store(true, Ordering::SeqCst);
-        }
-
+    /// Run whichever parts of the encrypted-storage maintenance are not done.
+    /// Every step is idempotent, so a crash at any point is repaired by the
+    /// next run. A failure in one part is logged and left undone for the next
+    /// start instead of failing requests.
+    pub fn run_encryption_migration(&self, dek: &[u8; 32]) -> anyhow::Result<()> {
         let _guard = self.migration_lock.lock().unwrap();
-        if !self.migration_pending.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
 
-        let entries_done = match self.metadata_flag(ENCRYPTION_ENTRIES_DONE_KEY) {
-            Ok(done) => done,
-            Err(error) => {
-                tracing::warn!("Could not read encryption migration state: {}", error);
-                return Ok(true);
-            }
-        };
-        if !entries_done {
-            match self.encrypt_all_entries(dek) {
-                Ok(()) => {
-                    if let Err(error) = self.set_metadata_flag(ENCRYPTION_ENTRIES_DONE_KEY, true) {
-                        tracing::warn!("Could not record migrated entries: {}", error);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "Encryption migration could not encrypt all entries; will retry on the next start or unlock: {}",
-                        error
-                    );
-                }
-            }
-        }
-
-        let entries_done = self
-            .metadata_flag(ENCRYPTION_ENTRIES_DONE_KEY)
-            .unwrap_or(false);
-        let cleanup_done = self
-            .metadata_flag(ENCRYPTION_CLEANUP_DONE_KEY)
-            .unwrap_or(false);
-        if entries_done && !cleanup_done {
-            match self.cleanup_encrypted_storage() {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        "Could not compact the encrypted database yet (VACUUM needs roughly the database size in free space); keeping the migration marker and retrying later: {}",
-                        error
-                    );
-                }
-            }
-        }
-
-        let blobs_ok = match self.encrypt_all_blobs(dek) {
-            Ok(0) => true,
-            Ok(failed) => {
+        if !self.rows_encrypted.load(Ordering::SeqCst) {
+            let mut rows_ok = true;
+            if let Err(error) = self.encrypt_all_entries(dek) {
                 tracing::warn!(
-                    "Encryption migration skipped {} unreadable or unwritable blob file(s); will retry on the next start or unlock",
-                    failed
-                );
-                false
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "Encryption migration could not scan blobs; will retry on the next start or unlock: {}",
+                    "Encryption migration could not encrypt all entries; will retry after the next start: {}",
                     error
                 );
-                false
+                rows_ok = false;
             }
-        };
-
-        let entries_done = self
-            .metadata_flag(ENCRYPTION_ENTRIES_DONE_KEY)
-            .unwrap_or(false);
-        let cleanup_done = self
-            .metadata_flag(ENCRYPTION_CLEANUP_DONE_KEY)
-            .unwrap_or(false);
-        if entries_done && cleanup_done && blobs_ok {
-            self.set_encryption_migration_pending(false)?;
+            if rows_ok {
+                if let Err(error) = self.cleanup_encrypted_storage() {
+                    tracing::warn!(
+                        "Could not compact the encrypted database yet (VACUUM needs roughly the database size in free space); will retry after the next start: {}",
+                        error
+                    );
+                    rows_ok = false;
+                }
+            }
+            if rows_ok {
+                match self.set_version_marker(ENCRYPTED_ROWS_VERSION_KEY) {
+                    Ok(()) => self.rows_encrypted.store(true, Ordering::SeqCst),
+                    Err(error) => tracing::warn!(
+                        "Could not record the encrypted rows version; will retry after the next start: {}",
+                        error
+                    ),
+                }
+            }
         }
 
-        Ok(true)
+        if !self.blobs_encrypted.load(Ordering::SeqCst) {
+            match self.encrypt_all_blobs(dek) {
+                Ok(0) => match self.set_version_marker(ENCRYPTED_BLOBS_VERSION_KEY) {
+                    Ok(()) => self.blobs_encrypted.store(true, Ordering::SeqCst),
+                    Err(error) => tracing::warn!(
+                        "Could not record the encrypted blobs version; will retry after the next start: {}",
+                        error
+                    ),
+                },
+                Ok(failed) => tracing::warn!(
+                    "Encryption migration could not read or replace {} blob file(s); will retry after the next start",
+                    failed
+                ),
+                Err(error) => tracing::warn!(
+                    "Encryption migration could not scan blobs; will retry after the next start: {}",
+                    error
+                ),
+            }
+        }
+
+        Ok(())
     }
 
-    /// Rebuild the search index, VACUUM away plaintext free pages and old
-    /// index contents, and truncate the WAL. VACUUM needs free disk space
-    /// roughly equal to the database file; on failure the caller keeps the
-    /// migration marker and keeps serving.
-    fn cleanup_encrypted_storage(&self) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
-        rebuild_entries_fts(&db)?;
-        // Flush and truncate the WAL before and after VACUUM so old plaintext
-        // frames are not copied back into the main database by a checkpoint.
-        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        db.execute_batch("VACUUM;")?;
+    fn checkpoint_truncate(db: &Connection) -> anyhow::Result<()> {
         let (busy, _, _): (i64, i64, i64) =
             db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1150,11 +1063,21 @@ impl Storage {
         if busy != 0 {
             anyhow::bail!("WAL checkpoint was busy");
         }
-        db.execute(
-            "INSERT INTO metadata (key, value) VALUES (?1, '1')
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![ENCRYPTION_CLEANUP_DONE_KEY],
-        )?;
+        Ok(())
+    }
+
+    /// Rebuild the search index, VACUUM away plaintext free pages and old
+    /// index contents, and truncate the WAL. VACUUM needs free disk space
+    /// roughly equal to the database file; on failure the caller leaves the
+    /// rows version missing and keeps serving.
+    fn cleanup_encrypted_storage(&self) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        rebuild_entries_fts(&db)?;
+        // Flush and truncate the WAL before and after VACUUM so old plaintext
+        // frames are not copied back into the main database by a checkpoint.
+        Self::checkpoint_truncate(&db)?;
+        db.execute_batch("VACUUM;")?;
+        Self::checkpoint_truncate(&db)?;
         Ok(())
     }
 
@@ -1312,7 +1235,7 @@ impl Storage {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    tracing::warn!("Could not read a blob directory entry: {}", error);
+                    tracing::debug!("Could not read a blob directory entry: {}", error);
                     failed += 1;
                     continue;
                 }
@@ -1332,7 +1255,7 @@ impl Storage {
                 Ok(data) => data,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Could not read blob {} during migration: {}",
                         file_name,
                         error
@@ -1358,7 +1281,7 @@ impl Storage {
             let encrypted = match crypto::encrypt_blob(dek, &data) {
                 Ok(encrypted) => encrypted,
                 Err(error) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Could not encrypt blob {} during migration: {}",
                         file_name,
                         error
@@ -1368,7 +1291,7 @@ impl Storage {
                 }
             };
             if let Err(error) = write_file_atomic(&self.blob_dir, &file_name, &encrypted) {
-                tracing::warn!(
+                tracing::debug!(
                     "Could not replace blob {} during migration: {}",
                     file_name,
                     error
@@ -1549,9 +1472,10 @@ mod crash_safety_tests {
             .unwrap();
         let raw_blob_before = std::fs::read(dir.path().join("blobs").join(&blob_hash)).unwrap();
 
-        storage.set_encryption_migration_pending(true).unwrap();
-        assert!(storage.migrate_encryption_if_pending(&new_dek).unwrap());
-        assert!(!storage.encryption_migration_pending().unwrap());
+        assert!(storage.encryption_migration_needed());
+        assert!(storage.claim_encryption_migration());
+        storage.run_encryption_migration(&new_dek).unwrap();
+        assert!(storage.encryption_migration_complete());
 
         let raw_text_after: String = Connection::open(dir.path().join("copywraith.db"))
             .unwrap()
@@ -1591,9 +1515,9 @@ mod crash_safety_tests {
                 None,
             ));
         }
-        storage.set_encryption_migration_pending(true).unwrap();
-        assert!(storage.migrate_encryption_if_pending(&test_dek()).unwrap());
-        assert!(!storage.encryption_migration_pending().unwrap());
+        assert!(storage.claim_encryption_migration());
+        storage.run_encryption_migration(&test_dek()).unwrap();
+        assert!(storage.encryption_migration_complete());
 
         let assert_no_plaintext = || {
             for name in ["copywraith.db", "copywraith.db-wal", "copywraith.db-shm"] {
@@ -1623,7 +1547,7 @@ mod crash_safety_tests {
 
     #[cfg(unix)]
     #[test]
-    fn migration_skips_an_unreadable_blob_and_retries_only_on_unlock() {
+    fn migration_skips_an_unreadable_blob_and_retries_on_the_next_start() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1634,30 +1558,136 @@ mod crash_safety_tests {
         blob_entry(&storage, second, "second-unreadable-test", None);
         let first_path = dir.path().join("blobs").join(hash_bytes(first));
         let second_path = dir.path().join("blobs").join(hash_bytes(second));
-        storage.set_encryption_migration_pending(true).unwrap();
         std::fs::set_permissions(&second_path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let dek = test_dek();
-        assert!(storage.migrate_encryption_if_pending(&dek).unwrap());
-        // The readable blob was migrated; the marker stays for the failed one;
-        // a normal request does not retry in a loop.
-        assert!(storage.encryption_migration_pending().unwrap());
+        assert!(storage.claim_encryption_migration());
+        assert!(!storage.claim_encryption_migration());
+        storage.run_encryption_migration(&dek).unwrap();
+        // Rows are done; the unreadable blob keeps the blobs marker missing.
+        assert!(storage.encryption_migration_needed());
+        assert!(!storage.encryption_migration_complete());
         let stored_first = std::fs::read(&first_path).unwrap();
         assert!(crypto::is_encrypted_blob(&stored_first));
         assert_eq!(crypto::decrypt_blob(&dek, &stored_first).unwrap(), first);
-        assert!(!storage.migrate_encryption_if_pending(&dek).unwrap());
-        // Reads still work while migration is pending.
+        // Reads still work while a blob is pending.
         let (entries, _) = storage
             .list_entries(50, 0, None, None, None, false, None, Some(&dek))
             .unwrap();
         assert_eq!(entries.len(), 2);
+        drop(storage);
 
         std::fs::set_permissions(&second_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(storage.retry_encryption_migration(&dek).unwrap());
-        assert!(!storage.encryption_migration_pending().unwrap());
+        let storage = Storage::new(dir.path()).unwrap();
+        assert!(storage.encryption_migration_needed());
+        assert!(storage.claim_encryption_migration());
+        storage.run_encryption_migration(&dek).unwrap();
+        assert!(storage.encryption_migration_complete());
         let stored_second = std::fs::read(&second_path).unwrap();
         assert!(crypto::is_encrypted_blob(&stored_second));
         assert_eq!(crypto::decrypt_blob(&dek, &stored_second).unwrap(), second);
+    }
+
+    #[test]
+    fn crash_after_each_migration_step_is_idempotent() {
+        let dek = test_dek();
+        let text = "plain text surviving a crash";
+        let blob = b"plain blob surviving a crash";
+
+        // Crash after row batches but before the search-index cleanup/VACUUM.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::new(dir.path()).unwrap();
+            let id = text_entry(&storage, text, "crash-row-text", None);
+            blob_entry(&storage, blob, "crash-row-blob", None);
+            storage.encrypt_all_entries(&dek).unwrap();
+            drop(storage);
+
+            let storage = Storage::new(dir.path()).unwrap();
+            assert!(storage.encryption_migration_needed());
+            assert!(storage.claim_encryption_migration());
+            storage.run_encryption_migration(&dek).unwrap();
+            assert!(storage.encryption_migration_complete());
+            assert_eq!(
+                storage
+                    .get_entry(&id, Some(&dek))
+                    .unwrap()
+                    .unwrap()
+                    .text_content
+                    .as_deref(),
+                Some(text)
+            );
+        }
+
+        // Crash after VACUUM/WAL cleanup but before the rows marker is written.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::new(dir.path()).unwrap();
+            let id = text_entry(&storage, text, "crash-clean-text", None);
+            blob_entry(&storage, blob, "crash-clean-blob", None);
+            storage.encrypt_all_entries(&dek).unwrap();
+            storage.cleanup_encrypted_storage().unwrap();
+            drop(storage);
+
+            let storage = Storage::new(dir.path()).unwrap();
+            assert!(storage.encryption_migration_needed());
+            assert!(storage.claim_encryption_migration());
+            storage.run_encryption_migration(&dek).unwrap();
+            assert!(storage.encryption_migration_complete());
+            assert_eq!(
+                storage
+                    .get_entry(&id, Some(&dek))
+                    .unwrap()
+                    .unwrap()
+                    .text_content
+                    .as_deref(),
+                Some(text)
+            );
+        }
+
+        // Crash after blobs were encrypted but before the blobs marker.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::new(dir.path()).unwrap();
+            let id = blob_entry(&storage, blob, "crash-blob-blob", None);
+            assert_eq!(storage.encrypt_all_blobs(&dek).unwrap(), 0);
+            drop(storage);
+
+            let storage = Storage::new(dir.path()).unwrap();
+            assert!(storage.encryption_migration_needed());
+            assert!(storage.claim_encryption_migration());
+            storage.run_encryption_migration(&dek).unwrap();
+            assert!(storage.encryption_migration_complete());
+            let hash = storage
+                .get_entry(&id, Some(&dek))
+                .unwrap()
+                .unwrap()
+                .blob_hash
+                .unwrap();
+            let stored = storage.get_blob(&hash).unwrap().unwrap();
+            assert_eq!(crypto::decrypt_blob(&dek, &stored).unwrap(), blob);
+        }
+    }
+
+    #[test]
+    fn a_second_start_after_migration_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dek = test_dek();
+        let storage = Storage::new(dir.path()).unwrap();
+        text_entry(&storage, "done already", "second-start-hash", None);
+        assert!(storage.claim_encryption_migration());
+        storage.run_encryption_migration(&dek).unwrap();
+        assert!(storage.encryption_migration_complete());
+        drop(storage);
+
+        let db_path = dir.path().join("copywraith.db");
+        let modified_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+        let reopened = Storage::new(dir.path()).unwrap();
+        assert!(!reopened.encryption_migration_needed());
+        assert!(!reopened.claim_encryption_migration());
+        reopened.run_encryption_migration(&dek).unwrap();
+        let modified_after = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+        assert_eq!(modified_after, modified_before);
     }
 
     #[test]
@@ -1692,21 +1722,20 @@ mod crash_safety_tests {
             let prefixed_id = text_entry(&storage, prefixed_text, "prefixed-hash", None);
             let blob_id = blob_entry(&storage, magic_blob, "magic-blob-hash", None);
             let _ = blob_entry(&storage, plain_blob, "plain-blob-hash", None);
-            storage.set_encryption_migration_pending(true).unwrap();
             (plain_id, prefixed_id, blob_id)
         };
 
-        // Interrupted after rows were encrypted and before blobs were touched.
+        // Interrupted after rows were encrypted and before cleanup/blobs.
         let storage = Storage::new(dir.path()).unwrap();
         storage.encrypt_all_entries(&dek).unwrap();
-        assert!(storage.encryption_migration_pending().unwrap());
+        assert!(storage.encryption_migration_needed());
         drop(storage);
 
         let storage = Storage::new(dir.path()).unwrap();
-        assert!(storage.migrate_encryption_if_pending(&dek).unwrap());
-        assert!(!storage.encryption_migration_pending().unwrap());
-        // A second call does no work.
-        assert!(!storage.migrate_encryption_if_pending(&dek).unwrap());
+        assert!(storage.claim_encryption_migration());
+        storage.run_encryption_migration(&dek).unwrap();
+        assert!(storage.encryption_migration_complete());
+        assert!(!storage.encryption_migration_needed());
 
         assert_eq!(
             storage
