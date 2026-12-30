@@ -7,7 +7,7 @@
  */
 export function bearerPasswordProblem(password: string): string | null {
 	if (!/^[\x20-\x7e]*$/.test(password)) {
-		return 'Passwords can only contain A to Z, digits, punctuation and spaces; no accents or umlauts, because clients send them in an HTTP header.';
+		return 'Passwords can only contain the letters a to z and A to Z, digits, punctuation and spaces, because clients send them in an HTTP header. Accents and umlauts are not possible.';
 	}
 	if (password.startsWith(' ') || password.endsWith(' ')) {
 		return 'Passwords cannot start or end with a space.';
