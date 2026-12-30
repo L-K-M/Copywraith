@@ -55,7 +55,7 @@ fn handle_clipboard_change(
 ) {
     let source_app = read_cached_source_app(app);
 
-    let payload = match clipboard.read() {
+    let (payload, local_only) = match clipboard.read_with_local_only() {
         Ok(payload) => payload,
         Err(error) => {
             log::error!("Failed to capture clipboard: {error}");
@@ -74,6 +74,7 @@ fn handle_clipboard_change(
                 Some(&bytes),
                 &content_hash,
                 source_app.as_deref(),
+                local_only,
             );
             return;
         }
@@ -89,6 +90,7 @@ fn handle_clipboard_change(
                     Some(&bytes),
                     &content_hash,
                     source_app.as_deref(),
+                    local_only,
                 );
                 return;
             }
@@ -106,6 +108,7 @@ fn handle_clipboard_change(
                 None,
                 &content_hash,
                 source_app.as_deref(),
+                local_only,
             );
             return;
         }
@@ -136,6 +139,7 @@ fn handle_clipboard_change(
             None,
             &content_hash,
             source_app.as_deref(),
+            local_only,
         );
     }
 }
@@ -166,22 +170,26 @@ fn store_entry(
     blob_content: Option<&[u8]>,
     content_hash: &str,
     source_app: Option<&str>,
+    local_only: bool,
 ) {
-    match storage.insert_entry(
+    match storage.insert_entry_with_local_only(
         content_type,
         flavors,
         blob_content,
         content_hash,
         source_app,
+        local_only,
     ) {
         Ok(Some(entry)) => {
             let _ = app.emit("clipboard-updated", ());
-            // Trigger background sync
-            let sync = sync_client.clone();
-            let storage = storage.clone();
-            tauri::async_runtime::spawn(async move {
-                sync.sync_entry(&entry, &storage).await;
-            });
+            if !local_only {
+                // Trigger background sync
+                let sync = sync_client.clone();
+                let storage = storage.clone();
+                tauri::async_runtime::spawn(async move {
+                    sync.sync_entry(&entry, &storage).await;
+                });
+            }
         }
         Ok(None) => {
             // Duplicate content — still notify frontend of potential reorder

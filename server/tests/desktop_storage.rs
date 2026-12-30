@@ -315,3 +315,56 @@ fn all_entry_generators_preserve_identifier_json_format() {
         );
     }
 }
+
+#[test]
+fn local_only_captures_are_never_pushed_and_clear_when_recopied_normally() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = LocalStorage::new(dir.path()).unwrap();
+    let flavors = ClipboardFlavors {
+        text_plain: Some("invented local-only note".into()),
+        ..Default::default()
+    };
+    let hash = flavors.payload_hash(ContentType::Text, None);
+    let entry = db
+        .insert_entry_with_local_only(
+            ContentType::Text,
+            &flavors,
+            None,
+            &hash,
+            Some("Windows app"),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(db.get_unsynced_entries().unwrap().is_empty());
+
+    // Recopying the same content without the marker makes it syncable again.
+    assert!(db
+        .insert_entry_with_local_only(
+            ContentType::Text,
+            &flavors,
+            None,
+            &hash,
+            Some("Another app"),
+            false,
+        )
+        .unwrap()
+        .is_none());
+    let unsynced = db.get_unsynced_entries().unwrap();
+    assert_eq!(unsynced.len(), 1);
+    assert_eq!(unsynced[0].id, entry.id);
+
+    // And a later local-only copy hides it from the push queue again.
+    assert!(db
+        .insert_entry_with_local_only(
+            ContentType::Text,
+            &flavors,
+            None,
+            &hash,
+            Some("Windows app"),
+            true,
+        )
+        .unwrap()
+        .is_none());
+    assert!(db.get_unsynced_entries().unwrap().is_empty());
+}
