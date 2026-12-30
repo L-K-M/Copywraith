@@ -170,15 +170,24 @@ fn wait_for_modifiers_released(
     !modifiers_held()
 }
 
+// NSEventModifierFlagShift (0x20000), Control (0x40000) and Option (0x80000).
+// Command is deliberately absent: it is part of Cmd+V itself and a held
+// Command (for example after Cmd+2) does not change the paste. Caps Lock
+// (0x10000) and Fn (0x800000) are outside the mask for the same reason.
+#[cfg(any(target_os = "macos", test))]
+const MODIFIERS_THAT_CHANGE_PASTE: usize = 0x000E_0000;
+
+#[cfg(any(target_os = "macos", test))]
+fn modifiers_that_change_paste(flags: usize) -> bool {
+    flags & MODIFIERS_THAT_CHANGE_PASTE != 0
+}
+
 #[cfg(target_os = "macos")]
 fn modifiers_held() -> bool {
     use tauri_nspanel::objc::{class, msg_send, sel, sel_impl};
 
-    // NSEventModifierFlagShift through NSEventModifierFlagCommand. Caps Lock
-    // and Fn do not interfere with pasting and must not block the wait.
-    const PASTE_MODIFIER_MASK: usize = 0x001E_0000;
     let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
-    flags & PASTE_MODIFIER_MASK != 0
+    modifiers_that_change_paste(flags)
 }
 
 /// Simulate a paste keystroke.
@@ -190,8 +199,8 @@ fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
     #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
         // The global shortcut fires on release, but its modifiers can still be
-        // down for a moment. Wait briefly so Cmd+V is not read as about Paste
-        // and Match Style or ignored by the target app.
+        // down for a moment. Wait briefly so Cmd+V is not read as Paste and
+        // Match Style or ignored by the target app.
         if !wait_for_modifiers_released(
             modifiers_held,
             std::thread::sleep,
@@ -460,6 +469,28 @@ fn sanitize_target_app_name(app_name: String) -> Option<String> {
 #[cfg(test)]
 mod modifier_wait_tests {
     use super::*;
+
+    #[test]
+    fn only_shift_control_and_option_change_the_paste() {
+        const CAPS_LOCK: usize = 1 << 16;
+        const SHIFT: usize = 1 << 17;
+        const CONTROL: usize = 1 << 18;
+        const OPTION: usize = 1 << 19;
+        const COMMAND: usize = 1 << 20;
+        const FUNCTION: usize = 1 << 23;
+
+        assert!(!modifiers_that_change_paste(0));
+        assert!(!modifiers_that_change_paste(COMMAND));
+        assert!(!modifiers_that_change_paste(CAPS_LOCK));
+        assert!(!modifiers_that_change_paste(FUNCTION));
+        assert!(!modifiers_that_change_paste(CAPS_LOCK | COMMAND | FUNCTION));
+        assert!(modifiers_that_change_paste(COMMAND | SHIFT));
+        assert!(modifiers_that_change_paste(COMMAND | CONTROL));
+        assert!(modifiers_that_change_paste(COMMAND | OPTION));
+        assert!(modifiers_that_change_paste(SHIFT));
+        assert!(modifiers_that_change_paste(CONTROL));
+        assert!(modifiers_that_change_paste(OPTION));
+    }
 
     #[test]
     fn modifiers_already_up_do_not_sleep() {
