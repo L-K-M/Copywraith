@@ -21,6 +21,21 @@ pub struct EntryForFrontend {
     pub source_app: Option<String>,
 }
 
+/// Local history size and blob problems for the Settings report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageUsage {
+    pub total_entries: u32,
+    pub text_bytes: u64,
+    pub blob_bytes: u64,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub missing_blobs: u32,
+    pub corrupt_blobs: u32,
+    pub orphan_blobs: u32,
+    pub orphan_blob_bytes: u64,
+}
+
 /// A soft-deleted entry in the local graveyard, with the time it was deleted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeletedEntryForFrontend {

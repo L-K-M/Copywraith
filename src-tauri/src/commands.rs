@@ -6,7 +6,7 @@ use tauri::Manager;
 
 use crate::models::{
     DeletedEntryForFrontend, EntryForFrontend, RetentionLimits, RetentionSummary,
-    SettingsForFrontend, SettingsUpdate,
+    SettingsForFrontend, SettingsUpdate, StorageUsage,
 };
 use crate::sync;
 use crate::AppState;
@@ -1031,6 +1031,11 @@ pub async fn get_platform() -> String {
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsForFrontend, String> {
     Ok(SettingsForFrontend::from(&state.storage.get_settings()))
+}
+
+#[tauri::command]
+pub async fn get_storage_usage(state: State<'_, AppState>) -> Result<StorageUsage, String> {
+    state.storage.storage_usage().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

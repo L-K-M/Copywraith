@@ -6,7 +6,8 @@ import type {
 	RetentionSummary,
 	Settings,
 	SettingsUpdate,
-	ShortcutStatus
+	ShortcutStatus,
+	StorageUsage
 } from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
@@ -119,6 +120,10 @@ export class TauriService {
 
 	static async getSettings(): Promise<Settings> {
 		return await invoke('get_settings');
+	}
+
+	static async getStorageUsage(): Promise<StorageUsage> {
+		return await invoke('get_storage_usage');
 	}
 
 	static async updateSettings(settings: SettingsUpdate): Promise<void> {

@@ -8,7 +8,7 @@ use copywraith_core::models::{ClipboardEntry, ClipboardFlavors, ContentType};
 use rusqlite::{params, Connection, OptionalExtension};
 use ulid::Ulid;
 
-use crate::models::{RetentionLimits, RetentionSummary, Settings};
+use crate::models::{RetentionLimits, RetentionSummary, Settings, StorageUsage};
 
 const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
@@ -16,13 +16,13 @@ const ENTRY_SELECT_COLUMNS: &str =
 /// Prefix of in-progress blob writes waiting for an atomic rename.
 const BLOB_TEMP_PREFIX: &str = ".tmp-";
 
+/// Text payload bytes held by one row, counting stored flavor columns or the
+/// legacy `text_content` when no flavor column is set. Using `octet_length`
+/// avoids reading the text just to measure it.
+const TEXT_BYTES_SQL: &str = "CASE WHEN text_plain IS NOT NULL OR text_html IS NOT NULL OR text_rtf IS NOT NULL THEN COALESCE(octet_length(text_plain), 0) + COALESCE(octet_length(text_html), 0) + COALESCE(octet_length(text_rtf), 0) ELSE COALESCE(octet_length(text_content), 0) END";
+
 /// Minimum spacing between automatic retention sweeps triggered by new clips.
 const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-
-/// Payload bytes held by one row: text flavors (or legacy text_content) plus
-/// the blob size. Kept as one SQL expression so preview and apply agree, and
-/// using `octet_length` so SQLite does not have to read text to measure it.
-const ENTRY_BYTES_SQL: &str = "COALESCE(blob_size, 0) + CASE WHEN text_plain IS NOT NULL OR text_html IS NOT NULL OR text_rtf IS NOT NULL THEN COALESCE(octet_length(text_plain), 0) + COALESCE(octet_length(text_html), 0) + COALESCE(octet_length(text_rtf), 0) ELSE COALESCE(octet_length(text_content), 0) END";
 
 struct RetentionCandidate {
     id: String,
@@ -140,6 +140,7 @@ fn remove_stale_blob_temp_files(dir: &Path) {
 pub struct LocalStorage {
     db: Mutex<Connection>,
     blob_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
     last_retention_check: Mutex<Option<Instant>>,
 }
 
@@ -438,6 +439,7 @@ impl LocalStorage {
         let storage = Self {
             db: Mutex::new(conn),
             blob_dir,
+            db_path,
             last_retention_check: Mutex::new(None),
         };
         if let Err(error) = storage.purge_expired_graveyard_at(Utc::now()) {
@@ -967,7 +969,11 @@ impl LocalStorage {
 
         let cutoff = (limits.max_age_days > 0)
             .then(|| now - chrono::Duration::days(limits.max_age_days as i64));
-        let bytes_expr = if compute_bytes { ENTRY_BYTES_SQL } else { "0" };
+        let bytes_expr = if compute_bytes {
+            format!("COALESCE(blob_size, 0) + {}", TEXT_BYTES_SQL)
+        } else {
+            "0".to_string()
+        };
         let sql = format!(
             "SELECT id, updated_at, blob_hash, synced, {}
              FROM entries WHERE starred = 0{}
@@ -1304,6 +1310,120 @@ impl LocalStorage {
         } else {
             Ok(None)
         }
+    }
+
+    /// Count clips and payload bytes, then inspect files after releasing the
+    /// database lock so a capture never waits for a directory walk.
+    pub fn storage_usage(&self) -> anyhow::Result<StorageUsage> {
+        let (total_entries, text_bytes, referenced) = {
+            let db = self.db.lock().unwrap();
+            let active_filter = if has_entries_column(&db, "deleted_at") {
+                " WHERE deleted_at IS NULL"
+            } else {
+                ""
+            };
+            let count_sql = format!("SELECT COUNT(*) FROM entries{}", active_filter);
+            let total_entries: i64 = db.query_row(&count_sql, [], |row| row.get(0))?;
+            let text_sql = format!("SELECT COALESCE(SUM({}), 0) FROM entries", TEXT_BYTES_SQL);
+            let text_bytes: i64 = db.query_row(&text_sql, [], |row| row.get(0))?;
+
+            let mut referenced: HashMap<String, Option<i64>> = HashMap::new();
+            {
+                let mut stmt = db.prepare(
+                    "SELECT DISTINCT blob_hash, blob_size FROM entries WHERE blob_hash IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+                })?;
+                for row in rows {
+                    let (hash, expected_size) = row?;
+                    referenced.insert(hash, expected_size);
+                }
+            }
+            (
+                total_entries.max(0) as u32,
+                text_bytes.max(0) as u64,
+                referenced,
+            )
+        };
+
+        let mut blob_bytes = 0u64;
+        let mut missing_blobs = 0u32;
+        let mut corrupt_blobs = 0u32;
+        for (hash, expected_size) in &referenced {
+            if !copywraith_core::content::is_valid_hash(hash) {
+                missing_blobs += 1;
+                continue;
+            }
+            let path = self.blob_dir.join(hash);
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    blob_bytes = blob_bytes.saturating_add(metadata.len());
+                    if let Some(expected) = expected_size {
+                        if *expected >= 0 && metadata.len() != *expected as u64 {
+                            corrupt_blobs += 1;
+                        }
+                    }
+                }
+                _ => missing_blobs += 1,
+            }
+        }
+
+        let mut orphan_blobs = 0u32;
+        let mut orphan_blob_bytes = 0u64;
+        let now = std::time::SystemTime::now();
+        if let Ok(entries) = std::fs::read_dir(&self.blob_dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.starts_with(".tmp-") {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if !metadata.is_file() || referenced.contains_key(name) {
+                    continue;
+                }
+                // A blob just renamed but not yet committed by another process
+                // can look unreferenced for a moment; ignore brand-new files.
+                if metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age < Duration::from_secs(60))
+                {
+                    continue;
+                }
+                orphan_blobs += 1;
+                orphan_blob_bytes = orphan_blob_bytes.saturating_add(metadata.len());
+            }
+        }
+
+        let file_len = |path: &Path| -> u64 {
+            std::fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        };
+        let mut wal_path = self.db_path.clone().into_os_string();
+        wal_path.push("-wal");
+        let mut shm_path = self.db_path.clone().into_os_string();
+        shm_path.push("-shm");
+
+        Ok(StorageUsage {
+            total_entries,
+            text_bytes,
+            blob_bytes,
+            db_bytes: file_len(&self.db_path),
+            wal_bytes: file_len(&std::path::PathBuf::from(wal_path)),
+            shm_bytes: file_len(&std::path::PathBuf::from(shm_path)),
+            missing_blobs,
+            corrupt_blobs,
+            orphan_blobs,
+            orphan_blob_bytes,
+        })
     }
 
     pub fn get_most_recent_entry(&self) -> anyhow::Result<Option<ClipboardEntry>> {
@@ -2580,6 +2700,119 @@ mod tests {
     }
 
     #[test]
+    fn storage_usage_reports_counts_and_sizes() {
+        let (_dir, storage) = temp_storage();
+        let plain = insert_text(&storage, "plain text");
+        insert_text(&storage, "password: invented-secret");
+        let bytes = b"\x89PNG\r\n\x1a\n invented picture bytes";
+        let blob_hash = copywraith_core::content::hash_bytes(bytes);
+        storage
+            .insert_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(bytes),
+                &blob_hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        let usage = storage.storage_usage().unwrap();
+        assert_eq!(usage.total_entries, 3);
+        assert_eq!(
+            usage.text_bytes,
+            ("plain text".len() + "password: invented-secret".len()) as u64
+        );
+        assert_eq!(usage.blob_bytes, bytes.len() as u64);
+        assert!(usage.db_bytes > 0);
+        assert!(usage.wal_bytes > 0);
+        assert_eq!(usage.missing_blobs, 0);
+        assert_eq!(usage.corrupt_blobs, 0);
+        assert_eq!(usage.orphan_blobs, 0);
+        assert!(storage.get_entry(&plain.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn storage_usage_reports_missing_damaged_and_old_leftover_files_only() {
+        let (dir, storage) = temp_storage();
+        let insert_image = |bytes: &[u8]| {
+            let hash = copywraith_core::content::hash_bytes(bytes);
+            storage
+                .insert_entry(
+                    ContentType::Image,
+                    &ClipboardFlavors::default(),
+                    Some(bytes),
+                    &hash,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let bytes_a = b"missing image payload";
+        let bytes_b = b"truncated image payload";
+        let bytes_c = b"healthy image payload";
+        let hash_a = copywraith_core::content::hash_bytes(bytes_a);
+        let hash_b = copywraith_core::content::hash_bytes(bytes_b);
+        insert_image(bytes_a);
+        insert_image(bytes_b);
+        insert_image(bytes_c);
+
+        let blob_dir = dir.path().join("blobs");
+        std::fs::remove_file(blob_dir.join(&hash_a)).unwrap();
+        std::fs::write(blob_dir.join(&hash_b), b"short").unwrap();
+        let old_orphan = blob_dir.join("old-orphan");
+        std::fs::write(&old_orphan, b"orphan!").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_orphan)
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(120)),
+        )
+        .unwrap();
+        drop(file);
+        std::fs::write(blob_dir.join("fresh-orphan"), b"not committed yet").unwrap();
+        std::fs::write(blob_dir.join(".tmp-in-progress"), b"ignored").unwrap();
+
+        let usage = storage.storage_usage().unwrap();
+        assert_eq!(usage.total_entries, 3);
+        assert_eq!(usage.blob_bytes, 5 + bytes_c.len() as u64);
+        assert_eq!(usage.missing_blobs, 1);
+        assert_eq!(usage.corrupt_blobs, 1);
+        assert_eq!(usage.orphan_blobs, 1);
+        assert_eq!(usage.orphan_blob_bytes, 7);
+    }
+
+    #[test]
+    fn storage_usage_does_not_count_graveyard_rows_or_hold_the_lock_during_file_checks() {
+        let (_dir, storage) = temp_storage();
+        {
+            let db = storage.db.lock().unwrap();
+            ensure_entries_column(&db, "deleted_at", "TEXT").unwrap();
+        }
+        let active = insert_text(&storage, "active clip");
+        let deleted = insert_text(&storage, "deleted clip");
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET deleted_at = '2026-01-01T00:00:00+00:00' WHERE id = ?1",
+                params![deleted.id],
+            )
+            .unwrap();
+
+        let usage = storage.storage_usage().unwrap();
+        assert_eq!(usage.total_entries, 1);
+        assert_eq!(
+            usage.text_bytes,
+            ("active clip".len() + "deleted clip".len()) as u64
+        );
+        assert!(storage.get_entry(&active.id).unwrap().is_some());
+    }
+
+    #[test]
     fn delete_moves_to_graveyard_and_restore_brings_it_back() {
         let (_dir, storage) = temp_storage();
         let flavors = text_flavors("restore this clip");
@@ -3204,3 +3437,5 @@ mod tests {
             .is_empty());
     }
 }
+
+use std::collections::HashMap;

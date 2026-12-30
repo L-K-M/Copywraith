@@ -10,7 +10,8 @@
 		RetentionLimits,
 		RetentionSummary,
 		SettingsUpdate,
-		ShortcutStatus
+		ShortcutStatus,
+		StorageUsage
 	} from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
 	import { loadEntries } from '#lib/util/clipboardStore.ts';
@@ -41,6 +42,8 @@
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
 	let showLicenses = $state(false);
 	let showGraveyard = $state(false);
+	let storageUsage = $state<StorageUsage | null>(null);
+	let storageUsageError = $state('');
 	let retentionMaxAgeDays = $state<number | null>(0);
 	let retentionMaxEntries = $state<number | null>(0);
 	let retentionMaxMb = $state<number | null>(0);
@@ -82,6 +85,7 @@
 			retentionPreview = null;
 			retentionApplied = '';
 			retentionError = '';
+			void loadStorageUsage();
 			if ($isMobile) {
 				void refreshShizukuStatus();
 			} else {
@@ -337,6 +341,24 @@
 			index += 1;
 		} while (value >= 1024 && index < units.length - 1);
 		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+	}
+
+	async function loadStorageUsage() {
+		storageUsageError = '';
+		try {
+			storageUsage = await TauriService.getStorageUsage();
+		} catch (e) {
+			console.error('Failed to read storage usage:', e);
+			storageUsageError = 'Storage use could not be read.';
+		}
+	}
+
+	function formatCount(count: number): string {
+		return count.toLocaleString('en-US');
+	}
+
+	function blobProblemText(count: number, message: string): string {
+		return `${formatCount(count)} picture${count === 1 ? ' or file is' : 's or files are'} ${message}`;
 	}
 
 	function formatRetentionPreview(summary: RetentionSummary, limits: RetentionLimits): string {
@@ -604,6 +626,40 @@
 		</div>
 
 		<div class="section-divider"></div>
+		<div class="section-label">Storage</div>
+		{#if storageUsage}
+			<div class="storage-usage" role="status">
+				<div>
+					{formatCount(storageUsage.total_entries)} clip{storageUsage.total_entries === 1 ? '' : 's'} use
+					{formatBytes(storageUsage.db_bytes +
+						storageUsage.wal_bytes +
+						storageUsage.shm_bytes +
+						storageUsage.blob_bytes)} on this device:
+					{formatBytes(storageUsage.text_bytes)} text, {formatBytes(storageUsage.blob_bytes)} pictures and files.
+				</div>
+				{#if storageUsage.missing_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.missing_blobs, "missing and can't be pasted.")}
+					</div>
+				{/if}
+				{#if storageUsage.corrupt_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.corrupt_blobs, 'damaged.')}
+					</div>
+				{/if}
+				{#if storageUsage.orphan_blobs > 0}
+					<div>
+						Leftover files without a clip: {formatCount(storageUsage.orphan_blobs)} ({formatBytes(storageUsage.orphan_blob_bytes)}).
+					</div>
+				{/if}
+			</div>
+		{:else if storageUsageError}
+			<div class="field-error" role="alert">{storageUsageError}</div>
+		{:else}
+			<div class="field-hint" role="status">Reading storage use...</div>
+		{/if}
+
+		<div class="section-divider"></div>
 		<div class="section-label">History Limits</div>
 		<div class="field-hint">
 			Copywraith removes old clips by itself when they pass a limit. 0 means no limit. Starred clips
@@ -777,6 +833,26 @@
 		font-size: 10px;
 		line-height: 1.35;
 		color: #333;
+	}
+
+	.storage-usage {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.45;
+		color: #333;
+	}
+
+	.storage-warning {
+		color: #a01717;
+		font-weight: bold;
+	}
+
+	.mobile .storage-usage {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 8px;
 	}
 
 	.mobile .retention-summary {
