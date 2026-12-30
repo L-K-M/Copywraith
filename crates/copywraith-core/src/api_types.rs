@@ -70,7 +70,7 @@ const MAX_LIMIT: u32 = 200;
 pub fn bearer_password_problem(password: &str) -> Option<&'static str> {
     if !password.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
         return Some(
-            "Passwords can only contain ASCII letters, digits, punctuation and spaces, because clients send them in an HTTP header.",
+            "Passwords can only contain the letters a to z and A to Z, digits, punctuation and spaces, because clients send them in an HTTP header. Accents and umlauts are not possible.",
         );
     }
     if password.starts_with(' ') || password.ends_with(' ') {

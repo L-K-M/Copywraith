@@ -83,19 +83,40 @@ function buildHeaders(extra: Record<string, string> = {}): Record<string, string
 // ---------------------------------------------------------------------------
 
 export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
-	let lastError: Error | null = null;
+	type StatusError = Error & { status?: number };
+	let lastError: StatusError | null = null;
 	for (const base of candidateApiBases()) {
+		let resp: Response;
 		try {
-			const resp = await fetch(`${base}/auth/status`, { cache: 'no-store' });
-			if (!resp.ok) {
-				lastError = new Error(`HTTP ${resp.status} from ${base}/auth/status`);
-				continue;
-			}
-			API_BASE = normalizeBase(base);
-			return resp.json();
+			resp = await fetch(`${base}/auth/status`, { cache: 'no-store' });
 		} catch (e: any) {
 			const reason = e?.message ? `: ${e.message}` : '';
 			lastError = new Error(`Request failed for ${base}/auth/status${reason}`);
+			continue;
+		}
+
+		if (!resp.ok) {
+			const error: StatusError = new Error(`HTTP ${resp.status} from ${base}/auth/status`);
+			error.status = resp.status;
+			lastError = error;
+			continue;
+		}
+
+		try {
+			const data = await resp.json();
+			if (
+				!data ||
+				typeof data.initialized !== 'boolean' ||
+				typeof data.unlocked !== 'boolean'
+			) {
+				throw new Error('unexpected response shape');
+			}
+			API_BASE = normalizeBase(base);
+			return data as AuthStatusResponse;
+		} catch (_) {
+			lastError = new Error(
+				`The server answered with an unexpected response from ${base}/auth/status.`
+			);
 		}
 	}
 
@@ -148,6 +169,10 @@ export async function changePassword(oldPassword: string, newPassword: string): 
 		body: JSON.stringify({ old_password: oldPassword, new_password: newPassword })
 	});
 	if (!resp.ok) {
+		if (resp.status === 401) {
+			clearSession();
+			throw new Error('Unauthorized');
+		}
 		const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
 		throw new Error(data.error || `HTTP ${resp.status}`);
 	}
