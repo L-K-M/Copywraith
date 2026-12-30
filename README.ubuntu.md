@@ -109,7 +109,9 @@ Right-click it for:
 - **Quit Copywraith**.
 
 The popup window starts hidden; the tray icon and the global shortcuts are how
-you summon it.
+you summon it. Choosing Copywraith in the overview, or running `copywraith`
+without arguments, opens it. The autostart entry runs `copywraith --background`,
+which starts it without the popup.
 
 If the icon is missing, make sure `libayatana-appindicator3-1` is installed and
 the *Ubuntu AppIndicators* extension is enabled (`gnome-extensions list`).

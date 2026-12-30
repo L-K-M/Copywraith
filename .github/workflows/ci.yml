@@ -391,9 +391,10 @@ jobs:
           DEB="${DEBS[0]}"
           ./scripts/build-flatpak.sh "$DEB"
 
-      # Copywraith starts without a window; --toggle opens it.
+      # A start without arguments opens the popup, so the script needs no
+      # second start with a command.
       - name: Start the Flatpak
-        run: scripts/test-flatpak.sh dist/*.flatpak ch.lkmc.copywraith --toggle
+        run: scripts/test-flatpak.sh dist/*.flatpak ch.lkmc.copywraith
 
       - name: Checksum and upload Flatpak bundle
         run: |

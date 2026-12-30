@@ -14,7 +14,7 @@ finish-args:
   - --socket=x11
   # WebKit's GPU rendering.
   - --device=dri
-  # The app's LLM calls need outbound HTTPS.
+  # Copywraith reaches a sync server of the user's own, on the network or a VPN.
   - --share=network
   # Tray icon via StatusNotifier.
   - --talk-name=org.kde.StatusNotifierWatcher
