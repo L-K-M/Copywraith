@@ -361,9 +361,13 @@ pub fn decrypt_blob(dek: &[u8; DEK_LEN], data: &[u8]) -> anyhow::Result<Vec<u8>>
     Ok(plaintext)
 }
 
-/// Returns true if the stored value is encrypted text.
+/// Returns true if the stored value has the form `encrypt_text` gives it. The
+/// prefix alone is not enough: people also copy text that starts with it.
 pub fn is_encrypted_text(stored: &str) -> bool {
-    stored.starts_with(ENC_TEXT_PREFIX)
+    stored
+        .strip_prefix(ENC_TEXT_PREFIX)
+        .and_then(|payload| base64_decode(payload).ok())
+        .is_some_and(|combined| combined.len() >= NONCE_LEN + TAG_LEN)
 }
 
 /// Returns true if the stored blob has the ENCB header.
