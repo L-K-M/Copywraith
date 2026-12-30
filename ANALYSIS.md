@@ -1871,6 +1871,10 @@ sync while masked by default; full clippy restoration.
 
 ### Drafts of this review
 
+These drafts came into `main` together, through the branch
+`review/all-drafts-2026-12`. With them came #274, #276 and #277. The text below
+describes them as they were during the review.
+
 | `#N` | what somebody using the app notices | best merged after |
 |---|---|---|
 | `#275` | No visible change; end-to-end tests run the real desktop client against the real server. | none |
