@@ -1611,11 +1611,11 @@ mod tests {
             .unwrap();
 
         let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
-        crypto.setup_password("fixture-password").unwrap();
-        let state = Arc::new(crate::AppState {
-            storage,
-            crypto: std::sync::Mutex::new(crypto),
-        });
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
         let app = super::router().with_state(state);
 
         let get = |id: &str| {

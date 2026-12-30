@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -5257,9 +5260,3 @@ mod tests {
             .is_empty());
     }
 }
-
-use std::collections::{HashMap, HashSet};
-
-use std::fs::File;
-
-use std::io::{BufRead, BufReader, Read, Write};
