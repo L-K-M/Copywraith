@@ -23,21 +23,6 @@ pub fn contains_sensitive_data(text: &str) -> bool {
         return false;
     }
 
-    if let Some(path) = path_body(text) {
-        return contains_sensitive_path(path);
-    }
-
-    contains_sensitive_data_impl(text)
-}
-
-/// Check a file-clip path for well-known key formats only. Ordinary path
-/// names and tokens in a path are not sensitive merely because the clipboard
-/// holds a file.
-pub fn contains_sensitive_file_path(path: &str) -> bool {
-    check_api_keys(path) || check_aws_key(path) || check_jwt(path) || check_private_key(path)
-}
-
-fn contains_sensitive_data_impl(text: &str) -> bool {
     check_credit_card(text)
         || check_ssn(text)
         || check_password_assignment(text)
@@ -51,6 +36,13 @@ fn contains_sensitive_data_impl(text: &str) -> bool {
         || check_generic_secret_assignment(text)
         || check_recovery_phrase(text)
         || check_standalone_generated_secret(text)
+}
+
+/// Check a file-clip path for well-known key formats only. Ordinary path
+/// names and tokens in a path are not sensitive merely because the clipboard
+/// holds a file.
+pub fn contains_sensitive_file_path(path: &str) -> bool {
+    check_api_keys(path) || check_aws_key(path) || check_jwt(path) || check_private_key(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +528,9 @@ fn check_standalone_generated_secret(text: &str) -> bool {
     if candidate.bytes().any(|b| !b.is_ascii_graphic()) {
         return false;
     }
+    if let Some(path) = path_body(candidate) {
+        return contains_sensitive_path(path);
+    }
     if looks_like_url(candidate)
         || looks_like_email(candidate)
         || RE_UUID.is_match(candidate)
@@ -642,13 +637,57 @@ fn path_body(raw: &str) -> Option<&str> {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
-    let is_posix = trimmed.starts_with('/') || trimmed.starts_with("~/");
+    let is_known_posix_root = trimmed
+        .strip_prefix('/')
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(is_known_root_folder);
+    let is_posix = trimmed.starts_with("~/") || is_known_posix_root;
 
     if (is_unc || is_drive || is_posix) && separator_count(trimmed) >= 2 {
         Some(trimmed)
     } else {
         None
     }
+}
+
+/// First folders that make a root-relative path a normal filesystem path
+/// instead of a random slash-containing token. Unknown roots keep the
+/// standalone-token behaviour and may stay masked.
+fn is_known_root_folder(folder: &str) -> bool {
+    matches!(
+        folder,
+        "Applications"
+            | "Library"
+            | "System"
+            | "Users"
+            | "Volumes"
+            | "bin"
+            | "boot"
+            | "data"
+            | "dev"
+            | "etc"
+            | "home"
+            | "lib"
+            | "lib64"
+            | "media"
+            | "mnt"
+            | "nix"
+            | "opt"
+            | "private"
+            | "proc"
+            | "root"
+            | "run"
+            | "sbin"
+            | "sdcard"
+            | "snap"
+            | "srv"
+            | "storage"
+            | "sys"
+            | "system"
+            | "tmp"
+            | "usr"
+            | "var"
+    )
 }
 
 /// Judge a path component by component. Folder names are checked as-is and a
@@ -674,11 +713,11 @@ fn contains_sensitive_path(path: &str) -> bool {
 
     folders
         .iter()
-        .any(|part| !is_windows_drive(part) && contains_sensitive_data_impl(part))
+        .any(|part| !is_windows_drive(part) && check_standalone_generated_secret(part))
         || (!is_windows_drive(last)
             && (contains_sensitive_file_path(last) || {
                 let stem = strip_extension(last);
-                !stem.is_empty() && contains_sensitive_data_impl(stem)
+                !stem.is_empty() && check_standalone_generated_secret(stem)
             }))
 }
 
@@ -996,6 +1035,9 @@ mod tests {
             "C:\\Users\\Example\\Dokumente\\Übersicht.docx",
             "file:///Users/example/Documents/list.txt",
             "https://example.com/Documents/Report-2026.pdf",
+            "/etc/myapp/app.conf",
+            "/usr/local/share/Report-2026.pdf",
+            "/var/log/syslog",
         ] {
             assert!(!contains_sensitive_data(path), "{path}");
         }
@@ -1007,6 +1049,13 @@ mod tests {
             "/tmp/sk_live_abcdefghijklmnopqrstuvwx.txt",
             "/tmp/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
             "AbC7dEf9GhI2jKl5/MnO8pQr1StU6vWx",
+            "/etc/myapp/app.conf\npassword=hunter2",
+            "/etc/myapp/app.conf\npassword: q7(Kd;x2]Lw!9",
+            "/K7MDENG/bPxRfiCYEXAMPLEKEYwJalrXUtnFEMI",
+            "/usr/bin/mysql -u root --password=geheim.2026",
+            "~/projects/site/.env\nAPI_KEY=9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            "// config/db/settings.js\nconst password = 'q7(Kd;x2]Lw!9';",
+            "/Users/example/Documents/list.txt\nCard: 4111 1111 1111 1111",
         ] {
             assert!(contains_sensitive_data(path), "{path}");
         }

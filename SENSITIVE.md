@@ -113,11 +113,19 @@ entropy/heuristic checks. Categories include:
   decodes to readable prose with spaces is left alone.
 - **File paths**: a file clip is not sensitive because of its path; only
   well-known key formats in a path name (provider API tokens, AWS access key
-  IDs, JWTs and PEM private-key headers) mark it sensitive. A plain-text clip
-  that is only a path (`/…`, `~/…`, Windows drive, UNC network share,
-  `file://…`, with at least two separators) is checked component by component:
-  each folder name and the file name without its last extension is tested on
-  its own. Ordinary paths such as `/Users/example/Documents/list.txt` and
+  IDs, JWTs and PEM private-key headers) mark it sensitive. For plain text, the
+  path rule only refines the standalone-token check; all other whole-text rules
+  still run, so a file listing or config snippet containing a password, key or
+  card number remains sensitive. A single-token plain-text path (`/…`, `~/…`,
+  Windows drive, UNC network share, `file://…`, with at least two separators)
+  is checked component by component: each folder name and the file name
+  without its last extension is tested with the standalone rule. Root-relative
+  `/…` paths need a known first folder (`Users`, `home`, `root`, `tmp`, `var`,
+  `etc`, `opt`, `usr`, `srv`, `mnt`, `media`, `private`, `Volumes`,
+  `Applications`, `Library`, `System`, `storage`, `sdcard`, `data` and other
+  standard system folders); an unknown root keeps the old standalone-token
+  behaviour and may stay masked. Ordinary paths such as
+  `/Users/example/Documents/list.txt` and
   `C:\Users\Example\Documents\Report-2026.docx` are not masked, while a
   generated token in one component (for example `/tmp/x7Kp2mQz9Lw4Tn8R`) still
   is. A standalone base64 token that happens to contain `/` is still tested as
