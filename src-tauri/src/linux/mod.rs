@@ -175,28 +175,73 @@ fn current_uid() -> u32 {
     unsafe { getuid() }
 }
 
-/// If another instance is already running, forward our argv to it and return
-/// `true` (the caller should exit). Returns `false` if we are the first instance.
-pub fn forward_to_running_instance() -> bool {
-    let path = single_instance_socket_path();
+/// A bound single-instance socket owned by this process until shutdown.
+pub struct SingleInstanceListener {
+    listener: UnixListener,
+    path: PathBuf,
+}
 
-    match UnixStream::connect(&path) {
-        Ok(mut stream) => {
-            // Send the full argv (including argv[0]); the receiver's dispatcher
-            // skips the program name, matching the first-launch path.
-            let argv: Vec<String> = std::env::args().collect();
-            let payload = argv.join("\n");
-            let _ = stream.write_all(payload.as_bytes());
-            let _ = stream.flush();
-            true
-        }
-        Err(_) => {
-            // No listener (socket absent or stale). Remove any stale file so the
-            // listener can bind cleanly later.
-            let _ = std::fs::remove_file(&path);
-            false
+/// Outcome of trying to become (or reach) the running instance.
+pub enum SingleInstance {
+    Owner(SingleInstanceListener),
+    /// Another instance accepted our argv; this process should exit.
+    Forwarded,
+}
+
+/// Bind the single-instance socket before the app starts, or forward argv to
+/// the instance that owns it.
+///
+/// Binding first closes the cold-start race: a second launch that finds the
+/// socket either connects to the bound listener (the kernel queues the
+/// connection before `accept`) or sees a genuinely stale file and replaces it.
+pub fn acquire_single_instance() -> Result<SingleInstance, String> {
+    let path = single_instance_socket_path();
+    let argv: Vec<String> = std::env::args().collect();
+    claim_instance_at(&path, &argv)
+}
+
+fn claim_instance_at(path: &Path, argv: &[String]) -> Result<SingleInstance, String> {
+    for attempt in 0..2 {
+        match UnixListener::bind(path) {
+            Ok(listener) => {
+                return Ok(SingleInstance::Owner(SingleInstanceListener {
+                    listener,
+                    path: path.to_path_buf(),
+                }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                if forward_argv(path, argv) {
+                    return Ok(SingleInstance::Forwarded);
+                }
+                if attempt == 0 {
+                    // The path is there but nobody accepted a connection, so
+                    // it is a stale socket from an earlier run.
+                    match std::fs::remove_file(path) {
+                        Ok(()) => continue,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            return Err(format!("could not remove stale socket: {error}"));
+                        }
+                    }
+                }
+                return Err("single-instance socket is already in use".to_string());
+            }
+            Err(error) => return Err(error.to_string()),
         }
     }
+    Err("could not bind single-instance socket".to_string())
+}
+
+fn forward_argv(path: &Path, argv: &[String]) -> bool {
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    // Send the full argv (including argv[0]); the receiver's dispatcher skips
+    // the program name, matching the first-launch path.
+    let payload = argv.join("\n");
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+    true
 }
 
 /// Start listening for forwarded commands from later invocations.
@@ -204,21 +249,11 @@ pub fn forward_to_running_instance() -> bool {
 /// `on_command` receives the forwarded argv (without the program name) and is
 /// invoked on the listener thread; callers should marshal back to the main
 /// thread for any UI work.
-pub fn start_single_instance_listener<F>(on_command: F)
+pub fn start_single_instance_listener<F>(instance: SingleInstanceListener, on_command: F)
 where
     F: Fn(Vec<String>) + Send + 'static,
 {
-    let path = single_instance_socket_path();
-    let _ = std::fs::remove_file(&path);
-
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(e) => {
-            log::warn!("Single-instance listener disabled (bind failed): {e}");
-            return;
-        }
-    };
-
+    let SingleInstanceListener { listener, path } = instance;
     std::thread::Builder::new()
         .name("single-instance".into())
         .spawn(move || {
@@ -240,6 +275,7 @@ where
                     Err(e) => log::debug!("Single-instance accept error: {e}"),
                 }
             }
+            let _ = std::fs::remove_file(path);
         })
         .expect("failed to spawn single-instance listener thread");
 }
@@ -387,5 +423,72 @@ mod tests {
             "\"/home/me/My Apps/100%% Copy.AppImage\""
         );
         assert_eq!(exec_quote(r#"/a "b" $c \d"#), r#""/a \\"b\\" \\$c \\\\d""#);
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn first_bind_owns_the_socket_and_later_launches_forward_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        let owner = claim_instance_at(&path, &argv(&["copywraith"])).unwrap();
+        let SingleInstance::Owner(listener) = owner else {
+            panic!("first claim must own the socket");
+        };
+        let accepting = std::thread::spawn(move || {
+            let (mut stream, _) = listener.listener.accept().unwrap();
+            let mut payload = String::new();
+            stream.read_to_string(&mut payload).unwrap();
+            payload
+        });
+
+        let second = claim_instance_at(&path, &argv(&["copywraith", "--toggle"])).unwrap();
+        assert!(matches!(second, SingleInstance::Forwarded));
+        assert_eq!(accepting.join().unwrap(), "copywraith\n--toggle");
+    }
+
+    #[test]
+    fn stale_socket_file_is_replaced_by_the_next_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let claim = claim_instance_at(&path, &argv(&["copywraith"])).unwrap();
+        assert!(matches!(claim, SingleInstance::Owner(_)));
+    }
+
+    #[test]
+    fn simultaneous_cold_starts_produce_one_owner() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                claim_instance_at(&path, &argv(&["copywraith", "--toggle"])).unwrap()
+            }));
+        }
+        let claims: Vec<SingleInstance> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let owners = claims
+            .iter()
+            .filter(|claim| matches!(claim, SingleInstance::Owner(_)))
+            .count();
+        let forwarded = claims
+            .iter()
+            .filter(|claim| matches!(claim, SingleInstance::Forwarded))
+            .count();
+        assert_eq!(owners, 1, "exactly one cold start must own the socket");
+        assert_eq!(forwarded, 5, "the others must forward and exit");
     }
 }
