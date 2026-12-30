@@ -34,6 +34,68 @@ pub struct Settings {
     pub shizuku_clipboard_enabled: bool,
 }
 
+/// The settings view returned to the popup WebView.
+///
+/// The stored server password never crosses the IPC bridge. The UI only needs
+/// to know whether one is saved so it can leave the field empty and keep it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SettingsForFrontend {
+    pub server_url_primary: String,
+    pub server_url_fallback: String,
+    pub has_api_key: bool,
+    pub shortcut_toggle_popup: String,
+    pub shortcut_starred_popup: String,
+    pub shortcut_paste_plaintext: String,
+    pub shizuku_clipboard_enabled: bool,
+}
+
+impl From<&Settings> for SettingsForFrontend {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            server_url_primary: settings.server_url_primary.clone(),
+            server_url_fallback: settings.server_url_fallback.clone(),
+            has_api_key: !settings.api_key.is_empty(),
+            shortcut_toggle_popup: settings.shortcut_toggle_popup.clone(),
+            shortcut_starred_popup: settings.shortcut_starred_popup.clone(),
+            shortcut_paste_plaintext: settings.shortcut_paste_plaintext.clone(),
+            shizuku_clipboard_enabled: settings.shizuku_clipboard_enabled,
+        }
+    }
+}
+
+/// Settings updates accepted from the popup WebView.
+///
+/// `api_key` is omitted to keep the saved password, a string to replace it
+/// (empty clears it). Older frontends that send the key still parse.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SettingsUpdate {
+    pub server_url_primary: String,
+    pub server_url_fallback: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    pub shortcut_toggle_popup: String,
+    pub shortcut_starred_popup: String,
+    pub shortcut_paste_plaintext: String,
+    #[serde(default)]
+    pub shizuku_clipboard_enabled: bool,
+}
+
+impl SettingsUpdate {
+    pub fn apply_to(self, existing: &Settings) -> Settings {
+        Settings {
+            server_url_primary: self.server_url_primary,
+            server_url_fallback: self.server_url_fallback,
+            api_key: self.api_key.unwrap_or_else(|| existing.api_key.clone()),
+            shortcut_toggle_popup: self.shortcut_toggle_popup,
+            shortcut_starred_popup: self.shortcut_starred_popup,
+            shortcut_paste_plaintext: self.shortcut_paste_plaintext,
+            shizuku_clipboard_enabled: self.shizuku_clipboard_enabled,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -124,6 +186,60 @@ pub struct CapturePauseStatus {
     pub paused: bool,
     /// When a timed pause ends (RFC 3339); `None` while paused means until resumed.
     pub until: Option<String>,
+}
+
+#[cfg(test)]
+mod settings_projection_tests {
+    use super::*;
+
+    fn stored(api_key: &str) -> Settings {
+        Settings {
+            server_url_primary: "http://192.0.2.5:3742".to_string(),
+            api_key: api_key.to_string(),
+            shortcut_toggle_popup: "CmdOrCtrl+Shift+V".to_string(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn frontend_settings_never_serialize_the_server_password() {
+        let secret = "invented-server-password";
+        let projected = SettingsForFrontend::from(&stored(secret));
+        let json = serde_json::to_string(&projected).unwrap();
+        assert!(!json.contains(secret));
+        assert!(projected.has_api_key);
+        assert!(!SettingsForFrontend::from(&stored("")).has_api_key);
+    }
+
+    #[test]
+    fn settings_update_keeps_replaces_or_clears_the_saved_password() {
+        let existing = stored("invented-server-password");
+        let base = SettingsUpdate {
+            server_url_primary: "http://192.0.2.5:3742".to_string(),
+            server_url_fallback: String::new(),
+            api_key: None,
+            shortcut_toggle_popup: "CmdOrCtrl+Shift+V".to_string(),
+            shortcut_starred_popup: "CmdOrCtrl+Shift+B".to_string(),
+            shortcut_paste_plaintext: "CmdOrCtrl+Shift+Alt+V".to_string(),
+            shizuku_clipboard_enabled: false,
+        };
+        let kept = base.clone().apply_to(&existing);
+        assert_eq!(kept.api_key, existing.api_key);
+
+        let replaced = SettingsUpdate {
+            api_key: Some("replacement-password".to_string()),
+            ..base.clone()
+        }
+        .apply_to(&existing);
+        assert_eq!(replaced.api_key, "replacement-password");
+
+        let cleared = SettingsUpdate {
+            api_key: Some(String::new()),
+            ..base
+        }
+        .apply_to(&existing);
+        assert_eq!(cleared.api_key, "");
+    }
 }
 
 #[cfg(test)]

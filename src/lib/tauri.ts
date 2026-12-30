@@ -1,5 +1,5 @@
 import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/core';
-import type { ClipboardEntry, Settings, ShortcutStatus } from './types';
+import type { ClipboardEntry, Settings, SettingsUpdate, ShortcutStatus } from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
 
@@ -96,7 +96,7 @@ export class TauriService {
 		return await invoke('get_settings');
 	}
 
-	static async updateSettings(settings: Settings): Promise<void> {
+	static async updateSettings(settings: SettingsUpdate): Promise<void> {
 		await invoke('update_settings', { settings });
 	}
 
