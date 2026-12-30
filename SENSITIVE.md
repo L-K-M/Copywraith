@@ -17,6 +17,12 @@ secret so that clipboard managers leave it alone:
 | Windows | `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or `CanIncludeInClipboardHistory` set to 0 |
 | Linux (X11 and Wayland) | `x-kde-passwordManagerHint` |
 
+On X11 only the source itself can tell which formats it offers. A source that
+does not answer is asked again for about three seconds; if it stays silent, its
+content is not recorded. On Linux and Windows the markers are checked once more
+after the payload was read, because something private may have been copied in
+the meantime.
+
 Marked content is skipped before reading its payload, so it is not stored or
 synced and never reaches the heuristics below. On macOS, capture also checks
 `NSPasteboard.changeCount` around the entire marker check and payload read.

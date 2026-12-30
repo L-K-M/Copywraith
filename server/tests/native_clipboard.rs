@@ -363,6 +363,74 @@ fn content_marked_private_by_its_source_is_not_read() {
     assert_eq!(flavors.text_plain.as_deref(), Some(SECRET));
 }
 
+/// Not a test of its own: holds a marked secret in a process that the test below
+/// can stop, as a password manager that is busy or swapped out.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "started by a_private_source_that_answers_late_is_not_read"]
+fn private_source_process() {
+    if std::env::var_os("COPYWRAITH_TEST_PRIVATE_SOURCE").is_none() {
+        return;
+    }
+    let source = ClipboardContext::new().unwrap();
+    source
+        .set(vec![
+            ClipboardContent::Text("invented-secret".into()),
+            ClipboardContent::Other(
+                PASSWORD_MANAGER_MARKER.0.into(),
+                PASSWORD_MANAGER_MARKER.1.to_vec(),
+            ),
+        ])
+        .unwrap();
+    println!("the secret is on the clipboard");
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated X11 clipboard (Xvfb)"]
+fn a_private_source_that_answers_late_is_not_read() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let mut source = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "private_source_process",
+        ])
+        .env("COPYWRAITH_TEST_PRIVATE_SOURCE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(source.stdout.take().unwrap()).lines();
+    while !said.next().unwrap().unwrap().contains("on the clipboard") {}
+
+    let process = source.id().to_string();
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &process]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    let payload = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Longer than the clipboard waits for one answer.
+            std::thread::sleep(Duration::from_millis(700));
+            signal("-CONT");
+        });
+        adapter.read()
+    });
+    source.kill().unwrap();
+    source.wait().unwrap();
+    assert!(matches!(payload.unwrap(), ClipboardPayload::Private));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires an isolated native clipboard"]
