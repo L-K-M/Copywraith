@@ -6,6 +6,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use axum::extract::Request;
+use axum::http::{HeaderName, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
@@ -147,7 +151,38 @@ fn build_app(state: Arc<AppState>, ui_dir: Option<&std::path::Path>) -> Router {
                 tracing::info_span!("http_request", method = %request.method(), path = request.uri().path())
             },
         ))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// The admin UI only loads its own bundled scripts, styles, fonts and images
+/// (plus masked entry images exposed as blob: or data: URLs).
+const ADMIN_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(ADMIN_CSP),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    response
 }
 
 /// Gzip for API and admin UI responses, negotiated per request.
@@ -232,6 +267,56 @@ mod tests {
             .headers()
             .get(header::CONTENT_ENCODING)
             .map(|value| value.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn responses_carry_restrictive_security_headers() {
+        let (_dir, app) = test_app();
+        for path in ["/api/health", "/", "/api-docs/openapi.json"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let headers = response.headers();
+            let csp = headers
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("script-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("img-src 'self' data: blob:"), "{path}: {csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+            assert!(csp.contains("object-src 'none'"), "{path}: {csp}");
+            assert_eq!(
+                headers
+                    .get("x-content-type-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff"),
+                "{path}"
+            );
+            assert_eq!(
+                headers
+                    .get("x-frame-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("DENY"),
+                "{path}"
+            );
+            assert_eq!(
+                headers
+                    .get("referrer-policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-referrer"),
+                "{path}"
+            );
+            assert_eq!(
+                headers
+                    .get("cross-origin-resource-policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("same-origin"),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
