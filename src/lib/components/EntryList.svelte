@@ -7,9 +7,16 @@
 		isLoadingMore,
 		loadMoreEntries,
 		selectedEntryId,
-		selectEntry
+		selectEntry,
+		loadError,
+		filterText,
+		starredOnly,
+		loadEntries,
+		clearFilter,
+		showAllEntries
 	} from '#lib/util/clipboardStore.ts';
-	import { DataTable } from '@lkmc/system7-ui';
+	import { emptyListState } from '#lib/util/listState.ts';
+	import { Button, DataTable } from '@lkmc/system7-ui';
 	import EntryRow from './EntryRow.svelte';
 
 	import { QUICK_PASTE_SLOTS } from '#lib/util/keyboard.ts';
@@ -52,6 +59,16 @@
 	];
 
 	let columns = $derived($isMobile ? mobileColumns : desktopColumns);
+	let loadingPlaceholder = $derived($isLoading && (!$isMobile || $entries.length === 0));
+	let listState = $derived(
+		emptyListState({
+			loading: loadingPlaceholder,
+			error: $loadError,
+			count: $entries.length,
+			filter: $filterText,
+			starredOnly: $starredOnly
+		})
+	);
 
 	const BOTTOM_LOAD_THRESHOLD_PX = 48;
 	let entryListElement: HTMLDivElement | null = null;
@@ -110,21 +127,83 @@
 	<DataTable
 		{columns}
 		bodyClass="entry-list-scroll-body"
-		loading={$isLoading && (!$isMobile || $entries.length === 0)}
+		loading={loadingPlaceholder}
 		loadingText="Loading clipboard..."
-		empty={$entries.length === 0 && !$isLoading}
-		emptyText="No clipboard entries"
 	>
-		{#each $entries as entry, index (entry.id)}
-			<EntryRow
-				{entry}
-				isFirst={index === 0}
-				selected={$selectedEntryId === entry.id}
-				quickKey={quickKeysVisible && index < QUICK_PASTE_SLOTS ? index + 1 : null}
-				onselect={selectEntry}
-				{onpreview}
-			/>
-		{/each}
+		{#if $entries.length > 0}
+			{#each $entries as entry, index (entry.id)}
+				<EntryRow
+					{entry}
+					isFirst={index === 0}
+					selected={$selectedEntryId === entry.id}
+					quickKey={quickKeysVisible && index < QUICK_PASTE_SLOTS ? index + 1 : null}
+					onselect={selectEntry}
+					{onpreview}
+				/>
+			{/each}
+		{:else if listState === 'error'}
+			<tr class="empty-state-row">
+				<td colspan={columns.length} class="empty-state-cell">
+					<div class="empty-state" role="alert">
+						<div class="empty-title">Clipboard history could not be loaded.</div>
+						<div class="empty-body">Copywraith could not read your saved clips. Try again.</div>
+						<div class="empty-actions">
+							<Button onclick={() => void loadEntries()}>Retry</Button>
+						</div>
+					</div>
+				</td>
+			</tr>
+		{:else if listState === 'empty'}
+			<tr class="empty-state-row">
+				<td colspan={columns.length} class="empty-state-cell">
+					<div class="empty-state" role="status">
+						<div class="empty-title">Nothing in your clipboard history yet.</div>
+						<div class="empty-body">
+							Copy some text, a link, or an image. It will show up here.
+						</div>
+					</div>
+				</td>
+			</tr>
+		{:else if listState === 'no-matches'}
+			<tr class="empty-state-row">
+				<td colspan={columns.length} class="empty-state-cell">
+					<div class="empty-state" role="status">
+						<div class="empty-title">No matches for "{$filterText}"</div>
+						<div class="empty-body">Check the spelling, or clear the filter to see everything again.</div>
+						<div class="empty-actions">
+							<Button onclick={clearFilter}>Clear filter</Button>
+						</div>
+					</div>
+				</td>
+			</tr>
+		{:else if listState === 'no-starred'}
+			<tr class="empty-state-row">
+				<td colspan={columns.length} class="empty-state-cell">
+					<div class="empty-state" role="status">
+						<div class="empty-title">No starred clips yet.</div>
+						<div class="empty-body">Star a clip to keep it here.</div>
+						<div class="empty-actions">
+							<Button onclick={showAllEntries}>Show all clips</Button>
+						</div>
+					</div>
+				</td>
+			</tr>
+		{:else if listState === 'no-starred-matches'}
+			<tr class="empty-state-row">
+				<td colspan={columns.length} class="empty-state-cell">
+					<div class="empty-state" role="status">
+						<div class="empty-title">No starred clips match "{$filterText}"</div>
+						<div class="empty-body">
+							Clear the filter to see your starred clips, or show the whole history.
+						</div>
+						<div class="empty-actions">
+							<Button onclick={clearFilter}>Clear filter</Button>
+							<Button onclick={showAllEntries}>Show all clips</Button>
+						</div>
+					</div>
+				</td>
+			</tr>
+		{/if}
 
 		{#if $isLoadingMore}
 			<tr class="load-more-row">
@@ -193,5 +272,58 @@
 		font-size: 12px;
 		font-style: italic;
 		color: #666;
+	}
+
+	.entry-list :global(.empty-state-cell) {
+		padding: 0 !important;
+		white-space: normal !important;
+		overflow: visible !important;
+		text-overflow: clip !important;
+		border-bottom: none;
+	}
+
+	.empty-state {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		padding: 28px 18px;
+		text-align: center;
+	}
+
+	.empty-title {
+		font-size: 13px;
+		font-weight: bold;
+		line-height: 1.3;
+		max-width: 100%;
+		overflow-wrap: anywhere;
+	}
+
+	.empty-body {
+		font-size: 11px;
+		line-height: 1.4;
+		color: #444;
+		max-width: 340px;
+	}
+
+	.empty-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 8px;
+		margin-top: 4px;
+	}
+
+	.entry-list.mobile .empty-title {
+		font-size: 16px;
+	}
+
+	.entry-list.mobile .empty-body {
+		font-size: 16px;
+		line-height: 20px;
+	}
+
+	.entry-list.mobile .empty-actions :global(.sys7-btn) {
+		min-height: 44px;
 	}
 </style>

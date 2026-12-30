@@ -2,7 +2,13 @@
 	import { Button, MovableDialog, ProgressBar } from '@lkmc/system7-ui';
 	import { onMount } from 'svelte';
 	import { TauriService } from '#lib/tauri.ts';
-	import { entries, starredOnly } from '#lib/util/clipboardStore.ts';
+	import {
+		entries,
+		starredOnly,
+		filterText,
+		hasMoreEntries,
+		loadError
+	} from '#lib/util/clipboardStore.ts';
 	import { isMobile, platform } from '#lib/util/platform.ts';
 	import { setSyncEndpointStatus, syncEndpointStatus } from '#lib/util/syncStatusStore.ts';
 	import CapturePauseControl from './CapturePauseControl.svelte';
@@ -18,6 +24,13 @@
 	} = $props();
 
 	let entryCount = $derived($entries.length);
+	let countLabel = $derived.by(() => {
+		if ($loadError) return 'History unavailable';
+		if ($filterText) {
+			return `${entryCount} match${entryCount === 1 ? '' : 'es'}${$starredOnly ? ' (starred)' : ''}`;
+		}
+		return `${entryCount}${$hasMoreEntries ? '+' : ''} item${entryCount === 1 ? '' : 's'}${$starredOnly ? ' (starred)' : ''}`;
+	});
 	let mod = $derived($platform === 'macos' ? '⌘' : 'Ctrl+');
 	let shortcutHint = $derived(
 		`Enter paste · ${$platform === 'macos' ? '⇧' : 'Shift+'}Enter plain · ${mod}1–9 quick paste · ${mod}S star`
@@ -33,7 +46,6 @@
 			`↑/↓, Page Up/Down: move · ${mod}F: filter`
 		].join('\n')
 	);
-	let starredLabel = $derived($starredOnly ? ' (starred)' : '');
 	let showSyncDetails = $state(false);
 	let configuredLocalUrl: string | null = $state(null);
 	let configuredVpnUrl: string | null = $state(null);
@@ -195,8 +207,8 @@
 </script>
 
 <div class="status-bar" class:mobile={$isMobile}>
-	<span class="status-text">
-		{entryCount} item{entryCount !== 1 ? 's' : ''}{starredLabel}
+	<span class="status-text" aria-live="polite">
+		{countLabel}
 	</span>
 	{#if $isMobile && progressVisible}
 		<div class="mobile-sync-progress" class:success={progressTone === 'success'} class:error={progressTone === 'error'}>
