@@ -52,6 +52,12 @@ const PRIVATE_CONTENT_MARKERS: &[&str] = &["x-kde-passwordManagerHint"];
 #[cfg(target_os = "windows")]
 const CLIPBOARD_HISTORY_OPT_OUT: &str = "CanIncludeInClipboardHistory";
 
+/// Windows apps set this format to zero to allow local history but forbid
+/// cloud clipboard upload. Such clips stay in local storage and are never sent
+/// to a sync server.
+#[cfg(target_os = "windows")]
+const CLOUD_UPLOAD_OPT_OUT: &str = "CanUploadToCloudClipboard";
+
 // A per-adapter prefix and per-write token distinguish our writes from an
 // external copy of identical content, without relying on notification timing.
 #[cfg(test)]
@@ -133,6 +139,13 @@ impl NativeClipboard {
 
     // Serialize reads against app writes and preserve image/file/text priority.
     pub(crate) fn read(&self) -> Result<ClipboardPayload> {
+        self.read_with_local_only().map(|(payload, _)| payload)
+    }
+
+    /// Read the clipboard and report whether Windows asked for local history
+    /// only (`CanUploadToCloudClipboard = 0`). Other platforms always return
+    /// `false`.
+    pub(crate) fn read_with_local_only(&self) -> Result<(ClipboardPayload, bool)> {
         let context = self.context()?;
 
         #[cfg(target_os = "macos")]
@@ -141,36 +154,45 @@ impl NativeClipboard {
         self.read_payload(&context)
     }
 
-    fn read_payload(&self, context: &ClipboardContext) -> Result<ClipboardPayload> {
+    fn read_payload(&self, context: &ClipboardContext) -> Result<(ClipboardPayload, bool)> {
         // Check markers before requesting any payload. On macOS the enclosing
         // change-count guard discards the entire result if another app copies
         // while we check markers or read any of the representations.
         if is_marked_private(context) {
-            return Ok(ClipboardPayload::Private);
+            return Ok((ClipboardPayload::Private, false));
         }
         if context
             .get_buffer(OWNER_FORMAT)
             .is_ok_and(|owner| owner.starts_with(self.owner_prefix.as_bytes()))
         {
-            return Ok(ClipboardPayload::Empty);
+            return Ok((ClipboardPayload::Empty, false));
         }
+        let local_only = cloud_upload_denied(context);
 
         // Advertised formats can be unreadable; keep trying lower-priority data.
         let mut read_error = None;
         if context.has(ContentFormat::Image) {
             match context.get_image().and_then(|image| image.to_png()) {
-                Ok(png) => return Ok(ClipboardPayload::Image(png.get_bytes().to_vec())),
+                Ok(png) => {
+                    return Ok((
+                        ClipboardPayload::Image(png.get_bytes().to_vec()),
+                        local_only,
+                    ))
+                }
                 Err(error) => read_error = Some(error.to_string()),
             }
         }
         if context.has(ContentFormat::Files) {
             match context.get_files() {
                 Ok(files) if !files.is_empty() => {
-                    return Ok(ClipboardPayload::Files(
-                        files
-                            .iter()
-                            .map(|entry| clipboard_file_path(entry))
-                            .collect(),
+                    return Ok((
+                        ClipboardPayload::Files(
+                            files
+                                .iter()
+                                .map(|entry| clipboard_file_path(entry))
+                                .collect(),
+                        ),
+                        local_only,
                     ));
                 }
                 Ok(_) => {}
@@ -195,11 +217,11 @@ impl NativeClipboard {
             &mut read_error,
         );
         if !flavors.is_empty() {
-            return Ok(ClipboardPayload::Flavors(flavors));
+            return Ok((ClipboardPayload::Flavors(flavors), local_only));
         }
         match read_error {
             Some(error) => Err(error),
-            None => Ok(ClipboardPayload::Empty),
+            None => Ok((ClipboardPayload::Empty, local_only)),
         }
     }
 
@@ -516,6 +538,25 @@ fn history_opt_out_denies(value: &[u8]) -> bool {
     value.iter().all(|byte| *byte == 0)
 }
 
+#[cfg(target_os = "windows")]
+fn cloud_upload_denied(context: &ClipboardContext) -> bool {
+    context.has(ContentFormat::Other(CLOUD_UPLOAD_OPT_OUT.to_string()))
+        && context
+            .get_buffer(CLOUD_UPLOAD_OPT_OUT)
+            .is_ok_and(|value| cloud_upload_opt_out_denies(&value))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cloud_upload_denied(_context: &ClipboardContext) -> bool {
+    false
+}
+
+/// A zero DWORD forbids cloud clipboard upload; any non-zero value allows it.
+#[cfg(any(target_os = "windows", test))]
+fn cloud_upload_opt_out_denies(value: &[u8]) -> bool {
+    value.iter().all(|byte| *byte == 0)
+}
+
 /// Convert one clipboard file entry to a local path.
 ///
 /// X11 and Wayland deliver `text/uri-list` lines, which percent-encode spaces
@@ -728,6 +769,9 @@ mod read_tests {
         assert!(history_opt_out_denies(&0u32.to_le_bytes()));
         assert!(history_opt_out_denies(&[]));
         assert!(!history_opt_out_denies(&1u32.to_le_bytes()));
+        assert!(cloud_upload_opt_out_denies(&0u32.to_le_bytes()));
+        assert!(cloud_upload_opt_out_denies(&[]));
+        assert!(!cloud_upload_opt_out_denies(&1u32.to_le_bytes()));
     }
 
     #[test]

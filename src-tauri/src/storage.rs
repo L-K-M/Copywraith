@@ -249,6 +249,7 @@ impl LocalStorage {
                 sensitive INTEGER DEFAULT 0,
                 synced INTEGER DEFAULT 0,
                 star_changed INTEGER DEFAULT 0,
+                local_only INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -283,6 +284,7 @@ impl LocalStorage {
         ensure_entries_column(&conn, "text_rtf", "TEXT")?;
         ensure_entries_column(&conn, "search_text", "TEXT")?;
         ensure_star_changed_column(&conn)?;
+        ensure_entries_column(&conn, "local_only", "INTEGER DEFAULT 0")?;
 
         backfill_flavor_columns(&conn)?;
 
@@ -300,6 +302,28 @@ impl LocalStorage {
         content_hash: &str,
         source_app: Option<&str>,
     ) -> anyhow::Result<Option<ClipboardEntry>> {
+        self.insert_entry_with_local_only(
+            content_type,
+            flavors,
+            blob_data,
+            content_hash,
+            source_app,
+            false,
+        )
+    }
+
+    /// Insert a capture, recording whether the source allowed cloud upload.
+    /// Local-only entries are stored as already synced so neither the periodic
+    /// loop nor a direct capture push sends them to a server.
+    pub fn insert_entry_with_local_only(
+        &self,
+        content_type: ContentType,
+        flavors: &ClipboardFlavors,
+        blob_data: Option<&[u8]>,
+        content_hash: &str,
+        source_app: Option<&str>,
+        local_only: bool,
+    ) -> anyhow::Result<Option<ClipboardEntry>> {
         let db = self.db.lock().unwrap();
 
         let resolved_flavors = flavors.clone().merge_legacy(content_type, None);
@@ -307,20 +331,34 @@ impl LocalStorage {
         let search_text = resolved_flavors.best_plain_text();
 
         // Check for duplicate
-        let existing_id: Option<String> = db
+        let existing: Option<(String, i32)> = db
             .query_row(
-                "SELECT id FROM entries WHERE content_hash = ?1",
+                "SELECT id, local_only FROM entries WHERE content_hash = ?1",
                 params![content_hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        if let Some(id) = existing_id {
+        if let Some((id, existing_local_only)) = existing {
             let now = Utc::now();
-            db.execute(
-                "UPDATE entries SET updated_at = ?1 WHERE id = ?2",
-                params![now.to_rfc3339(), id],
-            )?;
+            if local_only {
+                db.execute(
+                    "UPDATE entries SET updated_at = ?1, local_only = 1, synced = 1 WHERE id = ?2",
+                    params![now.to_rfc3339(), id],
+                )?;
+            } else if existing_local_only != 0 {
+                // The same content was copied later from an app that allows
+                // upload; queue it again.
+                db.execute(
+                    "UPDATE entries SET updated_at = ?1, local_only = 0, synced = 0 WHERE id = ?2",
+                    params![now.to_rfc3339(), id],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE entries SET updated_at = ?1 WHERE id = ?2",
+                    params![now.to_rfc3339(), id],
+                )?;
+            }
             return Ok(None); // Duplicate, moved to top
         }
 
@@ -330,10 +368,11 @@ impl LocalStorage {
         let id = Ulid::generate().to_string();
 
         let sensitive = resolved_flavors.contains_sensitive_data();
+        let synced = if local_only { 1 } else { 0 };
 
         db.execute(
-            "INSERT INTO entries (id, content_type, text_content, text_plain, text_html, text_rtf, search_text, blob_hash, blob_size, content_hash, source_app, starred, sensitive, synced, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, 0, ?13, ?14)",
+            "INSERT INTO entries (id, content_type, text_content, text_plain, text_html, text_rtf, search_text, blob_hash, blob_size, content_hash, source_app, starred, sensitive, synced, local_only, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16)",
             params![
                 id,
                 content_type.as_str(),
@@ -347,6 +386,8 @@ impl LocalStorage {
                 content_hash,
                 source_app,
                 sensitive as i32,
+                synced,
+                local_only as i32,
                 now.to_rfc3339(),
                 now.to_rfc3339(),
             ],
@@ -687,7 +728,7 @@ impl LocalStorage {
     pub fn get_unsynced_entries(&self) -> anyhow::Result<Vec<ClipboardEntry>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(&format!(
-            "SELECT {} FROM entries WHERE synced = 0 ORDER BY created_at ASC LIMIT 50",
+            "SELECT {} FROM entries WHERE synced = 0 AND local_only = 0 ORDER BY created_at ASC LIMIT 50",
             ENTRY_SELECT_COLUMNS
         ))?;
 

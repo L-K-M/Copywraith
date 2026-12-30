@@ -305,6 +305,35 @@ fn windows_clipboard_history_opt_out_is_honoured() {
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires an isolated native clipboard"]
+fn windows_cloud_upload_opt_out_is_local_only() {
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let peer = ClipboardContext::new().unwrap();
+    const CLOUD_FORMAT: &str = "CanUploadToCloudClipboard";
+
+    for (value, expected_local_only) in [(0u32, true), (1u32, false)] {
+        peer.set(vec![
+            ClipboardContent::Text("local-only note".into()),
+            ClipboardContent::Other(CLOUD_FORMAT.into(), value.to_le_bytes().to_vec()),
+        ])
+        .unwrap();
+        let Ok((ClipboardPayload::Flavors(flavors), local_only)) = adapter.read_with_local_only()
+        else {
+            panic!("unmarked text must still be captured")
+        };
+        assert_eq!(flavors.text_plain.as_deref(), Some("local-only note"));
+        assert_eq!(
+            local_only, expected_local_only,
+            "CanUploadToCloudClipboard = {value}"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires an isolated native clipboard"]
 fn sensitive_writes_publish_owner_and_concealment_for_every_payload() {
     let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
         .lock()

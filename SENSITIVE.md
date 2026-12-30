@@ -25,6 +25,11 @@ retries up to three times; continuing changes fail closed. This prevents a
 racing copy from reaching storage even if its payload was already fetched. The check lives in `NativeClipboard::read`
 (`src-tauri/src/native_clipboard.rs`).
 
+Windows also has `CanUploadToCloudClipboard = 0`, which permits local history
+but forbids cloud upload. Those clips are stored locally with a `local_only`
+flag; the push loop and capture-triggered sync skip them. Recopying the same
+content from an app without the marker makes it syncable again.
+
 Android checks `ClipDescription.EXTRA_IS_SENSITIVE` (API 33+) in both Shizuku
 capture and the app's foreground clipboard reader, and skips those clips.
 
