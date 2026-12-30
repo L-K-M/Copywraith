@@ -83,6 +83,8 @@ pub(crate) enum ClipboardPayload {
     Flavors(ClipboardFlavors),
     /// The source asked clipboard managers not to record this content.
     Private,
+    /// The clipboard still holds one of Copywraith's own writes.
+    OwnWrite,
     Empty,
 }
 
@@ -152,7 +154,7 @@ impl NativeClipboard {
             .get_buffer(OWNER_FORMAT)
             .is_ok_and(|owner| owner.starts_with(self.owner_prefix.as_bytes()))
         {
-            return Ok(ClipboardPayload::Empty);
+            return Ok(ClipboardPayload::OwnWrite);
         }
 
         // Advertised formats can be unreadable; keep trying lower-priority data.
