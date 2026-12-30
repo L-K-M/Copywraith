@@ -3,7 +3,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use copywraith_core::api_types::{
-    CreateEntryRequest, CreateEntryResponse, EntryResponse, ListEntriesResponse,
+    CreateEntryRequest, CreateEntryResponse, EntryResponse, ErrorResponse, ListEntriesResponse,
 };
 use copywraith_core::content::{bytes_to_base64, hash_bytes};
 use copywraith_core::models::{ClipboardEntry, ClipboardFlavors, ContentType};
@@ -102,6 +102,32 @@ impl Rejection {
             _ => self,
         }
     }
+}
+
+/// A status this clip can be remembered as refused for.
+///
+/// 413 is clipped by the server or a proxy, so its body is not inspected.
+/// 400 and 422 only count when the body is a Copywraith error reply (JSON with
+/// a non-empty `error` string); an HTML error page may be a router, proxy or
+/// captive portal. Every other status stays queued so the next pass retries.
+async fn clip_refusal_description(
+    status: reqwest::StatusCode,
+    response: reqwest::Response,
+) -> Option<String> {
+    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        return Some(format!("HTTP {}", status.as_u16()));
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST
+        || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    {
+        return match response.json::<ErrorResponse>().await {
+            Ok(error) if !error.error.trim().is_empty() => {
+                Some(format!("HTTP {}", status.as_u16()))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 /// How pushing one entry ended.
@@ -609,21 +635,41 @@ impl SyncClient {
             content_hash,
         };
 
-        let outcome = self
+        let (outcome, clip_refusal) = self
             .push_entry_with_fallback(server_urls, api_key, &req, &entry.id)
             .await;
 
-        if outcome == PushOutcome::Synced {
-            match storage.mark_synced_if_unchanged(&entry.id, entry.updated_at) {
-                Ok(true) => {}
-                Ok(false) => {
-                    log::debug!(
-                        "Entry {} changed while it was being pushed; it stays queued",
-                        entry.id
-                    );
+        match outcome {
+            PushOutcome::Synced => {
+                match storage.mark_synced_if_unchanged(&entry.id, entry.updated_at) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::debug!(
+                            "Entry {} changed while it was being pushed; it stays queued",
+                            entry.id
+                        );
+                    }
+                    Err(e) => log::error!("Failed to mark entry as synced: {}", e),
                 }
-                Err(e) => log::error!("Failed to mark entry as synced: {}", e),
             }
+            PushOutcome::Rejected(_) => {
+                if let Some(description) = clip_refusal {
+                    match storage.record_push_error_if_unchanged(
+                        &entry.id,
+                        entry.updated_at,
+                        &description,
+                    ) {
+                        Ok(true) => log::warn!(
+                            "Server refused entry {} ({}); keeping it out of the push queue until it changes, the server changes, or Sync Now is used",
+                            entry.id,
+                            description
+                        ),
+                        Ok(false) => {}
+                        Err(e) => log::error!("Failed to remember refused push: {}", e),
+                    }
+                }
+            }
+            PushOutcome::Unreachable | PushOutcome::Failed => {}
         }
 
         outcome
@@ -1224,10 +1270,15 @@ impl SyncClient {
         api_key: &str,
         req: &CreateEntryRequest,
         entry_id: &str,
-    ) -> PushOutcome {
+    ) -> (PushOutcome, Option<String>) {
         let timeout = transfer_timeout(push_payload_bytes(req));
         let mut rejection: Option<Rejection> = None;
         let mut connected = false;
+        let mut clip_refusal: Option<String> = None;
+        // A remembered refusal must not hide a working second address or a
+        // temporary proxy error: only remember when every configured endpoint
+        // gave a clip-specific refusal.
+        let mut every_endpoint_refused_clip = true;
 
         for (index, endpoint) in server_urls.iter().enumerate() {
             let url = format!("{}/api/entries", endpoint.url);
@@ -1250,7 +1301,7 @@ impl SyncClient {
                         match response.json::<CreateEntryResponse>().await {
                             Ok(_) => {
                                 self.note_responding_endpoint(endpoint);
-                                return PushOutcome::Synced;
+                                return (PushOutcome::Synced, None);
                             }
                             Err(e) => {
                                 log::warn!(
@@ -1260,10 +1311,19 @@ impl SyncClient {
                                     e
                                 );
                                 rejection = Some(Rejection::UnreadableResponse.outrank(rejection));
+                                every_endpoint_refused_clip = false;
                             }
                         }
                     } else {
                         rejection = Some(Rejection::from_status(status).outrank(rejection));
+                        match clip_refusal_description(status, response).await {
+                            Some(description) => {
+                                clip_refusal.get_or_insert(description);
+                            }
+                            None => {
+                                every_endpoint_refused_clip = false;
+                            }
+                        }
                     }
 
                     if index + 1 < server_urls.len() {
@@ -1286,6 +1346,7 @@ impl SyncClient {
                     // A connect failure or a request that could not even be built
                     // never reached a server.
                     connected |= !(e.is_connect() || e.is_builder());
+                    every_endpoint_refused_clip = false;
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Failed syncing entry {} via {}: {} (trying fallback)",
@@ -1305,11 +1366,17 @@ impl SyncClient {
             }
         }
 
-        match rejection {
+        let outcome = match rejection {
             Some(rejection) => PushOutcome::Rejected(rejection),
             None if connected => PushOutcome::Failed,
             None => PushOutcome::Unreachable,
-        }
+        };
+        let remembered = if every_endpoint_refused_clip {
+            clip_refusal
+        } else {
+            None
+        };
+        (outcome, remembered)
     }
 
     async fn fetch_entries_page_with_fallback(
@@ -2181,12 +2248,148 @@ mod tests {
             queue_text(&storage, text);
         }
 
-        SyncClient::new(&storage)
-            .sync_unsynced_entries(&storage)
-            .await;
+        let client = SyncClient::new(&storage);
+        client.sync_unsynced_entries(&storage).await;
 
         assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(
+            storage.get_unsynced_entries().unwrap().is_empty(),
+            "refused entries are remembered and skipped on later passes"
+        );
+
+        // The next periodic pass sends nothing again.
+        client.sync_unsynced_entries(&storage).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        // Sync Now (clear_push_errors) retries them.
+        storage.clear_push_errors().unwrap();
         assert_eq!(storage.get_unsynced_entries().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn copywraith_400_and_422_are_remembered_but_html_400_is_not() {
+        for status in ["400 Bad Request", "422 Unprocessable Entity"] {
+            let (url, _) = fake_server(status, r#"{"error":"clip is invalid"}"#).await;
+            let (_dir, storage) = storage_with_servers(&url, "");
+            queue_text(&storage, &format!("copywraith error {status}"));
+
+            SyncClient::new(&storage)
+                .sync_unsynced_entries(&storage)
+                .await;
+            assert!(
+                storage.get_unsynced_entries().unwrap().is_empty(),
+                "a Copywraith JSON error for {status} is remembered"
+            );
+        }
+
+        for body in ["<html>bad request</html>", r#"{"error":""}"#, "{}"] {
+            let (url, _) = fake_server("400 Bad Request", body).await;
+            let (_dir, storage) = storage_with_servers(&url, "");
+            queue_text(&storage, "not a copywraith error page");
+
+            SyncClient::new(&storage)
+                .sync_unsynced_entries(&storage)
+                .await;
+            assert_eq!(
+                storage.get_unsynced_entries().unwrap().len(),
+                1,
+                "400 without a Copywraith error text stays queued: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_http_errors_stay_queued_and_the_next_pass_retries() {
+        for (status, body) in [
+            ("502 Bad Gateway", "bad gateway"),
+            ("503 Service Unavailable", "restarting"),
+            ("404 Not Found", "<html>router page</html>"),
+            ("429 Too Many Requests", r#"{"error":"slow down"}"#),
+        ] {
+            let (url, requests) = fake_server(status, body).await;
+            let (_dir, storage) = storage_with_servers(&url, "");
+            queue_text(&storage, "waiting clip");
+
+            let client = SyncClient::new(&storage);
+            client.sync_unsynced_entries(&storage).await;
+            assert_eq!(
+                storage.get_unsynced_entries().unwrap().len(),
+                1,
+                "{status} must leave the clip queued"
+            );
+
+            client.sync_unsynced_entries(&storage).await;
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                2,
+                "{status} must be retried on the next pass"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_on_one_endpoint_is_not_remembered_while_the_other_is_unreachable() {
+        let (primary, requests) = fake_server("413 Payload Too Large", "{}").await;
+        let fallback = closed_port_url().await;
+        let (_dir, storage) = storage_with_servers(&primary, &fallback);
+        queue_text(&storage, "too big for one address");
+
+        let client = SyncClient::new(&storage);
+        client.sync_unsynced_entries(&storage).await;
+        assert_eq!(
+            storage.get_unsynced_entries().unwrap().len(),
+            1,
+            "the second address may accept it later, so it stays queued"
+        );
+
+        client.sync_unsynced_entries(&storage).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the next pass tries the first address again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_first_clip_does_not_keep_the_next_clip_from_syncing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    read_request(&mut socket).await;
+                    let index = counter.fetch_add(1, Ordering::SeqCst);
+                    let response = if index == 0 {
+                        json_response("413 Payload Too Large", "{}")
+                    } else {
+                        json_response("201 Created", CREATED_ENTRY_REPLY)
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let (_dir, storage) = storage_with_servers(&url, "");
+        queue_text(&storage, "too large for this server");
+        queue_text(&storage, "small clip behind it");
+
+        let client = SyncClient::new(&storage);
+        client.sync_unsynced_entries(&storage).await;
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(storage.get_entries(10, 0, false, None).unwrap().len(), 2);
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+        assert_eq!(storage.clear_push_errors().unwrap(), 1);
+        let retried = storage.get_unsynced_entries().unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(
+            retried[0].best_plain_text().as_deref(),
+            Some("too large for this server"),
+            "the refused clip stays queued for Sync Now, the later clip synced"
+        );
     }
 
     const CREATED_ENTRY_REPLY: &str = r#"{

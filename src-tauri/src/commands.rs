@@ -827,6 +827,12 @@ pub async fn sync_now(
     let sync_client = state.sync_client.clone();
     let configured_endpoint = sync::first_configured_endpoint(&storage);
 
+    // Sync Now retries clips the server refused earlier, so a fixed server
+    // limit or a corrected clip is picked up without waiting for a change.
+    if let Err(error) = storage.clear_push_errors() {
+        log::warn!("Failed to clear refused push errors: {error}");
+    }
+
     let _ = app.emit(
         "sync-endpoint-status",
         sync::checking_status_for_configured_endpoint(
@@ -1252,6 +1258,9 @@ pub async fn update_settings(
     // install its watermark against the new one, with no reset left to clear it.
     if sync::server_endpoints_changed(&previous, &settings) {
         state.sync_client.reset_pull_cursor(&state.storage);
+        if let Err(error) = state.storage.clear_push_errors() {
+            log::warn!("Failed to clear refused push errors after server change: {error}");
+        }
     }
 
     Ok(())
@@ -1308,6 +1317,24 @@ pub async fn hide_popup(app: tauri::AppHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Count of clips the server refused as too large and for other reasons.
+#[derive(Debug, serde::Serialize)]
+pub struct RefusedPushCounts {
+    pub too_large: usize,
+    pub refused: usize,
+}
+
+#[tauri::command]
+pub async fn get_refused_push_counts(
+    state: State<'_, AppState>,
+) -> Result<RefusedPushCounts, String> {
+    let (too_large, refused) = state
+        .storage
+        .push_error_counts()
+        .map_err(|e| e.to_string())?;
+    Ok(RefusedPushCounts { too_large, refused })
 }
 
 /// Event emitted whenever capture is paused or resumed.

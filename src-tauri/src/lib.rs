@@ -213,6 +213,7 @@ pub fn run() {
             commands::get_capture_pause,
             commands::pause_capture,
             commands::resume_capture,
+            commands::get_refused_push_counts,
             window_activity::is_window_active,
         ])
         .build(tauri::generate_context!())

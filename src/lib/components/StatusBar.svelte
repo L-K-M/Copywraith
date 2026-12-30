@@ -5,6 +5,7 @@
 	import { entries, starredOnly } from '#lib/util/clipboardStore.ts';
 	import { isMobile, platform } from '#lib/util/platform.ts';
 	import { setSyncEndpointStatus, syncEndpointStatus } from '#lib/util/syncStatusStore.ts';
+	import { refusedPushLabel } from '#lib/util/syncRefused.ts';
 	import CapturePauseControl from './CapturePauseControl.svelte';
 
 	let {
@@ -40,6 +41,9 @@
 	let settingsError: string | null = $state(null);
 	let isSyncing = $state(false);
 	let lastSyncSummary: string | null = $state(null);
+	let refusedTooLarge = $state(0);
+	let refusedOther = $state(0);
+	let refusedLabel = $derived(refusedPushLabel(refusedTooLarge, refusedOther));
 
 	function formatEndpointHost(url: string | null): string {
 		if (!url) return '';
@@ -116,7 +120,19 @@
 
 	onMount(() => {
 		void loadSyncSettings();
+		void loadRefusedPushCounts();
 	});
+
+	async function loadRefusedPushCounts() {
+		try {
+			const counts = await TauriService.getRefusedPushCounts();
+			refusedTooLarge = counts?.too_large ?? 0;
+			refusedOther = counts?.refused ?? 0;
+		} catch {
+			refusedTooLarge = 0;
+			refusedOther = 0;
+		}
+	}
 
 	/**
 	 * Opening the details panel is a read-only action.
@@ -130,6 +146,7 @@
 		showSyncDetails = !showSyncDetails;
 		if (showSyncDetails) {
 			void loadSyncSettings();
+			void loadRefusedPushCounts();
 		}
 	}
 
@@ -190,6 +207,7 @@
 			lastSyncSummary = 'Sync failed. See the message below.';
 		} finally {
 			isSyncing = false;
+			void loadRefusedPushCounts();
 		}
 	}
 </script>
@@ -237,6 +255,9 @@
 {#if showSyncDetails}
 	<MovableDialog title="Sync Details" width="360px" onclose={() => (showSyncDetails = false)}>
 		<div class="sync-details-body" class:mobile={$isMobile} role="status">
+			{#if refusedLabel}
+				<p class="sync-refused">{refusedLabel}. Sync Now tries them again.</p>
+			{/if}
 			<div class="sync-details-row">
 				<span>State</span>
 				<strong>{endpointText}</strong>
@@ -349,6 +370,8 @@
 		flex-direction: column;
 		gap: 6px;
 		font-size: 12px;
+		max-height: calc(100vh - 170px);
+		overflow-y: auto;
 	}
 
 	.sync-details-row {
@@ -369,6 +392,11 @@
 	.sync-details-body p {
 		margin: 8px 0;
 		line-height: 1.35;
+	}
+
+	.sync-details-body .sync-refused {
+		margin: 0 0 4px;
+		font-weight: bold;
 	}
 
 	.sync-details-actions {
