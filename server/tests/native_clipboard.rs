@@ -52,7 +52,10 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     adapter
         .write_text("app plain", ClipboardSensitivity::Ordinary)
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     assert_eq!(peer.get_text().unwrap(), "app plain");
 
@@ -78,7 +81,10 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
             ClipboardSensitivity::Ordinary,
         )
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     assert_eq!(peer.get_html().unwrap(), html);
     assert_eq!(peer.get_rich_text().unwrap(), rtf);
@@ -91,7 +97,10 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     adapter
         .write_files(std::slice::from_ref(&path), ClipboardSensitivity::Ordinary)
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     let native_files = peer.get_files().unwrap();
     peer.set_files(native_files).unwrap();
@@ -100,7 +109,10 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     adapter
         .write_image(PNG, ClipboardSensitivity::Ordinary)
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     let image = peer.get_image().unwrap();
     assert_pixels(&image);
@@ -467,7 +479,10 @@ fn assert_not_captured(adapter: &NativeClipboard, concealed: bool) {
     if concealed {
         assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Private));
     } else {
-        assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+        assert!(matches!(
+            adapter.read().unwrap(),
+            ClipboardPayload::OwnWrite
+        ));
     }
 }
 
@@ -606,7 +621,10 @@ fn file_manager_uris_are_decoded_and_written_back_encoded() {
         let native = peer.get_files().unwrap();
         assert_eq!(native.len(), 1);
         assert!(!native[0].contains(' '), "{native:?}");
-        assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+        assert!(matches!(
+            adapter.read().unwrap(),
+            ClipboardPayload::OwnWrite
+        ));
         peer.set_files(native).unwrap();
         let ClipboardPayload::Files(files) = adapter.read().unwrap() else {
             panic!("expected files")
@@ -628,7 +646,10 @@ fn own_writes_are_ignored_without_losing_external_copies() {
         .unwrap();
     // Read well after the old 500 ms suppression deadline.
     std::thread::sleep(Duration::from_millis(600));
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     // A user can immediately copy even exactly the same text again.
     peer.set_text("restored history".into()).unwrap();
     assert!(matches!(
@@ -639,6 +660,10 @@ fn own_writes_are_ignored_without_losing_external_copies() {
     adapter
         .write_text("rapid copy", ClipboardSensitivity::Ordinary)
         .unwrap();
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     peer.set_text("rapid copy".into()).unwrap();
     let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
         panic!("an immediate external copy must be captured")
@@ -696,7 +721,7 @@ fn sensitive_history_writes_publish_concealed_and_source_together() {
 
 fn expect_own_write(receiver: &mpsc::Receiver<Result<ClipboardPayload, String>>) {
     expect_payload(receiver, |payload| {
-        matches!(payload, ClipboardPayload::Empty)
+        matches!(payload, ClipboardPayload::OwnWrite)
     });
 }
 
