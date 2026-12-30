@@ -7,6 +7,7 @@ fn main() {
         "readShizukuClipboard",
         "register_listener",
         "remove_listener",
+        "readClipboardText",
     ];
 
     tauri_plugin::Builder::new(COMMANDS)

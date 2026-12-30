@@ -41,6 +41,26 @@ impl<R: Runtime> ShareTarget<R> {
         }
     }
 
+    /// Read the system clipboard for capture, refusing clips marked sensitive
+    /// by their source with `ClipDescription.EXTRA_IS_SENSITIVE`.
+    pub fn read_clipboard_text(&self) -> tauri::Result<ClipboardTextRead> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin("readClipboardText", ())
+                .map_err(Into::into)
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(ClipboardTextRead {
+                text: String::new(),
+                sensitive: false,
+                error: None,
+            })
+        }
+    }
+
     pub fn shizuku_status(&self) -> tauri::Result<ShizukuClipboardStatus> {
         #[cfg(target_os = "android")]
         {
@@ -113,6 +133,16 @@ impl<R: Runtime> ShareTarget<R> {
 #[derive(Debug, serde::Deserialize)]
 pub struct PendingShareStatus {
     pub staged: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ClipboardTextRead {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]

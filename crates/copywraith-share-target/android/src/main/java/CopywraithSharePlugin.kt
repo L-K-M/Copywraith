@@ -1,6 +1,10 @@
 package ch.lkmc.copywraith.share
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Intent
@@ -8,6 +12,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -172,6 +177,41 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
     unbindShizukuService(remove = true)
     updateShizukuStatus("disabled", "Shizuku clipboard listener is disabled.")
     invoke.resolve(shizukuStatusObject())
+  }
+
+  @Command
+  fun readClipboardText(invoke: Invoke) {
+    val result = JSObject()
+    try {
+      val manager = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      val clip = if (manager.hasPrimaryClip()) manager.primaryClip else null
+      val sensitive = clip?.let { isSensitiveClip(it) } ?: false
+      result.put("sensitive", sensitive)
+      if (sensitive || clip == null || clip.itemCount == 0) {
+        result.put("text", "")
+      } else {
+        val item = clip.getItemAt(0)
+        val text = item.text?.toString()
+          ?: item.coerceToText(activity)?.toString()
+          ?: ""
+        result.put("text", text)
+      }
+    } catch (e: Exception) {
+      result.put("sensitive", false)
+      result.put("text", "")
+      result.put("error", e.message ?: e.javaClass.simpleName)
+    }
+    invoke.resolve(result)
+  }
+
+  private fun isSensitiveClip(clip: ClipData): Boolean {
+    val extras = clip.description.extras ?: return false
+    val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      ClipDescription.EXTRA_IS_SENSITIVE
+    } else {
+      "android.content.extra.IS_SENSITIVE"
+    }
+    return extras.getBoolean(key, false)
   }
 
   @Command
