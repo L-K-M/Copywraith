@@ -79,6 +79,16 @@ impl Rejection {
     }
 }
 
+/// The remembered reason for a clip the server refused, if a refusal is
+/// permanent for this revision. Credential problems pause the whole batch and
+/// unreadable replies may be a captive portal or wrong URL, so both retry.
+fn push_refusal_description(rejection: Rejection) -> Option<String> {
+    match rejection {
+        Rejection::Status(status) => Some(format!("HTTP {}", status.as_u16())),
+        Rejection::Unauthorized | Rejection::Forbidden | Rejection::UnreadableResponse => None,
+    }
+}
+
 /// How pushing one entry ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushOutcome {
@@ -498,17 +508,37 @@ impl SyncClient {
             .push_entry_with_fallback(server_urls, api_key, &req, &entry.id)
             .await;
 
-        if outcome == PushOutcome::Synced {
-            match storage.mark_synced_if_unchanged(&entry.id, entry.updated_at) {
-                Ok(true) => {}
-                Ok(false) => {
-                    log::debug!(
-                        "Entry {} changed while it was being pushed; it stays queued",
-                        entry.id
-                    );
+        match outcome {
+            PushOutcome::Synced => {
+                match storage.mark_synced_if_unchanged(&entry.id, entry.updated_at) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::debug!(
+                            "Entry {} changed while it was being pushed; it stays queued",
+                            entry.id
+                        );
+                    }
+                    Err(e) => log::error!("Failed to mark entry as synced: {}", e),
                 }
-                Err(e) => log::error!("Failed to mark entry as synced: {}", e),
             }
+            PushOutcome::Rejected(rejection) => {
+                if let Some(description) = push_refusal_description(rejection) {
+                    match storage.record_push_error_if_unchanged(
+                        &entry.id,
+                        entry.updated_at,
+                        &description,
+                    ) {
+                        Ok(true) => log::warn!(
+                            "Server refused entry {} ({}); keeping it out of the push queue until it changes, the server changes, or Sync Now is used",
+                            entry.id,
+                            description
+                        ),
+                        Ok(false) => {}
+                        Err(e) => log::error!("Failed to remember refused push: {}", e),
+                    }
+                }
+            }
+            PushOutcome::Unreachable | PushOutcome::Failed => {}
         }
 
         outcome
@@ -1471,12 +1501,90 @@ mod tests {
             queue_text(&storage, text);
         }
 
-        SyncClient::new(&storage)
-            .sync_unsynced_entries(&storage)
-            .await;
+        let client = SyncClient::new(&storage);
+        client.sync_unsynced_entries(&storage).await;
 
         assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(
+            storage.get_unsynced_entries().unwrap().is_empty(),
+            "refused entries are remembered and skipped on later passes"
+        );
+
+        // The next periodic pass sends nothing again.
+        client.sync_unsynced_entries(&storage).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        // Sync Now (clear_push_errors) retries them.
+        storage.clear_push_errors().unwrap();
         assert_eq!(storage.get_unsynced_entries().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn credential_problems_and_unreadable_replies_are_not_recorded_as_clip_refusals() {
+        assert_eq!(
+            push_refusal_description(Rejection::Status(reqwest::StatusCode::PAYLOAD_TOO_LARGE))
+                .as_deref(),
+            Some("HTTP 413")
+        );
+        assert_eq!(
+            push_refusal_description(Rejection::Status(reqwest::StatusCode::BAD_REQUEST))
+                .as_deref(),
+            Some("HTTP 400")
+        );
+        assert_eq!(
+            push_refusal_description(Rejection::Status(reqwest::StatusCode::UNPROCESSABLE_ENTITY))
+                .as_deref(),
+            Some("HTTP 422")
+        );
+        for rejection in [
+            Rejection::Unauthorized,
+            Rejection::Forbidden,
+            Rejection::UnreadableResponse,
+        ] {
+            assert_eq!(push_refusal_description(rejection), None, "{rejection:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_first_clip_does_not_keep_the_next_clip_from_syncing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    read_request(&mut socket).await;
+                    let index = counter.fetch_add(1, Ordering::SeqCst);
+                    let response = if index == 0 {
+                        json_response("413 Payload Too Large", "{}")
+                    } else {
+                        json_response("201 Created", CREATED_ENTRY_REPLY)
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let (_dir, storage) = storage_with_servers(&url, "");
+        queue_text(&storage, "too large for this server");
+        queue_text(&storage, "small clip behind it");
+
+        let client = SyncClient::new(&storage);
+        client.sync_unsynced_entries(&storage).await;
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(storage.get_entries(10, 0, false, None).unwrap().len(), 2);
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+        assert_eq!(storage.clear_push_errors().unwrap(), 1);
+        let retried = storage.get_unsynced_entries().unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(
+            retried[0].best_plain_text().as_deref(),
+            Some("too large for this server"),
+            "the refused clip stays queued for Sync Now, the later clip synced"
+        );
     }
 
     const CREATED_ENTRY_REPLY: &str = r#"{

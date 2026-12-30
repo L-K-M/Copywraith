@@ -767,6 +767,12 @@ pub async fn sync_now(
     let sync_client = state.sync_client.clone();
     let configured_endpoint = sync::first_configured_endpoint(&storage);
 
+    // Sync Now retries clips the server refused earlier, so a fixed server
+    // limit or a corrected clip is picked up without waiting for a change.
+    if let Err(error) = storage.clear_push_errors() {
+        log::warn!("Failed to clear refused push errors: {error}");
+    }
+
     let _ = app.emit(
         "sync-endpoint-status",
         sync::checking_status_for_configured_endpoint(
@@ -1009,6 +1015,9 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // install its watermark against the new one, with no reset left to clear it.
     if sync::server_endpoints_changed(&previous, &settings) {
         state.sync_client.reset_pull_cursor(&state.storage);
+        if let Err(error) = state.storage.clear_push_errors() {
+            log::warn!("Failed to clear refused push errors after server change: {error}");
+        }
     }
 
     Ok(())

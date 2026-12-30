@@ -196,6 +196,7 @@ impl LocalStorage {
                 starred INTEGER DEFAULT 0,
                 sensitive INTEGER DEFAULT 0,
                 synced INTEGER DEFAULT 0,
+                push_error TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -219,6 +220,7 @@ impl LocalStorage {
         ensure_entries_column(&conn, "text_html", "TEXT")?;
         ensure_entries_column(&conn, "text_rtf", "TEXT")?;
         ensure_entries_column(&conn, "search_text", "TEXT")?;
+        ensure_entries_column(&conn, "push_error", "TEXT")?;
 
         backfill_flavor_columns(&conn)?;
 
@@ -254,7 +256,7 @@ impl LocalStorage {
         if let Some(id) = existing_id {
             let now = Utc::now();
             db.execute(
-                "UPDATE entries SET updated_at = ?1 WHERE id = ?2",
+                "UPDATE entries SET updated_at = ?1, push_error = NULL WHERE id = ?2",
                 params![now.to_rfc3339(), id],
             )?;
             return Ok(None); // Duplicate, moved to top
@@ -505,7 +507,7 @@ impl LocalStorage {
         let new_value = if current == 0 { 1 } else { 0 };
         let now = Utc::now();
         db.execute(
-            "UPDATE entries SET starred = ?1, synced = 0, updated_at = ?2 WHERE id = ?3",
+            "UPDATE entries SET starred = ?1, synced = 0, push_error = NULL, updated_at = ?2 WHERE id = ?3",
             params![new_value, now.to_rfc3339(), id],
         )?;
         Ok(new_value == 1)
@@ -608,7 +610,7 @@ impl LocalStorage {
     pub fn get_unsynced_entries(&self) -> anyhow::Result<Vec<ClipboardEntry>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(&format!(
-            "SELECT {} FROM entries WHERE synced = 0 ORDER BY created_at ASC LIMIT 50",
+            "SELECT {} FROM entries WHERE synced = 0 AND push_error IS NULL ORDER BY created_at ASC LIMIT 50",
             ENTRY_SELECT_COLUMNS
         ))?;
 
@@ -663,9 +665,65 @@ impl LocalStorage {
             return Ok(false);
         }
 
-        tx.execute("UPDATE entries SET synced = 1 WHERE id = ?1", params![id])?;
+        tx.execute(
+            "UPDATE entries SET synced = 1, push_error = NULL WHERE id = ?1",
+            params![id],
+        )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Remember that the server refused this revision of an entry.
+    ///
+    /// Like `mark_synced_if_unchanged`, the write only applies when the row
+    /// still has the `updated_at` that was pushed; a clip that changed while
+    /// its push was in flight keeps its fresh state and can be tried again.
+    pub fn record_push_error_if_unchanged(
+        &self,
+        id: &str,
+        pushed_updated_at: chrono::DateTime<Utc>,
+        error: &str,
+    ) -> anyhow::Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let current: Option<(String, i32)> = tx
+            .query_row(
+                "SELECT updated_at, synced FROM entries WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((value, synced)) = current else {
+            return Ok(false);
+        };
+        if synced != 0 {
+            return Ok(false);
+        }
+        let stored_updated_at = chrono::DateTime::parse_from_rfc3339(&value)
+            .map_err(|error| anyhow::anyhow!("entry {id} has an unparsable updated_at ({error})"))?
+            .with_timezone(&Utc);
+        if stored_updated_at != pushed_updated_at {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "UPDATE entries SET push_error = ?1 WHERE id = ?2",
+            params![error, id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Clear every remembered push refusal, so the next pass retries those
+    /// clips (used when the server changes or the user asks for Sync Now).
+    pub fn clear_push_errors(&self) -> anyhow::Result<usize> {
+        let db = self.db.lock().unwrap();
+        let rows = db.execute(
+            "UPDATE entries SET push_error = NULL WHERE push_error IS NOT NULL",
+            [],
+        )?;
+        Ok(rows)
     }
 
     pub fn get_settings(&self) -> Settings {
@@ -1250,5 +1308,105 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn refused_push_errors_are_skipped_and_cleared_by_changes_or_sync_now() {
+        let (_dir, storage) = temp_storage();
+        let flavors = text_flavors("refused clip");
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        let entry = storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .unwrap();
+
+        // A push for an older revision must not mark the changed clip.
+        let pushed = entry.updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        storage.toggle_star(&entry.id).unwrap();
+        let changed = storage.get_entry(&entry.id).unwrap().unwrap();
+        assert!(!storage
+            .record_push_error_if_unchanged(&entry.id, pushed, "HTTP 413")
+            .unwrap());
+        assert!(storage
+            .record_push_error_if_unchanged(&entry.id, changed.updated_at, "HTTP 413")
+            .unwrap());
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+        assert_eq!(storage.clear_push_errors().unwrap(), 1);
+        assert_eq!(storage.get_unsynced_entries().unwrap().len(), 1);
+
+        // Re-copying the same content clears its remembered refusal too.
+        assert!(storage
+            .record_push_error_if_unchanged(&entry.id, changed.updated_at, "HTTP 413")
+            .unwrap());
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+        storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap();
+        assert_eq!(storage.get_unsynced_entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fifty_refused_clips_do_not_hide_later_clips() {
+        let (_dir, storage) = temp_storage();
+        let mut refused = Vec::new();
+        for index in 0..52 {
+            let flavors = text_flavors(&format!("refused {index}"));
+            let hash = flavors.payload_hash(ContentType::Text, None);
+            let entry = storage
+                .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+                .unwrap()
+                .unwrap();
+            refused.push(entry);
+        }
+        for entry in &refused {
+            storage
+                .record_push_error_if_unchanged(&entry.id, entry.updated_at, "HTTP 413")
+                .unwrap();
+        }
+        for index in 0..3 {
+            let text = format!("later {index}");
+            let flavors = text_flavors(&text);
+            let hash = flavors.payload_hash(ContentType::Text, None);
+            storage
+                .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+                .unwrap();
+        }
+        let queued = storage.get_unsynced_entries().unwrap();
+        assert_eq!(queued.len(), 3);
+        assert!(queued
+            .iter()
+            .all(|entry| entry.best_plain_text().unwrap().starts_with("later")));
+    }
+
+    #[test]
+    fn an_existing_database_gains_the_push_error_column_without_losing_rows() {
+        let (dir, storage) = temp_storage();
+        let flavors = text_flavors("kept across migration");
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .unwrap();
+        drop(storage);
+
+        let db_path = dir.path().join("copywraith.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("ALTER TABLE entries DROP COLUMN push_error", [])
+                .unwrap();
+        }
+        let reopened = LocalStorage::new(dir.path()).unwrap();
+        assert!(has_entries_column(
+            &reopened.db.lock().unwrap(),
+            "push_error"
+        ));
+        let entries = reopened.get_entries(10, 0, false, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].best_plain_text().as_deref(),
+            Some("kept across migration")
+        );
+        assert_eq!(reopened.get_unsynced_entries().unwrap().len(), 1);
     }
 }
