@@ -59,6 +59,7 @@ function popup(t, platformName = 'linux') {
 	};
 	const modules = {
 		'@tauri-apps/api/window': { getCurrentWindow: () => appWindow },
+		'@tauri-apps/api/app': { onBackButtonPress: async () => ({ unregister: async () => {} }) },
 		'@tauri-apps/api/event': { listen },
 		'@tauri-apps/api/core': { invoke: async (command) => {
 			assert.equal(command, 'is_window_active');
@@ -71,6 +72,7 @@ function popup(t, platformName = 'linux') {
 		'#lib/util/syncStatusStore.ts': { setSyncEndpointStatus() {} },
 		'#lib/util/clipboardStore.ts': { loadEntries: async () => {} },
 		'#lib/util/notifications.ts': { notify() {} },
+		'#lib/util/androidBack.ts': { resolveBackAction: () => 'none' },
 		svelte: { onMount: (callback) => mounts.push(callback), onDestroy: (callback) => destroys.push(callback) }
 	};
 	modules['#lib/windowManager.ts'] = load(manager, modules);
@@ -78,6 +80,7 @@ function popup(t, platformName = 'linux') {
 	const handlers = load(`${script}\nexport { handleWindowDrag };`, modules, {
 		$state: (value) => value,
 		$derived: (value) => value,
+		$effect: () => {},
 		$platform: platformName
 	});
 	t.after(async () => {

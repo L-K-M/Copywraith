@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
+	import { onBackButtonPress } from '@tauri-apps/api/app';
 	import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { TitleBar, Notification, ErrorBanner, ModalDialog, ProgressBar } from '@lkmc/system7-ui';
 	import { WindowManager, WindowActivitySource } from '#lib/windowManager.ts';
@@ -27,6 +28,7 @@
 		deleteEntry
 	} from '#lib/util/clipboardStore.ts';
 	import { isModKey, resolveShortcut, type ShortcutAction } from '#lib/util/keyboard.ts';
+	import { resolveBackAction } from '#lib/util/androidBack.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { TauriService } from '#lib/tauri.ts';
 
@@ -44,6 +46,7 @@
 	// While Cmd (macOS) or Ctrl is held, the first rows show their quick-paste digit.
 	let quickKeysVisible = $state(false);
 	let showSettings = $state(false);
+	let syncDetailsOpen = $state(false);
 	let errorMessage = $state('');
 	let filterBar: FilterBar | undefined = $state();
 	let previewEntryId: string | null = $state(null);
@@ -214,6 +217,49 @@
 
 	async function handleWindowShade() {
 		isWindowShaded = await windowManager.toggleShade();
+	}
+
+	/*
+	 * Android's back button closes the open dialog instead of backgrounding the
+	 * app with the dialog still there. Registering the listener takes over the
+	 * system default, so it only lives while a dialog is open; otherwise the
+	 * normal back behaviour stays in place.
+	 */
+	$effect(() => {
+		if ($platform !== 'android') return;
+		if (!previewEntry && !showSettings && !syncDetailsOpen) return;
+
+		let cancelled = false;
+		let listener: { unregister: () => Promise<void> } | undefined;
+
+		void onBackButtonPress(() => handleAndroidBack())
+			.then((registered) => {
+				if (cancelled) {
+					void registered.unregister();
+					return;
+				}
+				listener = registered;
+			})
+			.catch((e) => {
+				console.debug('Android back button listener unavailable:', e);
+			});
+
+		return () => {
+			cancelled = true;
+			void listener?.unregister();
+		};
+	});
+
+	function handleAndroidBack() {
+		const action = resolveBackAction({
+			previewOpen: previewEntry !== null,
+			settingsOpen: showSettings,
+			syncDetailsOpen
+		});
+
+		if (action === 'close-preview') previewEntryId = null;
+		else if (action === 'close-settings') showSettings = false;
+		else if (action === 'close-sync-details') syncDetailsOpen = false;
 	}
 
 	function handleWindowDrag(e: MouseEvent | TouchEvent) {
@@ -603,6 +649,7 @@
 				progressVisible={mobileSyncProgressVisible}
 				progressValue={mobileSyncProgressValue}
 				progressTone={mobileSyncProgressTone}
+				bind:syncDetailsOpen
 			/>
 		</main>
 	{/if}

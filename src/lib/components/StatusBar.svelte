@@ -10,11 +10,13 @@
 	let {
 		progressVisible = false,
 		progressValue = 0,
-		progressTone = 'normal'
+		progressTone = 'normal',
+		syncDetailsOpen = $bindable(false)
 	}: {
 		progressVisible?: boolean;
 		progressValue?: number;
 		progressTone?: 'normal' | 'success' | 'error';
+		syncDetailsOpen?: boolean;
 	} = $props();
 
 	let entryCount = $derived($entries.length);
@@ -34,7 +36,6 @@
 		].join('\n')
 	);
 	let starredLabel = $derived($starredOnly ? ' (starred)' : '');
-	let showSyncDetails = $state(false);
 	let configuredLocalUrl: string | null = $state(null);
 	let configuredVpnUrl: string | null = $state(null);
 	let settingsError: string | null = $state(null);
@@ -127,8 +128,8 @@
 	 */
 	function toggleSyncDetails(event: MouseEvent) {
 		event.stopPropagation();
-		showSyncDetails = !showSyncDetails;
-		if (showSyncDetails) {
+		syncDetailsOpen = !syncDetailsOpen;
+		if (syncDetailsOpen) {
 			void loadSyncSettings();
 		}
 	}
@@ -225,7 +226,7 @@
 			class:unauthorized={$syncEndpointStatus.state === 'unauthorized'}
 			class:checking={$syncEndpointStatus.state === 'checking'}
 			title={endpointTooltip}
-			aria-expanded={showSyncDetails}
+			aria-expanded={syncDetailsOpen}
 			onclick={toggleSyncDetails}
 		>
 			{endpointText}
@@ -234,8 +235,8 @@
 	</div>
 </div>
 
-{#if showSyncDetails}
-	<MovableDialog title="Sync Details" width="360px" onclose={() => (showSyncDetails = false)}>
+{#if syncDetailsOpen}
+	<MovableDialog title="Sync Details" width="360px" onclose={() => (syncDetailsOpen = false)}>
 		<div class="sync-details-body" class:mobile={$isMobile} role="status">
 			<div class="sync-details-row">
 				<span>State</span>
