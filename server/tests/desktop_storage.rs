@@ -21,6 +21,10 @@ fn legacy_desktop_database_preserves_ids_and_sync_state() {
     drop(conn);
     let legacy: ClipboardEntry = serde_json::from_str(include_str!("fixtures/entry.json")).unwrap();
     let db = LocalStorage::new(dir.path()).unwrap();
+    let settings = db.get_settings();
+    assert_eq!(settings.retention_max_age_days, 0);
+    assert_eq!(settings.retention_max_entries, 0);
+    assert_eq!(settings.retention_max_bytes, 0);
     let old = db.get_entry(&legacy.id).unwrap().unwrap();
     assert_eq!(old.flavors.text_plain.as_deref(), Some("legacy row"));
     assert!(!old.sensitive);

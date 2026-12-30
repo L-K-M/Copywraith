@@ -5,7 +5,8 @@ use tauri::{Emitter, State};
 use tauri::Manager;
 
 use crate::models::{
-    DeletedEntryForFrontend, EntryForFrontend, SettingsForFrontend, SettingsUpdate,
+    DeletedEntryForFrontend, EntryForFrontend, RetentionLimits, RetentionSummary,
+    SettingsForFrontend, SettingsUpdate,
 };
 use crate::sync;
 use crate::AppState;
@@ -1030,6 +1031,29 @@ pub async fn get_platform() -> String {
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsForFrontend, String> {
     Ok(SettingsForFrontend::from(&state.storage.get_settings()))
+}
+
+#[tauri::command]
+pub async fn preview_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+    server_configured: Option<bool>,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .preview_retention_with_server_state_at(chrono::Utc::now(), &limits, server_configured)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .apply_retention_at(chrono::Utc::now(), &limits)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -39,6 +39,15 @@ pub struct Settings {
     pub shortcut_paste_plaintext: String,
     #[serde(default)]
     pub shizuku_clipboard_enabled: bool,
+    /// Delete unstarred clips last copied more than this many days ago; 0 keeps them forever.
+    #[serde(default)]
+    pub retention_max_age_days: u32,
+    /// Keep at most this many unstarred clips; 0 means no limit.
+    #[serde(default)]
+    pub retention_max_entries: u32,
+    /// Keep unstarred payload bytes at or below this budget; 0 means no limit.
+    #[serde(default)]
+    pub retention_max_bytes: u64,
 }
 
 /// The settings view returned to the popup WebView.
@@ -55,6 +64,9 @@ pub struct SettingsForFrontend {
     pub shortcut_starred_popup: String,
     pub shortcut_paste_plaintext: String,
     pub shizuku_clipboard_enabled: bool,
+    pub retention_max_age_days: u32,
+    pub retention_max_entries: u32,
+    pub retention_max_bytes: u64,
 }
 
 impl From<&Settings> for SettingsForFrontend {
@@ -67,6 +79,9 @@ impl From<&Settings> for SettingsForFrontend {
             shortcut_starred_popup: settings.shortcut_starred_popup.clone(),
             shortcut_paste_plaintext: settings.shortcut_paste_plaintext.clone(),
             shizuku_clipboard_enabled: settings.shizuku_clipboard_enabled,
+            retention_max_age_days: settings.retention_max_age_days,
+            retention_max_entries: settings.retention_max_entries,
+            retention_max_bytes: settings.retention_max_bytes,
         }
     }
 }
@@ -87,6 +102,13 @@ pub struct SettingsUpdate {
     pub shortcut_paste_plaintext: String,
     #[serde(default)]
     pub shizuku_clipboard_enabled: bool,
+    /// Omitted limits stay as they are.
+    #[serde(default)]
+    pub retention_max_age_days: Option<u32>,
+    #[serde(default)]
+    pub retention_max_entries: Option<u32>,
+    #[serde(default)]
+    pub retention_max_bytes: Option<u64>,
 }
 
 impl SettingsUpdate {
@@ -99,6 +121,15 @@ impl SettingsUpdate {
             shortcut_starred_popup: self.shortcut_starred_popup,
             shortcut_paste_plaintext: self.shortcut_paste_plaintext,
             shizuku_clipboard_enabled: self.shizuku_clipboard_enabled,
+            retention_max_age_days: self
+                .retention_max_age_days
+                .unwrap_or(existing.retention_max_age_days),
+            retention_max_entries: self
+                .retention_max_entries
+                .unwrap_or(existing.retention_max_entries),
+            retention_max_bytes: self
+                .retention_max_bytes
+                .unwrap_or(existing.retention_max_bytes),
         }
     }
 }
@@ -113,8 +144,50 @@ impl Default for Settings {
             shortcut_starred_popup: "CmdOrCtrl+Shift+B".to_string(),
             shortcut_paste_plaintext: "CmdOrCtrl+Shift+Alt+V".to_string(),
             shizuku_clipboard_enabled: false,
+            retention_max_age_days: 0,
+            retention_max_entries: 0,
+            retention_max_bytes: 0,
         }
     }
+}
+
+/// Local history retention limits. Zero disables the corresponding limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionLimits {
+    pub max_age_days: u32,
+    pub max_entries: u32,
+    pub max_bytes: u64,
+}
+
+impl RetentionLimits {
+    pub fn is_disabled(&self) -> bool {
+        self.max_age_days == 0 && self.max_entries == 0 && self.max_bytes == 0
+    }
+}
+
+impl Settings {
+    pub fn retention_limits(&self) -> RetentionLimits {
+        RetentionLimits {
+            max_age_days: self.retention_max_age_days,
+            max_entries: self.retention_max_entries,
+            max_bytes: self.retention_max_bytes,
+        }
+    }
+}
+
+/// Exact result of a retention preview or cleanup.
+///
+/// Starred clips are excluded from the candidate set and never counted against
+/// a limit, so they are always kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionSummary {
+    pub removed_entries: u32,
+    pub removed_bytes: u64,
+    pub kept_unstarred_entries: u32,
+    pub kept_unstarred_bytes: u64,
+    pub kept_starred_entries: u32,
+    /// Unsynced clips kept locally while a server is configured.
+    pub kept_unsynced_entries: u32,
 }
 
 /// How Copywraith's global shortcuts are bound, for display in Settings.
@@ -229,6 +302,9 @@ mod settings_projection_tests {
             shortcut_starred_popup: "CmdOrCtrl+Shift+B".to_string(),
             shortcut_paste_plaintext: "CmdOrCtrl+Shift+Alt+V".to_string(),
             shizuku_clipboard_enabled: false,
+            retention_max_age_days: None,
+            retention_max_entries: None,
+            retention_max_bytes: None,
         };
         let kept = base.clone().apply_to(&existing);
         assert_eq!(kept.api_key, existing.api_key);

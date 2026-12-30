@@ -2,6 +2,8 @@ import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/
 import type {
 	ClipboardEntry,
 	DeletedEntry,
+	RetentionLimits,
+	RetentionSummary,
 	Settings,
 	SettingsUpdate,
 	ShortcutStatus
@@ -121,6 +123,20 @@ export class TauriService {
 
 	static async updateSettings(settings: SettingsUpdate): Promise<void> {
 		await invoke('update_settings', { settings });
+	}
+
+	static async previewRetention(
+		limits: RetentionLimits,
+		serverConfigured?: boolean
+	): Promise<RetentionSummary> {
+		return await invoke('preview_retention', {
+			limits,
+			serverConfigured: serverConfigured ?? null
+		});
+	}
+
+	static async applyRetention(limits: RetentionLimits): Promise<RetentionSummary> {
+		return await invoke('apply_retention', { limits });
 	}
 
 	static async reregisterShortcuts(): Promise<void> {
