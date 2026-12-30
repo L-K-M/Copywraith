@@ -23,8 +23,10 @@ synced and never reaches the heuristics below. On macOS, capture also checks
 If another app copies during capture, the result is discarded and capture
 retries up to three times; continuing changes fail closed. This prevents a
 racing copy from reaching storage even if its payload was already fetched. The check lives in `NativeClipboard::read`
-(`src-tauri/src/native_clipboard.rs`). Android capture does not check
-`ClipDescription.EXTRA_IS_SENSITIVE` yet.
+(`src-tauri/src/native_clipboard.rs`).
+
+Android checks `ClipDescription.EXTRA_IS_SENSITIVE` (API 33+) in both Shizuku
+capture and the app's foreground clipboard reader, and skips those clips.
 
 ## What happens to a sensitive entry
 
