@@ -38,6 +38,13 @@ pub fn contains_sensitive_data(text: &str) -> bool {
         || check_standalone_generated_secret(text)
 }
 
+/// Check a file-clip path for well-known key formats only. Ordinary path
+/// names and tokens in a path are not sensitive merely because the clipboard
+/// holds a file.
+pub fn contains_sensitive_file_path(path: &str) -> bool {
+    check_api_keys(path) || check_aws_key(path) || check_jwt(path) || check_private_key(path)
+}
+
 // ---------------------------------------------------------------------------
 // Credit-card numbers  (13-19 digits, optional separators, Luhn validated)
 // ---------------------------------------------------------------------------
@@ -521,6 +528,9 @@ fn check_standalone_generated_secret(text: &str) -> bool {
     if candidate.bytes().any(|b| !b.is_ascii_graphic()) {
         return false;
     }
+    if let Some(path) = path_body(candidate) {
+        return contains_sensitive_path(path);
+    }
     if looks_like_url(candidate)
         || looks_like_email(candidate)
         || RE_UUID.is_match(candidate)
@@ -598,6 +608,222 @@ fn unquote(text: &str) -> &str {
         }
     }
     text
+}
+
+fn strip_file_scheme(text: &str) -> Option<&str> {
+    text.get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &text[7..])
+}
+
+/// Return the path when the whole clip is a file path or `file://` URL.
+/// Base64 tokens with interior slashes do not start with one of these markers
+/// and still go through the standalone-token checks.
+fn path_body(raw: &str) -> Option<&str> {
+    let trimmed = unquote(raw.trim());
+    let separator_count = |text: &str| {
+        text.bytes()
+            .filter(|byte| matches!(byte, b'/' | b'\\'))
+            .count()
+    };
+
+    if let Some(rest) = strip_file_scheme(trimmed) {
+        return (separator_count(rest) >= 2).then_some(trimmed);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let is_unc = trimmed.starts_with("\\\\");
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let is_known_posix_root = trimmed
+        .strip_prefix('/')
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(is_known_root_folder);
+    let is_posix = trimmed.starts_with("~/") || is_known_posix_root;
+
+    if (is_unc || is_drive || is_posix) && separator_count(trimmed) >= 2 {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// First folders that make a root-relative path a normal filesystem path
+/// instead of a random slash-containing token. Unknown roots keep the
+/// standalone-token behaviour and may stay masked.
+fn is_known_root_folder(folder: &str) -> bool {
+    matches!(
+        folder,
+        "Applications"
+            | "Library"
+            | "System"
+            | "Users"
+            | "Volumes"
+            | "bin"
+            | "boot"
+            | "data"
+            | "dev"
+            | "etc"
+            | "home"
+            | "lib"
+            | "lib64"
+            | "media"
+            | "mnt"
+            | "nix"
+            | "opt"
+            | "private"
+            | "proc"
+            | "root"
+            | "run"
+            | "sbin"
+            | "sdcard"
+            | "snap"
+            | "srv"
+            | "storage"
+            | "sys"
+            | "system"
+            | "tmp"
+            | "usr"
+            | "var"
+    )
+}
+
+/// Judge a path component by component. Folder names are checked as-is and a
+/// file name without its last extension, so ordinary paths are not mistaken
+/// for secrets while a generated token in one part still counts.
+fn contains_sensitive_path(path: &str) -> bool {
+    let (body, is_file_url) = match strip_file_scheme(path) {
+        Some(rest) => (rest, true),
+        None => (path, false),
+    };
+    let body = if is_file_url {
+        body.split(['?', '#']).next().unwrap_or(body)
+    } else {
+        body
+    };
+    let parts: Vec<&str> = body
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((last, folders)) = parts.split_last() else {
+        return false;
+    };
+
+    folders
+        .iter()
+        .any(|part| !is_windows_drive(part) && path_component_is_sensitive(part))
+        || (!is_windows_drive(last)
+            && (contains_sensitive_file_path(last) || {
+                let stem = strip_extension(last);
+                !stem.is_empty() && path_component_is_sensitive(stem)
+            }))
+}
+
+fn is_windows_drive(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(index) if index > 0 => &name[..index],
+        _ => name,
+    }
+}
+
+/// A single path component is ordinary when it is a UUID, a reverse-domain
+/// name, a plain hex build-folder name, or breaks at `_`, `-`, `.` or space
+/// into words, numbers, short mixed pieces and hex pieces. A longer random
+/// mix is not ordinary and is then checked with the standalone rule.
+fn path_component_is_sensitive(component: &str) -> bool {
+    if is_uuid_component(component) || is_reverse_domain_name(component) {
+        return false;
+    }
+
+    for piece in component.split(['_', '-', '.', ' ']) {
+        if piece.is_empty() || is_ordinary_path_piece(piece) {
+            continue;
+        }
+        if is_long_random_mix(piece) || check_standalone_generated_secret(piece) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_uuid_component(component: &str) -> bool {
+    let groups: Vec<&str> = component.split('-').collect();
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    groups.len() == GROUPS.len()
+        && groups.iter().zip(GROUPS).all(|(group, len)| {
+            group.len() == len && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn is_reverse_domain_name(component: &str) -> bool {
+    let labels: Vec<&str> = component.split('.').collect();
+    labels.len() >= 3
+        && labels[0].chars().all(|ch| ch.is_ascii_alphabetic())
+        && labels.iter().all(|label| {
+            label
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+                && label
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
+                && label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
+}
+
+fn is_ordinary_path_piece(piece: &str) -> bool {
+    let mut has_letter = false;
+    let mut has_digit = false;
+    let mut transitions = 0usize;
+    let mut previous_was_digit: Option<bool> = None;
+
+    for ch in piece.chars() {
+        let is_digit = ch.is_numeric();
+        let is_letter = ch.is_alphabetic();
+        if !is_digit && !is_letter {
+            return false;
+        }
+        if is_digit {
+            has_digit = true;
+        } else {
+            has_letter = true;
+        }
+        if previous_was_digit.is_some_and(|previous| previous != is_digit) {
+            transitions += 1;
+        }
+        previous_was_digit = Some(is_digit);
+    }
+
+    if !has_letter || !has_digit {
+        return true;
+    }
+    if is_plain_hex_name(piece) {
+        return true;
+    }
+    if piece.chars().count() <= 7 {
+        return true;
+    }
+    transitions <= 2
+}
+
+fn is_plain_hex_name(piece: &str) -> bool {
+    piece.len() >= 4 && piece.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_long_random_mix(piece: &str) -> bool {
+    piece.chars().count() > 7
+        && piece.chars().all(|ch| ch.is_alphanumeric())
+        && !is_plain_hex_name(piece)
 }
 
 fn looks_like_url(candidate: &str) -> bool {
@@ -884,6 +1110,57 @@ mod tests {
         assert!(!contains_sensitive_data("alice123@example.com"));
         // Base64 of an ordinary sentence with spaces is not a secret.
         assert!(!contains_sensitive_data("dGhlIHF1aWNrIGJyb3duIGZveA=="));
+    }
+
+    #[test]
+    fn ignores_ordinary_paths_and_checks_path_parts() {
+        for path in [
+            "/Users/example/Documents/list.txt",
+            "/Users/example/Downloads/IMG_4711.HEIC",
+            "/Users/example/Documents/My Report 2026.txt",
+            "C:\\Users\\Example\\Documents\\Report-2026.docx",
+            "/Volumes/Backup2TB/Fotos/2026/12/DSC_0042.JPG",
+            "\\\\nas\\share\\Filme\\Film2026.mkv",
+            "/tmp/a.txt",
+            "report.pdf",
+            "~/Documents/Steuer2026.pdf",
+            "/home/example/Dokumente/Übersicht.pdf",
+            "C:\\Users\\Example\\Dokumente\\Übersicht.docx",
+            "file:///Users/example/Documents/list.txt",
+            "https://example.com/Documents/Report-2026.pdf",
+            "/etc/myapp/app.conf",
+            "/usr/local/share/Report-2026.pdf",
+            "/var/log/syslog",
+            "/Users/example/Library/Caches/com.example.App/3F2504E0-4F89-11D3-9A0C-0305E82C3301/data.bin",
+            "/Users/example/Library/Caches/com.example.App/3f2504e0-4f89-11d3-9a0c-0305e82c3301/data.bin",
+            "/Users/example/Library/Caches/com.example.Application2026/data.bin",
+            "/tmp/libserde-1a2b3c4d5e6f7a8b/out.txt",
+            "/Users/example/Downloads/Rechnung_2026-12-30_Nr4711.pdf",
+            "/Users/example/Documents/Bewerbung_Mueller_v2Final.docx",
+            "D:\\Fotos\\2026-12-30\\IMG_20261230_034112.jpg",
+        ] {
+            assert!(!contains_sensitive_data(path), "{path}");
+        }
+
+        for path in [
+            "/tmp/x7Kp2mQz9Lw4Tn8R",
+            "/tmp/x7Kp2mQz9Lw4Tn8R/Document.txt",
+            "C:\\tmp\\x7Kp2mQz9Lw4Tn8R",
+            "/tmp/sk_live_abcdefghijklmnopqrstuvwx.txt",
+            "/tmp/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+            "AbC7dEf9GhI2jKl5/MnO8pQr1StU6vWx",
+            "/etc/myapp/app.conf\npassword=hunter2",
+            "/etc/myapp/app.conf\npassword: q7(Kd;x2]Lw!9",
+            "/K7MDENG/bPxRfiCYEXAMPLEKEYwJalrXUtnFEMI",
+            "/usr/bin/mysql -u root --password=geheim.2026",
+            "~/projects/site/.env\nAPI_KEY=9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            "// config/db/settings.js\nconst password = 'q7(Kd;x2]Lw!9';",
+            "/Users/example/Documents/list.txt\nCard: 4111 1111 1111 1111",
+            "/tmp/x7Kp-2mQz_9Lw4Tn8R",
+            "/Users/example/keys/AbC7dEf9GhI2jKl5.txt",
+        ] {
+            assert!(contains_sensitive_data(path), "{path}");
+        }
     }
 
     #[test]
