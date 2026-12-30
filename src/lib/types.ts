@@ -15,6 +15,8 @@ export interface ClipboardEntry {
 	created_at: string;
 	updated_at: string;
 	source_app: string | null;
+	/** True when the backend matched this row with the typo fallback. */
+	approximate_search?: boolean;
 }
 
 export interface DeletedEntry {

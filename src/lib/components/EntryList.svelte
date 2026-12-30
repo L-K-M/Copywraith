@@ -77,6 +77,9 @@
 			capturePaused
 		})
 	);
+	let approximateSearch = $derived(
+		$entries.some((entry) => entry.approximate_search === true)
+	);
 
 	const BOTTOM_LOAD_THRESHOLD_PX = 48;
 	let entryListElement: HTMLDivElement | null = null;
@@ -170,6 +173,11 @@
 		loadingText="Loading clipboard..."
 	>
 		{#if $entries.length > 0}
+			{#if approximateSearch}
+				<tr class="search-notice-row">
+					<td colspan={columns.length}>No exact match. Showing similar clips.</td>
+				</tr>
+			{/if}
 			{#each $entries as entry, index (entry.id)}
 				<EntryRow
 					{entry}
@@ -323,5 +331,19 @@
 
 	.entry-list.mobile .empty-actions :global(.sys7-btn) {
 		min-height: 44px;
+	}
+
+	.entry-list :global(.search-notice-row td) {
+		padding: 4px 8px;
+		text-align: center;
+		font-size: 11px;
+		font-style: italic;
+		color: #333;
+		border-bottom: 1px solid #000;
+	}
+
+	.entry-list.mobile :global(.search-notice-row td) {
+		font-size: 16px;
+		line-height: 20px;
 	}
 </style>

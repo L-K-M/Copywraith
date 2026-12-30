@@ -102,6 +102,7 @@ fn project_entry(entry: copywraith_core::models::ClipboardEntry) -> EntryForFron
         created_at: entry.created_at.to_rfc3339(),
         updated_at: entry.updated_at.to_rfc3339(),
         source_app: entry.source_app,
+        approximate_search: false,
     }
 }
 
@@ -113,17 +114,26 @@ pub async fn get_entries(
     starred_only: Option<bool>,
     search: Option<String>,
 ) -> Result<Vec<EntryForFrontend>, String> {
-    let entries = state
+    let result = state
         .storage
-        .get_entries(
+        .get_entries_with_search(
             limit.unwrap_or(50),
             offset.unwrap_or(0),
             starred_only.unwrap_or(false),
             search.as_deref(),
         )
         .map_err(|e| e.to_string())?;
+    let approximate = result.approximate_search;
 
-    Ok(entries.into_iter().map(project_entry).collect())
+    Ok(result
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let mut projected = project_entry(entry);
+            projected.approximate_search = approximate;
+            projected
+        })
+        .collect())
 }
 
 /// Return one entry's complete plain text.
