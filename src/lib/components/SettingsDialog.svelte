@@ -103,6 +103,12 @@
 				shortcut_paste_plaintext: shortcutPastePlaintext,
 				shizuku_clipboard_enabled: shizukuClipboardEnabled
 			});
+			// Saved. A new server address must take effect now, whatever the
+			// shortcuts below do: this dialog may stay open on their account,
+			// and after failures the next round is up to two minutes away.
+			void TauriService.syncNow().catch((e) => {
+				console.error('Failed to refresh sync status after saving settings:', e);
+			});
 			if (!$isMobile) {
 				// Saving registers the shortcuts. The keys of one the system
 				// refused went back to the ones that worked before.
@@ -130,9 +136,6 @@
 					);
 				}
 			}
-			void TauriService.syncNow().catch((e) => {
-				console.error('Failed to refresh sync status after saving settings:', e);
-			});
 			notify('success', 'Settings saved');
 			onclose();
 		} catch (e) {
