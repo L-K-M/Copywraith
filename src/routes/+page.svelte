@@ -79,13 +79,17 @@
 	let mobileSyncProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
 
 	onMount(async () => {
-		// Detect platform first so all components can adapt
-		let detectedPlatform = '';
-		try {
-			detectedPlatform = await TauriService.getPlatform();
-			platform.set(detectedPlatform);
-		} catch {
-			platform.set('');
+		// The root layout resolves the platform before the page mounts so the
+		// first frame is already the right shell. Query it here only when the
+		// layout load did not run (or failed).
+		let detectedPlatform = $platform;
+		if (!detectedPlatform) {
+			try {
+				detectedPlatform = await TauriService.getPlatform();
+				platform.set(detectedPlatform);
+			} catch {
+				platform.set('');
+			}
 		}
 
 		if (destroyed) return;
