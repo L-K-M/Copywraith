@@ -220,7 +220,8 @@
 		border-bottom-color: #fff;
 		background: #fff;
 		min-height: 60px;
-		max-height: 240px;
+		/* The rest of the window: title, details and actions take 240px. */
+		max-height: min(240px, calc(100vh - 240px));
 		overflow-y: auto;
 	}
 
@@ -242,7 +243,7 @@
 
 	.image-container img {
 		max-width: 100%;
-		max-height: 220px;
+		max-height: min(220px, calc(100vh - 252px));
 		image-rendering: auto;
 	}
 
@@ -306,7 +307,12 @@
 		.preview-content:not(.mobile) .content-display {
 			margin-top: 4px;
 			min-height: 40px;
-			max-height: 120px;
+			/* What is left beside the title, five lines of details and the actions. */
+			max-height: calc(100vh - 232px);
+		}
+
+		.preview-content:not(.mobile) .image-container img {
+			max-height: calc(100vh - 242px);
 		}
 
 		.preview-content:not(.mobile) .actions {
