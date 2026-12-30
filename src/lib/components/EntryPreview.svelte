@@ -355,17 +355,17 @@
 	/* The content and its buttons share this height, so the actions below stay
 	   inside a 480px window. */
 	.content-column {
-		--image-max: 192px;
+		--image-max: min(192px, calc(100vh - 288px));
 		display: flex;
 		flex-direction: column;
 		margin-top: 8px;
-		max-height: 240px;
+		max-height: min(240px, calc(100vh - 240px));
 	}
 
 	/* A sensitive entry has one more line of details above. */
 	.content-column.sensitive {
-		--image-max: 178px;
-		max-height: 222px;
+		--image-max: min(178px, calc(100vh - 302px));
+		max-height: min(222px, calc(100vh - 258px));
 	}
 
 	.content-display {
@@ -499,9 +499,10 @@
 		}
 
 		.preview-content:not(.mobile) .content-column {
-			--image-max: 72px;
+			--image-max: calc(100vh - 275px);
 			margin-top: 4px;
-			max-height: 120px;
+			/* What is left beside the title, five lines of details and the actions. */
+			max-height: calc(100vh - 232px);
 		}
 
 		.preview-content:not(.mobile) .content-display {
