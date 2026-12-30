@@ -29,13 +29,32 @@ pub(super) fn guidance(failure: &PasteFailure, flatpak_id: Option<&str>) -> Stri
              for automatic paste."
                 .to_string()
         }
-        PasteFailure::Unsupported(reason) => {
-            format!("Press Ctrl+V to paste. Automatic paste is unavailable: {reason}.")
+        PasteFailure::Unsupported(_) => {
+            "Press Ctrl+V to paste. This version of ydotool is not supported.".to_string()
         }
-        PasteFailure::Failed(diagnostic) => {
-            format!("Press Ctrl+V to paste. Automatic paste failed: {diagnostic}")
-        }
+        PasteFailure::Failed(diagnostic) => match first_nonempty_line(diagnostic) {
+            Some(line) => format!(
+                "Press Ctrl+V to paste. Automatic paste failed: {}",
+                truncate_chars(line, 80)
+            ),
+            None => "Press Ctrl+V to paste. Automatic paste failed.".to_string(),
+        },
     }
+}
+
+fn first_nonempty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// Cut a diagnostic line to at most `max_chars` characters, including "...".
+fn truncate_chars(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut shortened: String = line.chars().take(keep).collect();
+    shortened.push_str("...");
+    shortened
 }
 
 pub(super) fn manual_paste(failure: &PasteFailure, flatpak_id: Option<&str>) -> Result<(), String> {
@@ -74,15 +93,76 @@ mod tests {
 
     #[test]
     fn guidance_names_what_to_fix_and_suggests_ydotool_only_where_it_can_run() {
-        assert!(guidance(&PasteFailure::Missing, None).contains("Install ydotool"));
-        assert!(guidance(&PasteFailure::Daemon, None).contains("ydotoold"));
-        assert!(guidance(&PasteFailure::Permission, None).contains("/dev/uinput"));
-        assert!(guidance(&PasteFailure::Unsupported("old help".into()), None).contains("old help"));
-        assert!(guidance(&PasteFailure::Failed("device busy".into()), None).contains("device busy"));
+        assert_eq!(
+            guidance(&PasteFailure::Missing, None),
+            "Press Ctrl+V to paste. Install ydotool for automatic paste."
+        );
+        assert_eq!(
+            guidance(&PasteFailure::Daemon, None),
+            "Press Ctrl+V to paste. Start the ydotoold service for automatic paste."
+        );
+        assert_eq!(
+            guidance(&PasteFailure::Permission, None),
+            "Press Ctrl+V to paste. Allow access to /dev/uinput (usually the input group) for automatic paste."
+        );
+        assert_eq!(
+            guidance(
+                &PasteFailure::Unsupported(
+                    "unrecognized ydotool help; refusing to inject keys".into()
+                ),
+                None
+            ),
+            "Press Ctrl+V to paste. This version of ydotool is not supported."
+        );
+        assert_eq!(
+            guidance(&PasteFailure::Failed("device busy".into()), None),
+            "Press Ctrl+V to paste. Automatic paste failed: device busy"
+        );
+        assert_eq!(
+            guidance(&PasteFailure::Failed("  \n".into()), None),
+            "Press Ctrl+V to paste. Automatic paste failed."
+        );
         assert_eq!(
             guidance(&PasteFailure::Missing, Some("ch.lkmc.copywraith")),
             "Press Ctrl+V to paste."
         );
+    }
+
+    #[test]
+    fn failed_output_uses_only_the_first_line_cut_to_80_characters() {
+        let full = format!("failed to connect\nsecond line\nthird line");
+        let advice = guidance(&PasteFailure::Failed(full.clone()), None);
+        assert_eq!(
+            advice,
+            "Press Ctrl+V to paste. Automatic paste failed: failed to connect"
+        );
+        assert!(!advice.contains('\n'));
+
+        let long_line = "x".repeat(120);
+        let full = format!("\n   {long_line}\nsecond ignored");
+        let advice = guidance(&PasteFailure::Failed(full.clone()), None);
+        let expected_line = format!("{}...", "x".repeat(77));
+        assert_eq!(
+            advice,
+            format!("Press Ctrl+V to paste. Automatic paste failed: {expected_line}")
+        );
+        assert_eq!(expected_line.chars().count(), 80);
+        // The whole raw output is still kept for the log via Display.
+        assert_eq!(
+            format!("{}", PasteFailure::Failed(full)),
+            format!("\n   {long_line}\nsecond ignored")
+        );
+    }
+
+    #[test]
+    fn unsupported_help_reason_stays_in_the_log_not_the_notification() {
+        let failure =
+            PasteFailure::Unsupported("unrecognized ydotool help; refusing to inject keys".into());
+        assert_eq!(
+            format!("{failure}"),
+            "unrecognized ydotool help; refusing to inject keys"
+        );
+        assert!(!guidance(&failure, None).contains("refusing"));
     }
 
     #[test]

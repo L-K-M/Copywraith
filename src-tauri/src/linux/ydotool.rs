@@ -70,24 +70,28 @@ fn classify_io_error(action: &str, error: std::io::Error) -> PasteFailure {
     if error.kind() == std::io::ErrorKind::NotFound {
         PasteFailure::Missing
     } else {
-        PasteFailure::Failed(format!("failed to {action}: {error}"))
+        PasteFailure::Failed(format!("could not {action}: {error}"))
     }
 }
 
 fn classify_failed_output(output: &Output) -> PasteFailure {
     let diagnostic = output_text(output);
     let lower = diagnostic.to_ascii_lowercase();
-    if lower.contains("/dev/uinput") {
+    let uinput_blocked = lower.contains("/dev/uinput")
+        && (lower.contains("permission denied") || lower.contains("operation not permitted"));
+    if uinput_blocked {
         return PasteFailure::Permission;
     }
-    if lower.contains("ydotoold") || lower.contains("socket") || lower.contains("connect") {
+    if lower.contains("ydotoold") || lower.contains("socket") {
         return PasteFailure::Daemon;
     }
-    PasteFailure::Failed(if diagnostic.is_empty() {
-        "ydotool failed (is ydotoold running?)".to_string()
-    } else {
-        format!("ydotool failed: {diagnostic}")
-    })
+    if diagnostic.is_empty() {
+        return PasteFailure::Failed(format!(
+            "ydotool exited with {} and no output",
+            output.status
+        ));
+    }
+    PasteFailure::Failed(diagnostic)
 }
 
 fn key_syntax(program: &Path) -> Result<KeySyntax, PasteFailure> {
@@ -255,9 +259,58 @@ case "$*" in
 esac
 "#,
         );
-        assert!(
-            matches!(paste_with(&program.path), Err(PasteFailure::Failed(d)) if d.contains("device is busy"))
+        assert_eq!(
+            paste_with(&program.path),
+            Err(PasteFailure::Failed("device is busy".into()))
         );
+    }
+
+    #[test]
+    fn a_missing_uinput_device_is_not_reported_as_a_permission_problem() {
+        let program = FakeYdotool::new(
+            r#"
+case "$*" in
+    help) printf 'Usage: ydotool <cmd> <args>\n  key\nYDOTOOL_SOCKET\n' ;;
+    *) echo 'Failed to open /dev/uinput: No such file or directory' >&2; exit 1 ;;
+esac
+"#,
+        );
+        assert_eq!(
+            paste_with(&program.path),
+            Err(PasteFailure::Failed(
+                "Failed to open /dev/uinput: No such file or directory".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn empty_failure_output_is_a_neutral_unknown_failure() {
+        let program = FakeYdotool::new(
+            r#"
+case "$*" in
+    help) printf 'Usage: ydotool <cmd> <args>\n  key\nYDOTOOL_SOCKET\n' ;;
+    *) exit 3 ;;
+esac
+"#,
+        );
+        let failure = paste_with(&program.path).unwrap_err();
+        assert!(
+            matches!(&failure, PasteFailure::Failed(message) if message.contains("no output") && !message.contains('?')),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn io_errors_do_not_repeat_the_word_failed() {
+        let failure = classify_io_error(
+            "run ydotool",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert_eq!(
+            failure,
+            PasteFailure::Failed("could not run ydotool: denied".into())
+        );
+        assert!(!failure.to_string().contains("failed to run"));
     }
 
     #[test]
