@@ -42,38 +42,45 @@ pub fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
 
         match ydotool::paste() {
             Ok(()) => log::debug!("Paste simulation via ydotool succeeded"),
-            Err(e) => {
-                log::warn!("Automatic paste unavailable ({e}); leaving content on the clipboard");
-                notify_manual_paste(&app);
+            Err(failure) => {
+                log::warn!(
+                    "Automatic paste unavailable ({failure}); leaving content on the clipboard"
+                );
+                notify_manual_paste(&app, &failure);
             }
         }
     });
 }
 
 /// Tell the user the content is on the clipboard and they should paste manually.
-fn notify_manual_paste(app: &tauri::AppHandle) {
+fn notify_manual_paste(app: &tauri::AppHandle, failure: &ydotool::PasteFailure) {
     // The popup is already hidden. Deliver native guidance without focusing it.
     let flatpak_id = flatpak_id();
-    if let Err(error) = notifications::manual_paste(flatpak_id.as_deref()) {
+    let advice = notifications::guidance(failure, flatpak_id.as_deref());
+    if let Err(error) = notifications::manual_paste(failure, flatpak_id.as_deref()) {
         log::warn!("Native paste notification failed: {error}");
         if which("notify-send").is_some() {
-            let _ = Command::new("notify-send")
-                .args([
-                    "--app-name=Copywraith",
-                    "--icon=copywraith",
-                    "Copied to clipboard",
-                    notifications::guidance(flatpak_id.as_deref()),
-                ])
-                .spawn();
+            // Wait in a short-lived thread so the child is reaped instead of
+            // staying as a zombie for the life of the app.
+            let advice = advice.clone();
+            let _ = std::thread::Builder::new()
+                .name("notify-send".into())
+                .spawn(move || {
+                    let _ = Command::new("notify-send")
+                        .args([
+                            "--app-name=Copywraith",
+                            "--icon=copywraith",
+                            "Copied to clipboard",
+                        ])
+                        .arg(advice)
+                        .status();
+                });
         }
     }
 
     // Also surface it in-app if the popup happens to be visible.
     use tauri::Emitter;
-    let _ = app.emit(
-        "paste-manual",
-        "Copied to clipboard. Press Ctrl+V to paste.".to_string(),
-    );
+    let _ = app.emit("paste-manual", format!("Copied to clipboard. {advice}"));
 }
 
 /// Resolve an executable on `PATH`, returning its full path.
