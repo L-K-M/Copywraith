@@ -79,6 +79,123 @@ fn escape_like_pattern(query: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Shortest query that gets a one-edit typo fallback. Shorter terms would
+/// match too much of the history to be useful.
+const FUZZY_SEARCH_MIN_CHARS: usize = 4;
+/// Cap the number of generated LIKE branches for a pasted paragraph.
+const FUZZY_SEARCH_MAX_CHARS: usize = 40;
+
+/// Build LIKE patterns for the query with one edit (an extra character, a
+/// wrong character, a missing character or two adjacent characters swapped).
+/// Wildcards are escaped except for the single `_` introduced by an edit.
+fn fuzzy_like_patterns(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    if chars.len() < FUZZY_SEARCH_MIN_CHARS || chars.len() > FUZZY_SEARCH_MAX_CHARS {
+        return Vec::new();
+    }
+
+    let escape = |character: char| escape_like_pattern(&character.to_string());
+    let mut patterns = std::collections::BTreeSet::new();
+
+    // Extra character in the query: drop one.
+    for skipped in 0..chars.len() {
+        let mut pattern = String::new();
+        for (index, character) in chars.iter().enumerate() {
+            if index != skipped {
+                pattern.push_str(&escape(*character));
+            }
+        }
+        patterns.insert(pattern);
+    }
+
+    // Wrong character in the query: allow any one character in that spot.
+    for wrong in 0..chars.len() {
+        let mut pattern = String::new();
+        for (index, character) in chars.iter().enumerate() {
+            if index == wrong {
+                pattern.push('_');
+            } else {
+                pattern.push_str(&escape(*character));
+            }
+        }
+        patterns.insert(pattern);
+    }
+
+    // Missing character in the query: allow one anywhere, including the ends.
+    for missing in 0..=chars.len() {
+        let mut pattern = String::new();
+        for (index, character) in chars.iter().enumerate() {
+            if index == missing {
+                pattern.push('_');
+            }
+            pattern.push_str(&escape(*character));
+        }
+        if missing == chars.len() {
+            pattern.push('_');
+        }
+        patterns.insert(pattern);
+    }
+
+    // Adjacent transposition.
+    for swapped in 0..chars.len().saturating_sub(1) {
+        if chars[swapped] == chars[swapped + 1] {
+            continue;
+        }
+        let mut pattern = String::new();
+        for (index, character) in chars.iter().enumerate() {
+            let chosen = if index == swapped {
+                chars[swapped + 1]
+            } else if index == swapped + 1 {
+                chars[swapped]
+            } else {
+                *character
+            };
+            pattern.push_str(&escape(chosen));
+        }
+        patterns.insert(pattern);
+    }
+
+    patterns.into_iter().collect()
+}
+
+fn query_entries(
+    db: &Connection,
+    limit: u32,
+    offset: u32,
+    conditions: &[String],
+    mut param_values: Vec<Box<dyn rusqlite::types::ToSql>>,
+) -> anyhow::Result<Vec<ClipboardEntry>> {
+    let where_clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    };
+
+    let sql = format!(
+        "SELECT {}
+         FROM entries {}
+         ORDER BY updated_at DESC
+         LIMIT ?{} OFFSET ?{}",
+        ENTRY_SELECT_COLUMNS,
+        where_clause,
+        param_values.len() + 1,
+        param_values.len() + 2,
+    );
+
+    param_values.push(Box::new(limit as i64));
+    param_values.push(Box::new(offset as i64));
+
+    let mut stmt = db.prepare(&sql)?;
+    let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+        param_values.iter().map(|p| p.as_ref()).collect();
+
+    let entries = stmt
+        .query_map(param_refs.as_slice(), row_to_entry)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(entries)
+}
+
 fn has_entries_column(conn: &Connection, column: &str) -> bool {
     conn.prepare(&format!("SELECT {} FROM entries LIMIT 0", column))
         .is_ok()
@@ -435,52 +552,53 @@ impl LocalStorage {
     ) -> anyhow::Result<Vec<ClipboardEntry>> {
         let db = self.db.lock().unwrap();
 
-        let mut conditions = Vec::new();
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
+        let mut base_conditions = Vec::new();
         if starred_only {
-            conditions.push("starred = 1".to_string());
+            base_conditions.push("starred = 1".to_string());
         }
 
-        if let Some(q) = search {
-            if !q.is_empty() {
-                conditions.push(format!(
-                    "search_text LIKE ?{} ESCAPE '\\'",
-                    param_values.len() + 1
-                ));
-                param_values.push(Box::new(format!("%{}%", escape_like_pattern(q))));
+        let Some(query) = search.filter(|q| !q.is_empty()) else {
+            return query_entries(&db, limit, offset, &base_conditions, Vec::new());
+        };
+
+        let exact_params = || {
+            vec![Box::new(format!("%{}%", escape_like_pattern(query)))
+                as Box<dyn rusqlite::types::ToSql>]
+        };
+        // Base conditions are literals, so the exact LIKE is parameter 1.
+        let mut exact_conditions = base_conditions.clone();
+        exact_conditions.push("search_text LIKE ?1 ESCAPE '\\'".to_string());
+
+        let entries = query_entries(&db, limit, offset, &exact_conditions, exact_params())?;
+        if !entries.is_empty() {
+            return Ok(entries);
+        }
+
+        // An offset past the end of exact matches must stay empty instead of
+        // turning into fuzzy results on a later page.
+        if offset > 0 {
+            let exact_first = query_entries(&db, 1, 0, &exact_conditions, exact_params())?;
+            if !exact_first.is_empty() {
+                return Ok(entries);
             }
         }
 
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
+        let patterns = fuzzy_like_patterns(query);
+        if patterns.is_empty() {
+            return Ok(entries);
+        }
 
-        let sql = format!(
-            "SELECT {}
-             FROM entries {}
-             ORDER BY updated_at DESC
-             LIMIT ?{} OFFSET ?{}",
-            ENTRY_SELECT_COLUMNS,
-            where_clause,
-            param_values.len() + 1,
-            param_values.len() + 2,
-        );
+        let mut fuzzy_conditions = base_conditions;
+        let mut fuzzy_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+        let mut branches = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let index = fuzzy_params.len() + 1;
+            branches.push(format!("search_text LIKE ?{} ESCAPE '\\'", index));
+            fuzzy_params.push(Box::new(format!("%{}%", pattern)));
+        }
+        fuzzy_conditions.push(format!("({})", branches.join(" OR ")));
 
-        param_values.push(Box::new(limit as i64));
-        param_values.push(Box::new(offset as i64));
-
-        let mut stmt = db.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-
-        let entries = stmt
-            .query_map(param_refs.as_slice(), row_to_entry)?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(entries)
+        query_entries(&db, limit, offset, &fuzzy_conditions, fuzzy_params)
     }
 
     pub fn get_entry(&self, id: &str) -> anyhow::Result<Option<ClipboardEntry>> {
@@ -862,6 +980,118 @@ mod tests {
             text_plain: Some(text.to_string()),
             ..ClipboardFlavors::default()
         }
+    }
+
+    fn insert_text(storage: &LocalStorage, text: &str) -> ClipboardEntry {
+        let flavors = text_flavors(text);
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .expect("test text is unique")
+    }
+
+    fn search_texts(storage: &LocalStorage, query: &str, limit: u32, offset: u32) -> Vec<String> {
+        storage
+            .get_entries(limit, offset, false, Some(query))
+            .unwrap()
+            .iter()
+            .map(|entry| entry.best_plain_text().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn search_finds_one_edit_typos_only_when_exact_matches_are_empty() {
+        let (_dir, storage) = temp_storage();
+        insert_text(&storage, "ferry leaves at eight");
+
+        for typo in ["ferrry", "farry", "fery", "feryr"] {
+            assert_eq!(
+                search_texts(&storage, typo, 10, 0),
+                vec!["ferry leaves at eight".to_string()],
+                "query {typo}"
+            );
+        }
+
+        // Exact matches win; a similar word is not mixed into them.
+        insert_text(&storage, "furry friend");
+        assert_eq!(
+            search_texts(&storage, "ferry", 10, 0),
+            vec!["ferry leaves at eight".to_string()]
+        );
+        assert_eq!(
+            search_texts(&storage, "furry", 10, 0),
+            vec!["furry friend".to_string()]
+        );
+    }
+
+    #[test]
+    fn typo_search_ignores_short_queries_and_wildcards_stay_literal() {
+        let (_dir, storage) = temp_storage();
+        insert_text(&storage, "ferry leaves at eight");
+        insert_text(&storage, "100% off");
+        insert_text(&storage, "under_score");
+
+        assert!(search_texts(&storage, "abc", 10, 0).is_empty());
+        assert_eq!(
+            search_texts(&storage, "100%", 10, 0),
+            vec!["100% off".to_string()]
+        );
+        assert_eq!(
+            search_texts(&storage, "_", 10, 0),
+            vec!["under_score".to_string()]
+        );
+        assert!(
+            search_texts(&storage, "____", 10, 0).is_empty(),
+            "wildcard characters in a query must not match arbitrary text"
+        );
+    }
+
+    #[test]
+    fn typo_search_pages_through_fuzzy_matches() {
+        let (_dir, storage) = temp_storage();
+        let first = insert_text(&storage, "ferry leaves at eight");
+        let second = insert_text(&storage, "ferry waits at nine");
+        // Ensure a deterministic newest-first order across fast inserts.
+        let db = storage.db.lock().unwrap();
+        db.execute(
+            "UPDATE entries SET updated_at = '2026-07-01T12:00:00Z' WHERE id = ?1",
+            params![first.id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE entries SET updated_at = '2026-07-01T11:00:00Z' WHERE id = ?1",
+            params![second.id],
+        )
+        .unwrap();
+        drop(db);
+
+        assert_eq!(
+            search_texts(&storage, "ferri", 10, 0),
+            vec![
+                "ferry leaves at eight".to_string(),
+                "ferry waits at nine".to_string()
+            ]
+        );
+        assert_eq!(
+            search_texts(&storage, "ferri", 1, 1),
+            vec!["ferry waits at nine".to_string()]
+        );
+    }
+
+    #[test]
+    fn typo_search_respects_starred_only() {
+        let (_dir, storage) = temp_storage();
+        let starred = insert_text(&storage, "ferry leaves at eight");
+        insert_text(&storage, "ferry waits at nine");
+        storage.toggle_star(&starred.id).unwrap();
+
+        let entries = storage.get_entries(10, 0, true, Some("ferri")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].best_plain_text().as_deref(),
+            Some("ferry leaves at eight")
+        );
     }
 
     #[test]
