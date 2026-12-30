@@ -739,6 +739,11 @@ pub async fn has_pending_shares(
 
         let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let pending_dir = data_dir.join("pending-shares");
+        let _ = cleanup_expired_failed_shares(
+            &pending_dir.join("failed"),
+            &pending_dir.join("files"),
+            chrono::Utc::now().timestamp_millis(),
+        );
         let has_pending_file = std::fs::read_dir(&pending_dir)
             .ok()
             .map(|entries| {
@@ -868,6 +873,171 @@ fn move_failed_share_batch(path: &std::path::Path, failed_dir: &std::path::Path)
             target,
             e
         );
+    }
+}
+
+/// How long a failed share batch and its staged files are kept before the
+/// next pending-share check removes them.
+#[cfg(any(target_os = "android", test))]
+const FAILED_SHARE_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, serde::Deserialize)]
+struct ArchivedShareBatch {
+    #[serde(default)]
+    items: Vec<ArchivedShareItem>,
+    #[serde(default)]
+    created_at: Option<i64>,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, serde::Deserialize)]
+struct ArchivedShareItem {
+    #[serde(default)]
+    stored_path: Option<String>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn file_modified_ms(path: &std::path::Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(elapsed.as_millis()).ok()
+}
+
+/// Remove failed share batches older than a day and the staged files they
+/// reference.
+///
+/// A failed batch used to stay in `pending-shares/failed` with its files
+/// (up to 64 MiB each) forever. Only files inside `pending-shares/files` are
+/// removed, so a hand-edited or corrupt archive cannot delete anything else.
+#[cfg(any(target_os = "android", test))]
+fn cleanup_expired_failed_shares(
+    failed_dir: &std::path::Path,
+    files_dir: &std::path::Path,
+    now_ms: i64,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(failed_dir) else {
+        return 0;
+    };
+    let canonical_files = std::fs::canonicalize(files_dir).ok();
+    let mut removed = 0usize;
+
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(data) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(batch) = serde_json::from_str::<ArchivedShareBatch>(&data) else {
+            continue;
+        };
+        let Some(archived_at) = batch.created_at.or_else(|| file_modified_ms(&path)) else {
+            continue;
+        };
+        if now_ms.saturating_sub(archived_at) < FAILED_SHARE_RETENTION_MS {
+            continue;
+        }
+
+        if let Some(canonical_files) = &canonical_files {
+            for item in &batch.items {
+                let Some(stored_path) = item.stored_path.as_deref() else {
+                    continue;
+                };
+                let Ok(canonical) = std::fs::canonicalize(stored_path) else {
+                    continue;
+                };
+                if !canonical.starts_with(canonical_files) {
+                    continue;
+                }
+                if let Err(e) = std::fs::remove_file(&canonical) {
+                    log::warn!(
+                        "Failed to remove staged Android share file {:?}: {}",
+                        canonical,
+                        e
+                    );
+                }
+            }
+        }
+
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) => log::warn!(
+                "Failed to remove old failed Android share batch {:?}: {}",
+                path,
+                e
+            ),
+        }
+    }
+
+    removed
+}
+
+#[cfg(test)]
+mod share_cleanup_tests {
+    use super::{cleanup_expired_failed_shares, FAILED_SHARE_RETENTION_MS};
+
+    fn now_ms() -> i64 {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(elapsed.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn expired_failed_batches_release_their_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = dir.path().join("failed");
+        let files = dir.path().join("files");
+        let outside = dir.path().join("outside.bin");
+        std::fs::create_dir_all(&failed).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(&outside, b"keep").unwrap();
+
+        let old_file = files.join("1-old.mov");
+        let new_file = files.join("2-new.mov");
+        std::fs::write(&old_file, b"old").unwrap();
+        std::fs::write(&new_file, b"new").unwrap();
+        let now = now_ms();
+
+        let old_batch = failed.join("old.json");
+        let old_data = serde_json::json!({
+            "items": [
+                {"type": "file", "stored_path": old_file.to_string_lossy()},
+                {"type": "file", "stored_path": outside.to_string_lossy()}
+            ],
+            "created_at": now - FAILED_SHARE_RETENTION_MS - 1000
+        });
+        std::fs::write(&old_batch, serde_json::to_string(&old_data).unwrap()).unwrap();
+
+        let new_batch = failed.join("new.json");
+        let new_data = serde_json::json!({
+            "items": [{"type": "file", "stored_path": new_file.to_string_lossy()}],
+            "created_at": now
+        });
+        std::fs::write(&new_batch, serde_json::to_string(&new_data).unwrap()).unwrap();
+
+        assert_eq!(cleanup_expired_failed_shares(&failed, &files, now), 1);
+        assert!(!old_file.exists());
+        assert!(!old_batch.exists());
+        assert!(outside.exists());
+        assert!(new_file.exists());
+        assert!(new_batch.exists());
+    }
+
+    #[test]
+    fn a_fresh_failed_batch_without_a_timestamp_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = dir.path().join("failed");
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(&failed).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let batch = failed.join("fresh.json");
+        std::fs::write(&batch, r#"{"items":[]}"#).unwrap();
+
+        assert_eq!(cleanup_expired_failed_shares(&failed, &files, now_ms()), 0);
+        assert!(batch.exists());
     }
 }
 
