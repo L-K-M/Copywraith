@@ -66,12 +66,12 @@ function popup(t, platformName = 'linux') {
 			return state.nativeActive;
 		} },
 		'#lib/tauri.ts': { TauriService },
+		'#lib/util/mobileRefresh.ts': { planMobileRefresh: () => 'full' },
 		'#lib/util/windowState.ts': { windowFocused: { set: (active) => { state.active = active; } } },
 		'#lib/util/platform.ts': { platform: { set() {} } },
 		'#lib/util/syncStatusStore.ts': { setSyncEndpointStatus() {} },
 		'#lib/util/clipboardStore.ts': { loadEntries: async () => {} },
 		'#lib/util/notifications.ts': { notify() {} },
-		'#lib/util/mobileRefresh.ts': { planMobileRefresh: () => 'full' },
 		svelte: { onMount: (callback) => mounts.push(callback), onDestroy: (callback) => destroys.push(callback) }
 	};
 	modules['#lib/windowManager.ts'] = load(manager, modules);
