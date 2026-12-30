@@ -4126,12 +4126,10 @@ mod tests {
         assert!(text.contains(r#""local_only":true"#));
 
         let (_target_dir, target) = temp_storage();
-        ensure_entries_column(
-            &target.db.lock().unwrap(),
-            "local_only",
-            "INTEGER DEFAULT 0",
-        )
-        .unwrap();
+        {
+            let db = target.db.lock().unwrap();
+            ensure_entries_column(&db, "local_only", "INTEGER DEFAULT 0").unwrap();
+        }
         let imported = target.import_history_file(&path).unwrap();
         assert_eq!(imported.imported, 2);
         let local_only: i32 = target
