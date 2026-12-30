@@ -44,13 +44,17 @@ pub fn run() {
     // keeps two cold starts from both becoming owners, and lets a later launch
     // connect even before the setup hook starts accepting commands.
     #[cfg(target_os = "linux")]
-    let single_instance = match linux::acquire_single_instance() {
+    let (single_instance, single_instance_warning) = match linux::acquire_single_instance() {
         Ok(linux::SingleInstance::Forwarded) => return,
-        Ok(linux::SingleInstance::Owner(listener)) => Some(listener),
-        Err(error) => {
-            log::warn!("Single-instance listener disabled: {error}");
-            None
+        Ok(linux::SingleInstance::Owner(listener)) => (Some(listener), None),
+        Ok(linux::SingleInstance::Unresponsive(message)) => {
+            log::error!("{message}");
+            return;
         }
+        Err(error) => (
+            None,
+            Some(format!("Single-instance listener disabled: {error}")),
+        ),
     };
 
     let mut builder = tauri::Builder::default();
@@ -143,6 +147,10 @@ pub fn run() {
             {
                 if let Err(e) = build_tray(&app_handle) {
                     log::warn!("Failed to build system tray: {}", e);
+                }
+
+                if let Some(warning) = single_instance_warning {
+                    log::warn!("{warning}");
                 }
 
                 // Listen for forwarded commands from later invocations. The
