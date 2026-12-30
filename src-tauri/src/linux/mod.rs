@@ -15,7 +15,8 @@ pub mod shortcuts;
 mod ydotool;
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -158,13 +159,80 @@ pub fn tray_icon_dir() -> Option<PathBuf> {
 // app: bind a shortcut to `copywraith --toggle` and the second launch forwards
 // `--toggle` to the instance already in the tray.
 
-fn single_instance_socket_path() -> PathBuf {
-    socket_path(runtime_dir(), flatpak_id().as_deref(), current_uid())
+fn single_instance_socket_path() -> Option<PathBuf> {
+    let uid = current_uid();
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+
+    match runtime {
+        Some(dir) => Some(socket_path(dir, flatpak_id().as_deref(), uid)),
+        None => private_socket_dir(&std::env::temp_dir(), uid)
+            .map(|dir| dir.join(format!("copywraith-{uid}.sock")))
+            .map_err(|e| log::warn!("Single-instance socket directory unavailable: {e}"))
+            .ok(),
+    }
 }
 
 fn socket_path(runtime_dir: PathBuf, flatpak_id: Option<&str>, uid: u32) -> PathBuf {
     // Scope by uid so multiple users on one machine don't collide in /tmp.
     shared_runtime_dir(runtime_dir, flatpak_id).join(format!("copywraith-{uid}.sock"))
+}
+
+/// Create or verify a private directory for the fallback socket when
+/// `XDG_RUNTIME_DIR` is unavailable. Refuse a path that is not a directory, is
+/// owned by someone else, or cannot be kept private.
+fn private_socket_dir(base: &Path, uid: u32) -> std::io::Result<PathBuf> {
+    let dir = base.join(format!("copywraith-{uid}"));
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    }
+
+    let metadata = std::fs::symlink_metadata(&dir)?;
+    if !metadata.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "fallback socket path is not a directory",
+        ));
+    }
+    if metadata.uid() != uid {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "fallback socket directory is owned by another user",
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+fn owned_socket(path: &Path, uid: u32) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_socket() && metadata.uid() == uid)
+}
+
+/// Remove only a stale socket owned by this user. Never follows a symlink or
+/// deletes a regular file or another user's socket.
+fn remove_stale_socket(path: &Path, uid: u32) -> bool {
+    if !owned_socket(path, uid) {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+fn set_private_socket_mode(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 // Avoid pulling in the `libc` crate just for getuid(); link it directly.
@@ -178,25 +246,28 @@ fn current_uid() -> u32 {
 /// If another instance is already running, forward our argv to it and return
 /// `true` (the caller should exit). Returns `false` if we are the first instance.
 pub fn forward_to_running_instance() -> bool {
-    let path = single_instance_socket_path();
+    let uid = current_uid();
+    let Some(path) = single_instance_socket_path() else {
+        return false;
+    };
 
-    match UnixStream::connect(&path) {
-        Ok(mut stream) => {
-            // Send the full argv (including argv[0]); the receiver's dispatcher
-            // skips the program name, matching the first-launch path.
-            let argv: Vec<String> = std::env::args().collect();
-            let payload = argv.join("\n");
-            let _ = stream.write_all(payload.as_bytes());
-            let _ = stream.flush();
-            true
-        }
-        Err(_) => {
-            // No listener (socket absent or stale). Remove any stale file so the
-            // listener can bind cleanly later.
-            let _ = std::fs::remove_file(&path);
-            false
-        }
+    let connected = owned_socket(&path, uid)
+        .then(|| UnixStream::connect(&path))
+        .and_then(Result::ok);
+    if let Some(mut stream) = connected {
+        // Send the full argv (including argv[0]); the receiver's dispatcher
+        // skips the program name, matching the first-launch path.
+        let argv: Vec<String> = std::env::args().collect();
+        let payload = argv.join("\n");
+        let _ = stream.write_all(payload.as_bytes());
+        let _ = stream.flush();
+        return true;
     }
+
+    // No listener (socket absent or stale). Remove only our own stale socket so
+    // the listener can bind cleanly later.
+    remove_stale_socket(&path, uid);
+    false
 }
 
 /// Start listening for forwarded commands from later invocations.
@@ -208,8 +279,11 @@ pub fn start_single_instance_listener<F>(on_command: F)
 where
     F: Fn(Vec<String>) + Send + 'static,
 {
-    let path = single_instance_socket_path();
-    let _ = std::fs::remove_file(&path);
+    let uid = current_uid();
+    let Some(path) = single_instance_socket_path() else {
+        return;
+    };
+    remove_stale_socket(&path, uid);
 
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
@@ -218,6 +292,11 @@ where
             return;
         }
     };
+    if let Err(e) = set_private_socket_mode(&path) {
+        log::warn!("Single-instance listener disabled (socket permissions failed): {e}");
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
 
     std::thread::Builder::new()
         .name("single-instance".into())
@@ -364,6 +443,59 @@ mod tests {
             socket_path(runtime(), None, 1000),
             Path::new("/run/user/1000/copywraith-1000.sock")
         );
+    }
+
+    #[test]
+    fn fallback_socket_directory_is_private_and_verified() {
+        let base = std::env::temp_dir().join(format!(
+            "copywraith-socket-test-{}-{}",
+            std::process::id(),
+            ulid::Ulid::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let uid = current_uid();
+        let dir = private_socket_dir(&base, uid).unwrap();
+        let metadata = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(metadata.file_type().is_dir());
+        assert_eq!(metadata.uid(), uid);
+        assert_eq!(metadata.permissions().mode() & 0o077, 0);
+
+        // A symlink or regular file in the fallback location is refused.
+        let link_base = base.join("link-base");
+        std::fs::create_dir_all(&link_base).unwrap();
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = link_base.join(format!("copywraith-{uid}"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_socket_dir(&link_base, uid).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn stale_socket_cleanup_only_touches_our_own_socket() {
+        let base = std::env::temp_dir().join(format!(
+            "copywraith-socket-clean-test-{}-{}",
+            std::process::id(),
+            ulid::Ulid::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let uid = current_uid();
+        let socket_file = base.join("own.sock");
+        let listener = UnixListener::bind(&socket_file).unwrap();
+        assert!(owned_socket(&socket_file, uid));
+        assert!(!owned_socket(&socket_file, uid.wrapping_add(1)));
+        assert!(!remove_stale_socket(&socket_file, uid.wrapping_add(1)));
+        assert!(socket_file.exists());
+        assert!(remove_stale_socket(&socket_file, uid));
+        assert!(!socket_file.exists());
+        drop(listener);
+
+        let regular = base.join("regular");
+        std::fs::write(&regular, b"not a socket").unwrap();
+        assert!(!remove_stale_socket(&regular, uid));
+        assert!(regular.exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
