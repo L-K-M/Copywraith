@@ -138,6 +138,9 @@ impl NativeClipboard {
     }
 
     // Serialize reads against app writes and preserve image/file/text priority.
+    // The app needs the marker too and calls `read_with_local_only`; the native
+    // clipboard tests only look at the payload.
+    #[allow(dead_code)]
     pub(crate) fn read(&self) -> Result<ClipboardPayload> {
         self.read_with_local_only().map(|(payload, _)| payload)
     }
