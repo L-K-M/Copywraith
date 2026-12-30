@@ -63,8 +63,16 @@
 	let imageSrc = $derived(
 		imageData ? `data:${imageMimeFromBase64(imageData)};base64,${imageData}` : null
 	);
+	// Approximate results matched through the backend typo fallback, so the
+	// query text is not in the row and must not be highlighted or labelled as a
+	// late match.
+	let literalQuery = $derived(
+		(entry as ClipboardEntry & { approximate_search?: boolean }).approximate_search === true
+			? ''
+			: $filterText
+	);
 	let rowPreview = $derived(
-		entry.has_image ? null : buildRowPreview(entry.preview, entry.full_text, $filterText, entry.sensitive)
+		entry.has_image ? null : buildRowPreview(entry.preview, entry.full_text, literalQuery, entry.sensitive)
 	);
 
 	// Only fetch a row's image once the row is on (or near) screen. Loading every
