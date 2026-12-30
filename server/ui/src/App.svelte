@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import {
 		TitleBar,
 		DataTable,
@@ -7,9 +7,11 @@
 		Checkbox,
 		Dropdown,
 		ErrorBanner,
-		ConfirmDialog
+		ConfirmDialog,
+		ProgressBar
 	} from '@lkmc/system7-ui';
 	import * as api from './lib/api';
+	import { describeError, isAbortError, isUnauthorized } from './lib/errors';
 	import { bearerPasswordProblem } from './lib/password';
 	import type { EntryResponse, AuthStatusResponse } from './lib/types';
 	import EntryRow from './lib/EntryRow.svelte';
@@ -49,6 +51,9 @@
 
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 	let loadRequestId = 0;
+	let listAbort: AbortController | null = null;
+	let deleteInFlight = $state(false);
+	let displayedQueryKey = $state('');
 
 	const typeOptions = [
 		{ value: '', label: 'All types' },
@@ -70,6 +75,28 @@
 	onMount(() => {
 		void checkAuthStatus();
 	});
+
+	onDestroy(() => {
+		if (debounceTimer) clearTimeout(debounceTimer);
+		listAbort?.abort();
+	});
+
+	let hasActiveFilters = $derived(Boolean(searchQuery.trim() || typeFilter || starredOnly));
+
+	function handleSessionExpired() {
+		loadRequestId += 1;
+		listAbort?.abort();
+		listAbort = null;
+		screen = 'unlock';
+		entries = [];
+		totalEntries = 0;
+		hasMore = false;
+		detailEntry = null;
+		pendingDeleteId = null;
+		isLoading = false;
+		passwordInput = '';
+		authError = 'Your session expired. Enter your password to continue.';
+	}
 
 	async function checkAuthStatus() {
 		screen = 'loading';
@@ -154,26 +181,36 @@
 
 	async function loadEntries() {
 		const requestId = ++loadRequestId;
+		listAbort?.abort();
+		const controller = new AbortController();
+		listAbort = controller;
 		const request = {
 			offset: currentOffset,
-			search: searchQuery || undefined,
+			search: searchQuery.trim() || undefined,
 			contentType: typeFilter || undefined,
 			starredOnly: starredOnly || undefined
 		};
+		const queryKey = JSON.stringify([request.search ?? '', request.contentType ?? '', request.starredOnly ?? false]);
 		isLoading = true;
 		errorMessage = '';
 		try {
-			const data = await api.fetchEntries({
-				limit: PAGE_SIZE,
-				offset: request.offset,
-				search: request.search,
-				content_type: request.contentType,
-				starred_only: request.starredOnly
-			});
+			const data = await api.fetchEntries(
+				{
+					limit: PAGE_SIZE,
+					offset: request.offset,
+					search: request.search,
+					content_type: request.contentType,
+					starred_only: request.starredOnly
+				},
+				{ signal: controller.signal }
+			);
 			if (requestId !== loadRequestId) return;
 
-			if (data.entries.length === 0 && data.total > 0 && request.offset >= data.total) {
-				currentOffset = Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+			if (
+				data.entries.length === 0 &&
+				(request.offset > 0 && (data.total === 0 || request.offset >= data.total))
+			) {
+				currentOffset = data.total === 0 ? 0 : Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE;
 				void loadEntries();
 				return;
 			}
@@ -181,15 +218,25 @@
 			entries = data.entries;
 			totalEntries = data.total;
 			hasMore = data.has_more;
+			displayedQueryKey = queryKey;
 			updateStats();
 		} catch (e: any) {
 			if (requestId !== loadRequestId) return;
-			if (e.message === 'Unauthorized') {
-				screen = 'unlock';
+			if (isAbortError(e)) return;
+			if (isUnauthorized(e)) {
+				handleSessionExpired();
 				return;
 			}
-			errorMessage = `Failed to load entries: ${e.message}`;
+			if (queryKey !== displayedQueryKey) {
+				// The failed request was for a different query, so the rows on screen
+				// no longer belong to the search/filter; show the error state instead.
+				entries = [];
+				totalEntries = 0;
+				hasMore = false;
+			}
+			errorMessage = describeError(e, "Couldn't load entries");
 		} finally {
+			if (listAbort === controller) listAbort = null;
 			if (requestId === loadRequestId) {
 				isLoading = false;
 			}
@@ -205,16 +252,32 @@
 
 	function debouncedSearch() {
 		if (debounceTimer) clearTimeout(debounceTimer);
+		// Invalidate any in-flight response at once so an older query cannot
+		// overwrite the rows while the next search is waiting to start.
 		loadRequestId += 1;
-		isLoading = true;
+		listAbort?.abort();
+		listAbort = null;
+		isLoading = false;
+		currentOffset = 0;
 		debounceTimer = setTimeout(() => {
-			currentOffset = 0;
-			loadEntries();
-		}, 300);
+			debounceTimer = null;
+			void loadEntries();
+		}, 150);
 	}
 
 	function handleFilterChange() {
 		if (debounceTimer) clearTimeout(debounceTimer);
+		debounceTimer = null;
+		currentOffset = 0;
+		void loadEntries();
+	}
+
+	function clearFilters() {
+		if (debounceTimer) clearTimeout(debounceTimer);
+		debounceTimer = null;
+		searchQuery = '';
+		typeFilter = '';
+		starredOnly = false;
 		currentOffset = 0;
 		void loadEntries();
 	}
@@ -222,9 +285,14 @@
 	async function handleToggleStar(id: string, currentStarred: boolean) {
 		try {
 			await api.toggleStar(id, !currentStarred);
-			loadEntries();
+			errorMessage = '';
+			void loadEntries();
 		} catch (e: any) {
-			errorMessage = `Failed to update entry: ${e.message}`;
+			if (isUnauthorized(e)) {
+				handleSessionExpired();
+				return;
+			}
+			errorMessage = describeError(e, "Couldn't update entry");
 		}
 	}
 
@@ -233,7 +301,11 @@
 			const entry = await api.fetchEntry(id);
 			detailEntry = entry;
 		} catch (e: any) {
-			errorMessage = `Failed to load entry: ${e.message}`;
+			if (isUnauthorized(e)) {
+				handleSessionExpired();
+				return;
+			}
+			errorMessage = describeError(e, "Couldn't open entry");
 		}
 	}
 
@@ -242,11 +314,11 @@
 			const entry = await api.fetchEntry(id);
 			await triggerDownload(entry);
 		} catch (e: any) {
-			if (e.message === 'Unauthorized') {
-				screen = 'unlock';
+			if (isUnauthorized(e)) {
+				handleSessionExpired();
 				return;
 			}
-			errorMessage = `Failed to download entry: ${e.message}`;
+			errorMessage = describeError(e, "Couldn't download entry");
 		}
 	}
 
@@ -254,11 +326,11 @@
 		try {
 			await triggerDownload(entry);
 		} catch (e: any) {
-			if (e.message === 'Unauthorized') {
-				screen = 'unlock';
+			if (isUnauthorized(e)) {
+				handleSessionExpired();
 				return;
 			}
-			errorMessage = `Failed to download entry: ${e.message}`;
+			errorMessage = describeError(e, "Couldn't download entry");
 		}
 	}
 
@@ -318,9 +390,11 @@
 	}
 
 	async function handleConfirmDelete() {
-		if (!pendingDeleteId) return;
+		if (!pendingDeleteId || deleteInFlight) return;
+		const id = pendingDeleteId;
+		deleteInFlight = true;
 		try {
-			await api.deleteEntry(pendingDeleteId);
+			await api.deleteEntry(id);
 			pendingDeleteId = null;
 			if (entries.length === 1 && currentOffset > 0) {
 				currentOffset = Math.max(0, currentOffset - PAGE_SIZE);
@@ -328,7 +402,13 @@
 			void loadEntries();
 		} catch (e: any) {
 			pendingDeleteId = null;
-			errorMessage = `Failed to delete entry: ${e.message}`;
+			if (isUnauthorized(e)) {
+				handleSessionExpired();
+				return;
+			}
+			errorMessage = describeError(e, "Couldn't delete entry");
+		} finally {
+			deleteInFlight = false;
 		}
 	}
 
@@ -469,13 +549,12 @@
 			</div>
 
 			<div class="table-container">
-				<DataTable
-					{columns}
-					loading={isLoading}
-					loadingText="Loading entries..."
-					empty={entries.length === 0 && !isLoading}
-					emptyText="No clipboard entries found."
-				>
+				{#if isLoading && entries.length > 0}
+					<div class="load-strip">
+						<ProgressBar indeterminate height={6} ariaLabel="Loading entries" />
+					</div>
+				{/if}
+				<DataTable {columns} loading={isLoading && entries.length === 0} loadingText="Loading entries..." empty={false}>
 					{#each entries as entry (entry.id)}
 						<EntryRow
 							{entry}
@@ -485,6 +564,21 @@
 							ondelete={handleAskDelete}
 						/>
 					{/each}
+					{#if !isLoading && entries.length === 0}
+						<tr class="state-row">
+							<td colspan={columns.length}>
+								{#if errorMessage}
+									<p>The entries could not be loaded.</p>
+									<Button onclick={loadEntries}>Try again</Button>
+								{:else if hasActiveFilters}
+									<p>No entries match these filters.</p>
+									<Button onclick={clearFilters}>Clear filters</Button>
+								{:else}
+									<p>No clipboard entries yet. Copy something on a connected device and it will appear here.</p>
+								{/if}
+							</td>
+						</tr>
+					{/if}
 				</DataTable>
 			</div>
 
@@ -612,12 +706,43 @@
 	}
 
 	.table-container {
+		position: relative;
 		flex: 1;
 		min-height: 0;
 		display: flex;
 		flex-direction: column;
 		overflow: auto;
 		border-top: 1px solid #000;
+	}
+
+	.load-strip {
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		z-index: 6;
+		pointer-events: none;
+	}
+
+	.table-container :global(tr.state-row td) {
+		text-align: center !important;
+		white-space: normal !important;
+		padding: 26px 16px !important;
+		color: #333;
+		font-size: 16px !important;
+		line-height: 1.4 !important;
+	}
+
+	.table-container :global(tr.state-row p) {
+		margin: 0 0 12px;
+	}
+
+	@media (max-width: 720px) {
+		.table-container :global(tr.state-row),
+		.table-container :global(tr.state-row td) {
+			display: block;
+			width: 100%;
+		}
 	}
 
 	.table-container :global(th) {
