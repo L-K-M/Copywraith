@@ -79,6 +79,7 @@
 	let listAbort: AbortController | null = null;
 	let deleteInFlight = $state(false);
 	let displayedQueryKey = $state('');
+	// Invalidated on Lock/session expiry so late action answers change nothing.
 	const gate = createRequestGate();
 
 	const typeOptions = [
@@ -1166,13 +1167,6 @@
 		margin: 0 0 12px;
 	}
 
-	@media (max-width: 720px) {
-		.table-container :global(tr.state-row),
-		.table-container :global(tr.state-row td) {
-			display: block;
-			width: 100%;
-		}
-	}
 
 	.table-container :global(th) {
 		font-size: 18px !important;
