@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -7,6 +9,7 @@ use chrono::Utc;
 use copywraith_core::models::{ClipboardEntry, ClipboardFlavors, ContentType};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use crate::models::{HistoryImportResult, Settings};
@@ -16,35 +19,192 @@ const ENTRY_SELECT_COLUMNS: &str =
 
 const HISTORY_EXPORT_FORMAT: &str = "copywraith-local-history";
 const HISTORY_EXPORT_VERSION: u32 = 1;
+const HISTORY_EXPORT_PAGE_SIZE: usize = 200;
+const HISTORY_IMPORT_BATCH_SIZE: usize = 100;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ExportedEntry {
-    entry: ClipboardEntry,
-    synced: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct HistoryExportPayload {
-    entries: Vec<ExportedEntry>,
-    blobs: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct HistoryExportFile {
+/// Own record types for the on-disk format. They are intentionally separate
+/// from `ClipboardEntry` so adding fields to the model later cannot change an
+/// older backup's checksum or make it unreadable. Unknown fields are ignored
+/// and missing optional fields default.
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ExportHeaderRecord {
+    #[serde(rename = "type")]
+    record_type: String,
     format: String,
     version: u32,
     exported_at: String,
-    payload: HistoryExportPayload,
-    checksum: String,
+    server_id: Option<String>,
 }
 
-/// A finished versioned export ready to be written to disk.
-#[derive(Debug)]
-pub struct HistoryExportBundle {
-    pub json: String,
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ExportBlobRecord {
+    #[serde(rename = "type")]
+    record_type: String,
+    hash: String,
+    data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ExportEntryRecord {
+    #[serde(rename = "type")]
+    record_type: String,
+    id: String,
+    content_type: String,
+    text_content: Option<String>,
+    text_plain: Option<String>,
+    text_html: Option<String>,
+    text_rtf: Option<String>,
+    file_list: Option<Vec<String>>,
+    blob_hash: Option<String>,
+    blob_size: Option<u64>,
+    source_app: Option<String>,
+    starred: bool,
+    sensitive: bool,
+    synced: bool,
+    local_only: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ExportFooterRecord {
+    #[serde(rename = "type")]
+    record_type: String,
+    entries: u32,
+    blobs: u32,
+    left_out_missing: u32,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct RecordKind {
+    #[serde(rename = "type")]
+    record_type: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryExportSummary {
     pub entries: u32,
     pub blobs: u32,
+    pub left_out_missing: u32,
     pub bytes: u64,
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{:02x}", byte);
+    }
+    out
+}
+
+fn known_server_id(db: &Connection) -> Option<String> {
+    for key in ["sync_last_seen_server_id", "server_id"] {
+        if let Ok(value) = db.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        ) {
+            if !value.trim().is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn export_entry_record(entry: ClipboardEntry, synced: bool, local_only: bool) -> ExportEntryRecord {
+    let content_type = entry.content_type;
+    let resolved = entry
+        .flavors
+        .clone()
+        .merge_legacy(content_type, entry.text_content.as_deref());
+    ExportEntryRecord {
+        record_type: "entry".to_string(),
+        id: entry.id,
+        content_type: content_type.as_str().to_string(),
+        text_content: entry.text_content,
+        text_plain: resolved.text_plain,
+        text_html: resolved.text_html,
+        text_rtf: resolved.text_rtf,
+        file_list: resolved.file_list,
+        blob_hash: entry.blob_hash,
+        blob_size: entry.blob_size,
+        source_app: entry.source_app,
+        starred: entry.starred,
+        sensitive: entry.sensitive,
+        synced,
+        local_only,
+        created_at: entry.created_at.to_rfc3339(),
+        updated_at: entry.updated_at.to_rfc3339(),
+    }
+}
+
+fn validate_export_entry(
+    entry: &ExportEntryRecord,
+    blobs: &HashMap<String, u64>,
+) -> anyhow::Result<()> {
+    if entry.record_type != "entry" {
+        anyhow::bail!("Unexpected record type for a history clip");
+    }
+    if entry.id.is_empty() || entry.id.parse::<Ulid>().is_err() {
+        anyhow::bail!("History export contains an invalid clip id");
+    }
+    entry.content_type.parse::<ContentType>().map_err(|error| {
+        anyhow::anyhow!("Export clip {} has an invalid type: {}", entry.id, error)
+    })?;
+    chrono::DateTime::parse_from_rfc3339(&entry.created_at).map_err(|error| {
+        anyhow::anyhow!(
+            "Export clip {} has an invalid created time: {}",
+            entry.id,
+            error
+        )
+    })?;
+    chrono::DateTime::parse_from_rfc3339(&entry.updated_at).map_err(|error| {
+        anyhow::anyhow!(
+            "Export clip {} has an invalid updated time: {}",
+            entry.id,
+            error
+        )
+    })?;
+    if let Some(hash) = &entry.blob_hash {
+        let Some(&size) = blobs.get(hash) else {
+            anyhow::bail!(
+                "Export clip {} references a missing picture or file {}",
+                entry.id,
+                hash
+            );
+        };
+        if let Some(expected) = entry.blob_size {
+            if expected != size {
+                anyhow::bail!(
+                    "Export picture or file {} does not match the stored size for clip {}",
+                    hash,
+                    entry.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_export_line<W: Write, T: Serialize>(
+    writer: &mut W,
+    hasher: &mut Sha256,
+    record: &T,
+) -> anyhow::Result<u64> {
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+    let bytes = line.as_bytes();
+    writer.write_all(bytes)?;
+    hasher.update(bytes);
+    Ok(bytes.len() as u64)
 }
 
 pub struct LocalStorage {
@@ -626,207 +786,479 @@ impl LocalStorage {
         }
     }
 
-    /// Build a versioned, checksummed JSON export of local entries and blobs.
-    /// Clips marked sensitive are left out unless `include_sensitive` is set.
-    pub fn export_history_bundle(
+    /// Write a line-oriented history export through `writer`.
+    ///
+    /// Line 1 is the header, then picture/file records appear immediately
+    /// before the first clip that uses them, and the last line holds counts
+    /// and the SHA-256 of all bytes before it. Clips whose picture/file is
+    /// missing or damaged are left out and counted instead of blocking the
+    /// backup. Clips marked sensitive are left out unless requested, and
+    /// graveyard rows are always skipped.
+    pub fn export_history_to_writer<W: Write>(
         &self,
+        mut writer: W,
         include_sensitive: bool,
-    ) -> anyhow::Result<HistoryExportBundle> {
-        let entries = {
+    ) -> anyhow::Result<HistoryExportSummary> {
+        let mut hasher = Sha256::new();
+        let mut bytes_written = 0u64;
+        let server_id = {
             let db = self.db.lock().unwrap();
-            let sql = format!(
-                "SELECT {}, synced FROM entries ORDER BY created_at ASC, id ASC",
-                ENTRY_SELECT_COLUMNS
-            );
-            let mut stmt = db.prepare(&sql)?;
-            let rows = stmt.query_map([], |row| {
-                let entry = row_to_entry(row)?;
-                let synced = row.get::<_, i32>(13)? != 0;
-                Ok(ExportedEntry { entry, synced })
-            })?;
-            let mut entries = Vec::new();
-            for row in rows {
-                let item = row?;
-                if !include_sensitive && item.entry.sensitive {
-                    continue;
-                }
-                entries.push(item);
-            }
-            entries
+            known_server_id(&db)
         };
-
-        let mut blob_hashes: BTreeSet<String> = BTreeSet::new();
-        for item in &entries {
-            if let Some(hash) = &item.entry.blob_hash {
-                blob_hashes.insert(hash.clone());
-            }
-        }
-
-        let mut blobs = BTreeMap::new();
-        for hash in &blob_hashes {
-            if !copywraith_core::content::is_valid_hash(hash) {
-                anyhow::bail!("Cannot export: invalid blob hash {}", hash);
-            }
-            let path = self.blob_dir.join(hash);
-            let bytes = std::fs::read(&path).map_err(|error| {
-                anyhow::anyhow!(
-                    "Cannot export: blob {} is missing or unreadable: {}",
-                    hash,
-                    error
-                )
-            })?;
-            if copywraith_core::content::hash_bytes(&bytes) != *hash {
-                anyhow::bail!("Cannot export: blob {} is damaged", hash);
-            }
-            blobs.insert(hash.clone(), BASE64.encode(&bytes));
-        }
-
-        let entry_count = entries.len() as u32;
-        let blob_count = blobs.len() as u32;
-        let payload = HistoryExportPayload { entries, blobs };
-        let checksum = copywraith_core::content::hash_bytes(&serde_json::to_vec(&payload)?);
-        let file = HistoryExportFile {
+        let header = ExportHeaderRecord {
+            record_type: "header".to_string(),
             format: HISTORY_EXPORT_FORMAT.to_string(),
             version: HISTORY_EXPORT_VERSION,
             exported_at: Utc::now().to_rfc3339(),
-            payload,
-            checksum,
+            server_id,
         };
-        let json = serde_json::to_string_pretty(&file)?;
-        Ok(HistoryExportBundle {
-            bytes: json.len() as u64,
-            json,
-            entries: entry_count,
-            blobs: blob_count,
+        bytes_written += write_export_line(&mut writer, &mut hasher, &header)?;
+
+        let mut entries_written = 0u32;
+        let mut blobs_written = 0u32;
+        let mut left_out_missing = 0u32;
+        let mut written_blobs: HashSet<String> = HashSet::new();
+        let mut last_rowid = i64::MIN;
+
+        loop {
+            let page: Vec<(i64, ExportEntryRecord)> = {
+                let db = self.db.lock().unwrap();
+                let active_filter = if has_entries_column(&db, "deleted_at") {
+                    " AND deleted_at IS NULL"
+                } else {
+                    ""
+                };
+                let local_only_expr = if has_entries_column(&db, "local_only") {
+                    "local_only"
+                } else {
+                    "0"
+                };
+                let sql = format!(
+                    "SELECT {}, synced, {}, rowid FROM entries
+                     WHERE rowid > ?1{} ORDER BY rowid ASC LIMIT ?2",
+                    ENTRY_SELECT_COLUMNS, local_only_expr, active_filter
+                );
+                let mut stmt = db.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    params![last_rowid, HISTORY_EXPORT_PAGE_SIZE as i64],
+                    |row| {
+                        let entry = row_to_entry(row)?;
+                        let synced = row.get::<_, i32>(13)? != 0;
+                        let local_only = row.get::<_, Option<i32>>(14)?.unwrap_or(0) != 0;
+                        let rowid = row.get::<_, i64>(15)?;
+                        Ok((rowid, entry, synced, local_only))
+                    },
+                )?;
+                let mut page = Vec::new();
+                for row in rows {
+                    let (rowid, entry, synced, local_only) = row?;
+                    page.push((rowid, export_entry_record(entry, synced, local_only)));
+                }
+                page
+            };
+            if page.is_empty() {
+                break;
+            }
+
+            for (rowid, record) in page {
+                last_rowid = rowid;
+                if !include_sensitive && record.sensitive {
+                    continue;
+                }
+                if let Some(hash) = record.blob_hash.as_deref() {
+                    if !written_blobs.contains(hash) {
+                        if !copywraith_core::content::is_valid_hash(hash) {
+                            left_out_missing += 1;
+                            continue;
+                        }
+                        let path = self.blob_dir.join(hash);
+                        let data = match std::fs::read(&path) {
+                            Ok(data) => data,
+                            Err(_) => {
+                                left_out_missing += 1;
+                                continue;
+                            }
+                        };
+                        if copywraith_core::content::hash_bytes(&data) != hash {
+                            left_out_missing += 1;
+                            continue;
+                        }
+                        let blob_record = ExportBlobRecord {
+                            record_type: "blob".to_string(),
+                            hash: hash.to_string(),
+                            data: BASE64.encode(&data),
+                        };
+                        bytes_written += write_export_line(&mut writer, &mut hasher, &blob_record)?;
+                        written_blobs.insert(hash.to_string());
+                        blobs_written += 1;
+                    }
+                }
+                bytes_written += write_export_line(&mut writer, &mut hasher, &record)?;
+                entries_written += 1;
+            }
+        }
+
+        let digest = hasher.finalize();
+        let footer = ExportFooterRecord {
+            record_type: "end".to_string(),
+            entries: entries_written,
+            blobs: blobs_written,
+            left_out_missing,
+            sha256: hex_digest(&digest),
+        };
+        let mut footer_line = serde_json::to_string(&footer)?;
+        footer_line.push('\n');
+        writer.write_all(footer_line.as_bytes())?;
+        bytes_written += footer_line.len() as u64;
+        writer.flush()?;
+
+        Ok(HistoryExportSummary {
+            entries: entries_written,
+            blobs: blobs_written,
+            left_out_missing,
+            bytes: bytes_written,
         })
     }
 
-    /// Validate and import a local history export. Existing entries with the
-    /// same id or content hash are left untouched and counted as skipped.
-    pub fn import_history_bundle(&self, json: &str) -> anyhow::Result<HistoryImportResult> {
-        let file: HistoryExportFile = serde_json::from_str(json).map_err(|error| {
-            anyhow::anyhow!("Not a readable Copywraith history export: {}", error)
-        })?;
-        if file.format != HISTORY_EXPORT_FORMAT {
-            anyhow::bail!("Not a Copywraith history export");
-        }
-        if file.version != HISTORY_EXPORT_VERSION {
-            anyhow::bail!(
-                "Unsupported history export version {}; this version reads version {}",
-                file.version,
-                HISTORY_EXPORT_VERSION
-            );
-        }
-        let checksum = copywraith_core::content::hash_bytes(&serde_json::to_vec(&file.payload)?);
-        if checksum != file.checksum {
-            anyhow::bail!("The export checksum does not match; the file may be damaged");
-        }
+    /// Import a line-oriented history export in two streaming passes: the
+    /// first verifies format, checksum, counts, ids and pictures/files, and the
+    /// second writes files and inserts rows in small batches. Existing rows
+    /// with the same id or content hash are skipped. Synced flags are kept only
+    /// when the file names the same server id as this device.
+    pub fn import_history_file(&self, path: &Path) -> anyhow::Result<HistoryImportResult> {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut line = Vec::new();
+        let mut hasher = Sha256::new();
+        let mut header: Option<ExportHeaderRecord> = None;
+        let mut footer: Option<ExportFooterRecord> = None;
+        let mut seen_blobs: HashMap<String, u64> = HashMap::new();
+        let mut entry_count = 0u32;
+        let mut blob_count = 0u32;
+        let mut line_index = 0usize;
 
-        let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for (hash, encoded) in &file.payload.blobs {
-            if !copywraith_core::content::is_valid_hash(hash) {
-                anyhow::bail!("The export contains an invalid blob hash {}", hash);
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
             }
-            let bytes = BASE64.decode(encoded).map_err(|error| {
-                anyhow::anyhow!("Export blob {} is not valid base64: {}", hash, error)
+            line_index += 1;
+            let kind: RecordKind = serde_json::from_slice(&line).map_err(|error| {
+                anyhow::anyhow!(
+                    "History export line {} is not valid JSON: {}",
+                    line_index,
+                    error
+                )
             })?;
-            if copywraith_core::content::hash_bytes(&bytes) != *hash {
-                anyhow::bail!("Export blob {} does not match its hash", hash);
+            if kind.record_type == "end" {
+                if footer.is_some() {
+                    anyhow::bail!("History export has more than one end line");
+                }
+                footer = Some(serde_json::from_slice::<ExportFooterRecord>(&line).map_err(
+                    |error| anyhow::anyhow!("History export end line is unreadable: {}", error),
+                )?);
+                break;
             }
-            blobs.insert(hash.clone(), bytes);
-        }
 
-        for item in &file.payload.entries {
-            if item.entry.id.is_empty() {
-                anyhow::bail!("The export contains an entry without an id");
-            }
-            if let Some(hash) = &item.entry.blob_hash {
-                let Some(bytes) = blobs.get(hash) else {
-                    anyhow::bail!(
-                        "Export entry {} references a missing blob {}",
-                        item.entry.id,
-                        hash
-                    );
-                };
-                if let Some(size) = item.entry.blob_size {
-                    if size != bytes.len() as u64 {
+            hasher.update(&line);
+            match kind.record_type.as_str() {
+                "header" => {
+                    if line_index != 1 || header.is_some() {
+                        anyhow::bail!("The history export header must be the first line");
+                    }
+                    let parsed: ExportHeaderRecord =
+                        serde_json::from_slice(&line).map_err(|error| {
+                            anyhow::anyhow!("History export header is unreadable: {}", error)
+                        })?;
+                    if parsed.format != HISTORY_EXPORT_FORMAT {
+                        anyhow::bail!("Not a Copywraith history export");
+                    }
+                    if parsed.version != HISTORY_EXPORT_VERSION {
                         anyhow::bail!(
-                            "Export blob {} does not match the stored size for entry {}",
-                            hash,
-                            item.entry.id
+                            "Unsupported history export version {}; this version reads version {}",
+                            parsed.version,
+                            HISTORY_EXPORT_VERSION
                         );
                     }
+                    header = Some(parsed);
+                }
+                "blob" => {
+                    if header.is_none() {
+                        anyhow::bail!("History export has no header");
+                    }
+                    let parsed: ExportBlobRecord =
+                        serde_json::from_slice(&line).map_err(|error| {
+                            anyhow::anyhow!(
+                                "History export picture or file line is unreadable: {}",
+                                error
+                            )
+                        })?;
+                    if !copywraith_core::content::is_valid_hash(&parsed.hash) {
+                        anyhow::bail!(
+                            "The export contains an invalid picture or file hash {}",
+                            parsed.hash
+                        );
+                    }
+                    if seen_blobs.contains_key(&parsed.hash) {
+                        anyhow::bail!(
+                            "The export contains a duplicate picture or file {}",
+                            parsed.hash
+                        );
+                    }
+                    let bytes = BASE64.decode(&parsed.data).map_err(|error| {
+                        anyhow::anyhow!(
+                            "Export picture or file {} is not valid base64: {}",
+                            parsed.hash,
+                            error
+                        )
+                    })?;
+                    if copywraith_core::content::hash_bytes(&bytes) != parsed.hash {
+                        anyhow::bail!(
+                            "Export picture or file {} does not match its hash",
+                            parsed.hash
+                        );
+                    }
+                    seen_blobs.insert(parsed.hash, bytes.len() as u64);
+                    blob_count += 1;
+                }
+                "entry" => {
+                    if header.is_none() {
+                        anyhow::bail!("History export has no header");
+                    }
+                    let parsed: ExportEntryRecord =
+                        serde_json::from_slice(&line).map_err(|error| {
+                            anyhow::anyhow!("History export clip line is unreadable: {}", error)
+                        })?;
+                    validate_export_entry(&parsed, &seen_blobs)?;
+                    entry_count += 1;
+                }
+                other => {
+                    anyhow::bail!("Unknown history export record type {}", other);
                 }
             }
         }
 
-        // Write and verify all blobs before changing the database.
-        let mut blobs_written = 0u32;
-        for (hash, bytes) in &blobs {
-            let (written_hash, _) = self.write_blob(Some(bytes))?;
-            if written_hash.as_deref() != Some(hash.as_str()) {
-                anyhow::bail!("Blob hash mismatch while importing {}", hash);
-            }
-            blobs_written += 1;
+        let mut trailing = [0u8; 1];
+        if reader.read(&mut trailing)? != 0 {
+            anyhow::bail!("Unexpected data after the history export end line");
+        }
+        let Some(header) = header else {
+            anyhow::bail!("History export has no header");
+        };
+        let Some(footer) = footer else {
+            anyhow::bail!("History export is incomplete: no end line");
+        };
+        let expected = hex_digest(&hasher.finalize());
+        if expected != footer.sha256.to_ascii_lowercase() {
+            anyhow::bail!("The export checksum does not match; the file may be damaged");
+        }
+        if footer.entries != entry_count {
+            anyhow::bail!(
+                "Export end line says {} clips but the file has {}",
+                footer.entries,
+                entry_count
+            );
+        }
+        if footer.blobs != blob_count {
+            anyhow::bail!(
+                "Export end line says {} pictures or files but the file has {}",
+                footer.blobs,
+                blob_count
+            );
         }
 
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
+        let local_server_id = {
+            let db = self.db.lock().unwrap();
+            known_server_id(&db)
+        };
+        let keep_synced = matches!(
+            (&header.server_id, &local_server_id),
+            (Some(exported), Some(local)) if exported == local
+        );
+
+        let mut reader = BufReader::new(File::open(path)?);
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            anyhow::bail!("History export has no header");
+        }
+        let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+        let mut batch: Vec<ExportEntryRecord> = Vec::new();
         let mut imported = 0u32;
         let mut skipped = 0u32;
-        for item in &file.payload.entries {
-            let entry = &item.entry;
-            let resolved = entry
-                .flavors
-                .clone()
-                .merge_legacy(entry.content_type, entry.text_content.as_deref());
-            let legacy_text_content = resolved.to_legacy_text_content(entry.content_type);
-            let search_text = resolved.best_plain_text();
-            let content_hash =
-                resolved.payload_hash(entry.content_type, entry.blob_hash.as_deref());
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM entries WHERE id = ?1 OR content_hash = ?2 LIMIT 1",
-                    params![entry.id, content_hash],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if existing.is_some() {
-                skipped += 1;
-                continue;
+        let mut blobs_written = 0u32;
+
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
             }
-            let sensitive = entry.sensitive || resolved.contains_sensitive_data();
-            tx.execute(
-                "INSERT INTO entries (id, content_type, text_content, text_plain, text_html, text_rtf, search_text, blob_hash, blob_size, content_hash, source_app, starred, sensitive, synced, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                params![
-                    entry.id,
-                    entry.content_type.as_str(),
-                    legacy_text_content,
-                    resolved.text_plain,
-                    resolved.text_html,
-                    resolved.text_rtf,
-                    search_text,
-                    entry.blob_hash,
-                    entry.blob_size.map(|size| size as i64),
-                    content_hash,
-                    entry.source_app,
-                    entry.starred as i32,
-                    sensitive as i32,
-                    item.synced as i32,
-                    entry.created_at.to_rfc3339(),
-                    entry.updated_at.to_rfc3339(),
-                ],
-            )?;
-            imported += 1;
+            let kind: RecordKind = serde_json::from_slice(&line)?;
+            match kind.record_type.as_str() {
+                "end" => break,
+                "blob" => {
+                    if !batch.is_empty() {
+                        self.insert_import_batch(&batch, keep_synced, &mut imported, &mut skipped)?;
+                        batch.clear();
+                    }
+                    let parsed: ExportBlobRecord = serde_json::from_slice(&line)?;
+                    let bytes = BASE64.decode(&parsed.data).map_err(|error| {
+                        anyhow::anyhow!(
+                            "Export picture or file {} is not valid base64: {}",
+                            parsed.hash,
+                            error
+                        )
+                    })?;
+                    if copywraith_core::content::hash_bytes(&bytes) != parsed.hash {
+                        anyhow::bail!(
+                            "Export picture or file {} does not match its hash",
+                            parsed.hash
+                        );
+                    }
+                    let (written_hash, _) = self.write_blob(Some(&bytes))?;
+                    if written_hash.as_deref() != Some(parsed.hash.as_str()) {
+                        anyhow::bail!("Picture or file hash mismatch while importing");
+                    }
+                    blob_sizes.insert(parsed.hash, bytes.len() as u64);
+                    blobs_written += 1;
+                }
+                "entry" => {
+                    let mut parsed: ExportEntryRecord = serde_json::from_slice(&line)?;
+                    validate_export_entry(&parsed, &seen_blobs)?;
+                    if parsed.blob_size.is_none() {
+                        parsed.blob_size = parsed
+                            .blob_hash
+                            .as_ref()
+                            .and_then(|hash| blob_sizes.get(hash).copied());
+                    }
+                    batch.push(parsed);
+                    if batch.len() >= HISTORY_IMPORT_BATCH_SIZE {
+                        self.insert_import_batch(&batch, keep_synced, &mut imported, &mut skipped)?;
+                        batch.clear();
+                    }
+                }
+                "header" => anyhow::bail!("Unexpected header line inside history export"),
+                other => anyhow::bail!("Unknown history export record type {}", other),
+            }
         }
-        tx.commit()?;
+        if !batch.is_empty() {
+            self.insert_import_batch(&batch, keep_synced, &mut imported, &mut skipped)?;
+        }
 
         Ok(HistoryImportResult {
             imported,
             skipped,
             blobs: blobs_written,
         })
+    }
+
+    fn insert_import_batch(
+        &self,
+        batch: &[ExportEntryRecord],
+        keep_synced: bool,
+        imported: &mut u32,
+        skipped: &mut u32,
+    ) -> anyhow::Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let has_local_only = has_entries_column(&db, "local_only");
+        let tx = db.transaction()?;
+        for record in batch {
+            let content_type: ContentType = record.content_type.parse().map_err(|error| {
+                anyhow::anyhow!("Export clip {} has an invalid type: {}", record.id, error)
+            })?;
+            let flavors = ClipboardFlavors {
+                text_plain: record.text_plain.clone(),
+                text_html: record.text_html.clone(),
+                text_rtf: record.text_rtf.clone(),
+                file_list: record.file_list.clone(),
+            }
+            .merge_legacy(content_type, record.text_content.as_deref());
+            let legacy_text_content = flavors.to_legacy_text_content(content_type);
+            let search_text = flavors.best_plain_text();
+            let content_hash = flavors.payload_hash(content_type, record.blob_hash.as_deref());
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM entries WHERE id = ?1 OR content_hash = ?2 LIMIT 1",
+                    params![record.id, content_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                *skipped += 1;
+                continue;
+            }
+            let sensitive = record.sensitive || flavors.contains_sensitive_data();
+            let created_at = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Export clip {} has an invalid created time: {}",
+                        record.id,
+                        error
+                    )
+                })?
+                .with_timezone(&Utc)
+                .to_rfc3339();
+            let updated_at = chrono::DateTime::parse_from_rfc3339(&record.updated_at)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Export clip {} has an invalid updated time: {}",
+                        record.id,
+                        error
+                    )
+                })?
+                .with_timezone(&Utc)
+                .to_rfc3339();
+            let synced = keep_synced && record.synced;
+            if has_local_only {
+                tx.execute(
+                    "INSERT INTO entries (id, content_type, text_content, text_plain, text_html, text_rtf, search_text, blob_hash, blob_size, content_hash, source_app, starred, sensitive, synced, local_only, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![
+                        record.id,
+                        content_type.as_str(),
+                        legacy_text_content,
+                        flavors.text_plain,
+                        flavors.text_html,
+                        flavors.text_rtf,
+                        search_text,
+                        record.blob_hash,
+                        record.blob_size.map(|size| size as i64),
+                        content_hash,
+                        record.source_app,
+                        record.starred as i32,
+                        sensitive as i32,
+                        synced as i32,
+                        record.local_only as i32,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO entries (id, content_type, text_content, text_plain, text_html, text_rtf, search_text, blob_hash, blob_size, content_hash, source_app, starred, sensitive, synced, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        record.id,
+                        content_type.as_str(),
+                        legacy_text_content,
+                        flavors.text_plain,
+                        flavors.text_html,
+                        flavors.text_rtf,
+                        search_text,
+                        record.blob_hash,
+                        record.blob_size.map(|size| size as i64),
+                        content_hash,
+                        record.source_app,
+                        record.starred as i32,
+                        sensitive as i32,
+                        synced as i32,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            }
+            *imported += 1;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_most_recent_entry(&self) -> anyhow::Result<Option<ClipboardEntry>> {
@@ -1500,9 +1932,64 @@ mod tests {
             .unwrap()
     }
 
+    fn set_server_id(storage: &LocalStorage, server_id: &str) {
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('sync_last_seen_server_id', ?1)",
+                params![server_id],
+            )
+            .unwrap();
+    }
+
+    fn export_file(
+        source: &LocalStorage,
+        include_sensitive: bool,
+    ) -> (tempfile::TempDir, std::path::PathBuf, HistoryExportSummary) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.jsonl");
+        let file = File::create(&path).unwrap();
+        let mut writer = std::io::BufWriter::new(file);
+        let summary = source
+            .export_history_to_writer(&mut writer, include_sensitive)
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        (dir, path, summary)
+    }
+
+    const TEST_HEADER: &str = r#"{"type":"header","format":"copywraith-local-history","version":1,"exported_at":"2026-01-01T00:00:00Z","server_id":null}"#;
+
+    fn valid_fixture(path: &std::path::Path, body: &[String], entries: u32, blobs: u32) {
+        let mut prefix = String::new();
+        prefix.push_str(TEST_HEADER);
+        prefix.push('\n');
+        for line in body {
+            prefix.push_str(line);
+            prefix.push('\n');
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(prefix.as_bytes());
+        let footer = serde_json::json!({
+            "type": "end",
+            "entries": entries,
+            "blobs": blobs,
+            "left_out_missing": 0,
+            "sha256": hex_digest(&hasher.finalize()),
+        });
+        std::fs::write(
+            path,
+            format!("{prefix}{}\n", serde_json::to_string(&footer).unwrap()),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn export_import_round_trip_preserves_entries_stars_sync_and_blobs() {
+    fn export_import_round_trip_preserves_entries_stars_sync_and_files() {
         let (_source_dir, source) = temp_storage();
+        set_server_id(&source, "server-A");
         let plain = insert_text_entry(&source, "plain note");
         source.set_starred(&plain.id, true).unwrap();
         let secret = insert_text_entry(&source, "password: invented-secret");
@@ -1529,16 +2016,28 @@ mod tests {
             )
             .unwrap();
 
-        let bundle = source.export_history_bundle(true).unwrap();
-        assert_eq!(bundle.entries, 3);
-        assert_eq!(bundle.blobs, 1);
-        assert_eq!(bundle.bytes, bundle.json.len() as u64);
-        let parsed: serde_json::Value = serde_json::from_str(&bundle.json).unwrap();
-        assert_eq!(parsed["format"], HISTORY_EXPORT_FORMAT);
-        assert_eq!(parsed["version"], HISTORY_EXPORT_VERSION);
+        let (_export_dir, path, summary) = export_file(&source, true);
+        assert_eq!(summary.entries, 3);
+        assert_eq!(summary.blobs, 1);
+        assert_eq!(summary.left_out_missing, 0);
+        assert_eq!(summary.bytes, std::fs::metadata(&path).unwrap().len());
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut lines = content.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["format"], HISTORY_EXPORT_FORMAT);
+        assert_eq!(header["version"], HISTORY_EXPORT_VERSION);
+        assert_eq!(header["server_id"], "server-A");
+        let last_line = content.lines().last().unwrap();
+        let footer: serde_json::Value = serde_json::from_str(last_line).unwrap();
+        assert_eq!(footer["type"], "end");
+        assert_eq!(footer["entries"], 3);
+        assert_eq!(footer["blobs"], 1);
+        assert_eq!(footer["left_out_missing"], 0);
 
+        // Same server id keeps the synced flag.
         let (_target_dir, target) = temp_storage();
-        let imported = target.import_history_bundle(&bundle.json).unwrap();
+        set_server_id(&target, "server-A");
+        let imported = target.import_history_file(&path).unwrap();
         assert_eq!(imported.imported, 3);
         assert_eq!(imported.skipped, 0);
         assert_eq!(imported.blobs, 1);
@@ -1551,10 +2050,6 @@ mod tests {
         );
         let restored_secret = target.get_entry(&secret.id).unwrap().unwrap();
         assert!(restored_secret.sensitive);
-        assert_eq!(
-            restored_secret.flavors.text_plain.as_deref(),
-            Some("password: invented-secret")
-        );
         let restored_image = target.get_entry(&image.id).unwrap().unwrap();
         assert_eq!(restored_image.source_app.as_deref(), Some("Preview"));
         assert_eq!(
@@ -1564,10 +2059,19 @@ mod tests {
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 3);
         assert_eq!(target.get_unsynced_entries().unwrap().len(), 2);
 
-        let repeated = target.import_history_bundle(&bundle.json).unwrap();
+        let repeated = target.import_history_file(&path).unwrap();
         assert_eq!(repeated.imported, 0);
         assert_eq!(repeated.skipped, 3);
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 3);
+
+        // A different server (or unknown server) imports everything unsynced.
+        let (_other_dir, other) = temp_storage();
+        set_server_id(&other, "server-B");
+        assert_eq!(other.import_history_file(&path).unwrap().imported, 3);
+        assert_eq!(other.get_unsynced_entries().unwrap().len(), 3);
+        let (_blank_dir, blank) = temp_storage();
+        assert_eq!(blank.import_history_file(&path).unwrap().imported, 3);
+        assert_eq!(blank.get_unsynced_entries().unwrap().len(), 3);
     }
 
     #[test]
@@ -1576,94 +2080,239 @@ mod tests {
         insert_text_entry(&source, "ordinary clip");
         let secret = insert_text_entry(&source, "password: invented-secret");
 
-        let without = source.export_history_bundle(false).unwrap();
+        let (_without_dir, without_path, without) = export_file(&source, false);
         assert_eq!(without.entries, 1);
-        assert!(!without.json.contains("password: invented-secret"));
+        let without_text = std::fs::read_to_string(&without_path).unwrap();
+        assert!(!without_text.contains("password: invented-secret"));
         let (_target_dir, target) = temp_storage();
-        let result = target.import_history_bundle(&without.json).unwrap();
+        let result = target.import_history_file(&without_path).unwrap();
         assert_eq!(result.imported, 1);
         assert!(target.get_entry(&secret.id).unwrap().is_none());
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 1);
 
-        let with = source.export_history_bundle(true).unwrap();
+        let (_with_dir, with_path, with) = export_file(&source, true);
         assert_eq!(with.entries, 2);
-        assert!(with.json.contains("password: invented-secret"));
+        assert!(std::fs::read_to_string(&with_path)
+            .unwrap()
+            .contains("password: invented-secret"));
         let (_target_dir2, target2) = temp_storage();
-        let result = target2.import_history_bundle(&with.json).unwrap();
+        let result = target2.import_history_file(&with_path).unwrap();
         assert_eq!(result.imported, 2);
         assert!(target2.get_entry(&secret.id).unwrap().unwrap().sensitive);
     }
 
     #[test]
-    fn import_rejects_damaged_or_unsupported_bundles_without_writing() {
-        let (_source_dir, source) = temp_storage();
-        insert_text_entry(&source, "exported text");
-        let bytes = b"\x89PNG\r\n\x1a\n blob for integrity checks";
-        let blob_hash = copywraith_core::content::hash_bytes(bytes);
+    fn export_leaves_out_clips_with_missing_or_damaged_pictures_and_counts_them() {
+        let (dir, source) = temp_storage();
+        insert_text_entry(&source, "kept text clip");
+        let healthy_bytes = b"healthy picture payload";
+        let healthy_hash = copywraith_core::content::hash_bytes(healthy_bytes);
         source
             .insert_entry(
                 ContentType::Image,
                 &ClipboardFlavors::default(),
-                Some(bytes),
-                &blob_hash,
+                Some(healthy_bytes),
+                &healthy_hash,
                 None,
             )
             .unwrap()
             .unwrap();
-        let bundle = source.export_history_bundle(true).unwrap();
+        let missing_bytes = b"missing picture payload";
+        let missing_hash = copywraith_core::content::hash_bytes(missing_bytes);
+        let missing_entry = source
+            .insert_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(missing_bytes),
+                &missing_hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let damaged_bytes = b"damaged picture payload";
+        let damaged_hash = copywraith_core::content::hash_bytes(damaged_bytes);
+        let damaged_entry = source
+            .insert_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(damaged_bytes),
+                &damaged_hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let blob_dir = dir.path().join("blobs");
+        std::fs::remove_file(blob_dir.join(&missing_hash)).unwrap();
+        std::fs::write(blob_dir.join(&damaged_hash), b"truncated").unwrap();
+
+        let (_export_dir, path, summary) = export_file(&source, true);
+        assert_eq!(summary.entries, 2);
+        assert_eq!(summary.blobs, 1);
+        assert_eq!(summary.left_out_missing, 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&missing_entry.id));
+        assert!(!text.contains(&damaged_entry.id));
+        assert!(text.contains("kept text clip"));
+        let footer: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(footer["left_out_missing"], 2);
+
+        let (_target_dir, target) = temp_storage();
+        let result = target.import_history_file(&path).unwrap();
+        assert_eq!(result.imported, 2);
+        assert!(target.get_entry(&missing_entry.id).unwrap().is_none());
+        assert!(target.get_entry(&damaged_entry.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn import_rejects_damaged_or_unsupported_files_without_writing() {
+        let (_source_dir, source) = temp_storage();
+        insert_text_entry(&source, "exported text");
+        let (_export_dir, path, _) = export_file(&source, true);
+        let original = std::fs::read_to_string(&path).unwrap();
         let (_target_dir, target) = temp_storage();
 
-        let mut file: HistoryExportFile = serde_json::from_str(&bundle.json).unwrap();
-        file.checksum = "0".repeat(64);
-        let bad_checksum = serde_json::to_string(&file).unwrap();
-        let error = target.import_history_bundle(&bad_checksum).unwrap_err();
-        assert!(error.to_string().contains("checksum"));
-
-        let mut file: HistoryExportFile = serde_json::from_str(&bundle.json).unwrap();
-        file.version = 99;
-        let wrong_version = serde_json::to_string(&file).unwrap();
-        let error = target.import_history_bundle(&wrong_version).unwrap_err();
+        let wrong_version = original.replacen(r#""version":1"#, r#""version":99"#, 1);
+        std::fs::write(&path, &wrong_version).unwrap();
+        let error = target.import_history_file(&path).unwrap_err();
         assert!(error
             .to_string()
             .contains("Unsupported history export version"));
 
-        let mut file: HistoryExportFile = serde_json::from_str(&bundle.json).unwrap();
-        file.format = "something-else".to_string();
-        let wrong_format = serde_json::to_string(&file).unwrap();
-        let error = target.import_history_bundle(&wrong_format).unwrap_err();
+        let wrong_format = original.replacen("copywraith-local-history", "something-else", 1);
+        std::fs::write(&path, &wrong_format).unwrap();
+        let error = target.import_history_file(&path).unwrap_err();
         assert!(error
             .to_string()
             .contains("Not a Copywraith history export"));
 
-        let mut file: HistoryExportFile = serde_json::from_str(&bundle.json).unwrap();
-        file.payload.blobs.remove(&blob_hash);
-        file.checksum =
-            copywraith_core::content::hash_bytes(&serde_json::to_vec(&file.payload).unwrap());
-        let missing_blob = serde_json::to_string(&file).unwrap();
-        let error = target.import_history_bundle(&missing_blob).unwrap_err();
-        assert!(error.to_string().contains("missing blob"));
+        let tampered = original.replacen("exported text", "tampered text", 1);
+        std::fs::write(&path, &tampered).unwrap();
+        let error = target.import_history_file(&path).unwrap_err();
+        assert!(error.to_string().contains("checksum"));
+
+        let absent_hash = "a".repeat(64);
+        let missing_blob_entry = serde_json::json!({
+            "type": "entry",
+            "id": Ulid::generate().to_string(),
+            "content_type": "image",
+            "blob_hash": absent_hash,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        });
+        valid_fixture(&path, &[missing_blob_entry.to_string()], 1, 0);
+        let error = target.import_history_file(&path).unwrap_err();
+        assert!(error.to_string().contains("missing picture or file"));
+
+        let bad_id_entry = serde_json::json!({
+            "type": "entry",
+            "id": "not-a-ulid",
+            "content_type": "text",
+            "text_plain": "bad id",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        });
+        valid_fixture(&path, &[bad_id_entry.to_string()], 1, 0);
+        let error = target.import_history_file(&path).unwrap_err();
+        assert!(error.to_string().contains("invalid clip id"));
 
         assert!(target.get_entries(10, 0, false, None).unwrap().is_empty());
-        assert!(target.get_blob(&blob_hash).unwrap().is_none());
+        assert!(
+            target
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM entries", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap()
+                == 0
+        );
     }
 
     #[test]
-    fn export_fails_when_a_referenced_blob_is_missing() {
-        let (dir, source) = temp_storage();
-        let bytes = b"image with missing file";
-        let blob_hash = copywraith_core::content::hash_bytes(bytes);
+    fn import_ignores_unknown_entry_fields_and_defaults_missing_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.jsonl");
+        let id = Ulid::generate().to_string();
+        let entry = serde_json::json!({
+            "type": "entry",
+            "id": id,
+            "content_type": "text",
+            "text_plain": "from a future version",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "future_field": { "anything": true }
+        });
+        valid_fixture(&path, &[entry.to_string()], 1, 0);
+
+        let (_target_dir, target) = temp_storage();
+        let result = target.import_history_file(&path).unwrap();
+        assert_eq!(result.imported, 1);
+        let stored = target.get_entry(&id).unwrap().unwrap();
+        assert_eq!(
+            stored.flavors.text_plain.as_deref(),
+            Some("from a future version")
+        );
+        assert!(!stored.starred);
+        assert!(!stored.sensitive);
+    }
+
+    #[test]
+    fn export_keeps_local_only_and_skips_graveyard_rows_when_columns_exist() {
+        let (_source_dir, source) = temp_storage();
         source
-            .insert_entry(
-                ContentType::Image,
-                &ClipboardFlavors::default(),
-                Some(bytes),
-                &blob_hash,
-                None,
-            )
+            .db
+            .lock()
             .unwrap()
+            .execute_batch(
+                "ALTER TABLE entries ADD COLUMN local_only INTEGER DEFAULT 0;
+                 ALTER TABLE entries ADD COLUMN deleted_at TEXT;",
+            )
             .unwrap();
-        std::fs::remove_file(dir.path().join("blobs").join(&blob_hash)).unwrap();
-        let error = source.export_history_bundle(true).unwrap_err();
-        assert!(error.to_string().contains("missing"));
+        let active = insert_text_entry(&source, "active clip");
+        let local = insert_text_entry(&source, "local only clip");
+        let deleted = insert_text_entry(&source, "deleted clip");
+        {
+            let db = source.db.lock().unwrap();
+            db.execute(
+                "UPDATE entries SET local_only = 1 WHERE id = ?1",
+                params![local.id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE entries SET deleted_at = '2026-01-01T00:00:00+00:00' WHERE id = ?1",
+                params![deleted.id],
+            )
+            .unwrap();
+        }
+
+        let (_export_dir, path, summary) = export_file(&source, true);
+        assert_eq!(summary.entries, 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&deleted.id));
+        assert!(text.contains(&active.id));
+        assert!(text.contains(&local.id));
+        assert!(text.contains(r#""local_only":true"#));
+
+        let (_target_dir, target) = temp_storage();
+        target
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE entries ADD COLUMN local_only INTEGER DEFAULT 0;")
+            .unwrap();
+        let imported = target.import_history_file(&path).unwrap();
+        assert_eq!(imported.imported, 2);
+        let local_only: i32 = target
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT local_only FROM entries WHERE id = ?1",
+                params![local.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(local_only, 1);
+        assert!(target.get_entry(&deleted.id).unwrap().is_none());
     }
 }

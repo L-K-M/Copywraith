@@ -989,34 +989,80 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
     Ok(state.storage.get_settings())
 }
 
+const HISTORY_IMPORT_TEMP_PREFIX: &str = "history-import-";
+
+fn ensure_owner_only_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Remove temporary slice-upload files left by an abandoned or crashed import.
+pub fn cleanup_history_import_temp_files(data_dir: &std::path::Path) {
+    let imports = data_dir.join("imports");
+    let Ok(entries) = std::fs::read_dir(&imports) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(name) = name.to_str() {
+            if name.starts_with(HISTORY_IMPORT_TEMP_PREFIX) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn valid_history_import_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 64 && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn history_import_path(app: &tauri::AppHandle, token: &str) -> Result<std::path::PathBuf, String> {
+    if !valid_history_import_token(token) {
+        return Err("Invalid history import token".to_string());
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(data_dir
+        .join("imports")
+        .join(format!("{HISTORY_IMPORT_TEMP_PREFIX}{token}.jsonl.tmp")))
+}
+
 #[tauri::command]
 pub async fn export_history(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     include_sensitive: bool,
 ) -> Result<HistoryExportResult, String> {
-    use std::io::Write;
+    use std::io::{BufWriter, Write};
 
-    let bundle = state
-        .storage
-        .export_history_bundle(include_sensitive)
-        .map_err(|e| e.to_string())?;
-    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let exports_dir = data_dir.join("exports");
-    std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&exports_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let target_dir = match app.path().download_dir() {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dir
+        }
+        Err(_) => {
+            let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            let dir = data_dir.join("exports");
+            ensure_owner_only_dir(&dir)?;
+            dir
+        }
+    };
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let path = exports_dir.join(format!(
-        "copywraith-history-{}-{}.json",
+    let path = target_dir.join(format!(
+        "copywraith-history-{}-{}.jsonl",
         stamp,
         ulid::Ulid::generate()
     ));
-    let temp_path = path.with_extension("json.tmp");
-    let write_result = (|| -> std::io::Result<()> {
+    let temp_path = target_dir.join(format!(
+        ".copywraith-history-{}.tmp",
+        ulid::Ulid::generate()
+    ));
+
+    let write_result = (|| -> Result<crate::storage::HistoryExportSummary, String> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1024,34 +1070,91 @@ pub async fn export_history(
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temp_path)?;
-        file.write_all(bundle.json.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temp_path, &path)?;
-        Ok(())
+        let file = options.open(&temp_path).map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::new(file);
+        let summary = state
+            .storage
+            .export_history_to_writer(&mut writer, include_sensitive)
+            .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let file = writer.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+        Ok(summary)
     })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(format!("Could not write the export file: {}", error));
-    }
+    let summary = match write_result {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("Could not write the export file: {}", error));
+        }
+    };
 
     Ok(HistoryExportResult {
         path: path.to_string_lossy().into_owned(),
-        entries: bundle.entries,
-        blobs: bundle.blobs,
-        bytes: bundle.bytes,
+        entries: summary.entries,
+        blobs: summary.blobs,
+        left_out_missing: summary.left_out_missing,
+        bytes: summary.bytes,
     })
 }
 
 #[tauri::command]
+pub async fn begin_history_import(app: tauri::AppHandle) -> Result<String, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    cleanup_history_import_temp_files(&data_dir);
+    let imports = data_dir.join("imports");
+    ensure_owner_only_dir(&imports)?;
+    let token = ulid::Ulid::generate().to_string();
+    let path = imports.join(format!("{HISTORY_IMPORT_TEMP_PREFIX}{token}.jsonl.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+#[tauri::command]
+pub async fn append_history_import_chunk(
+    app: tauri::AppHandle,
+    token: String,
+    chunk: String,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let path = history_import_path(&app, &token)?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Import upload is no longer available: {}", e))?;
+    file.write_all(chunk.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_history_import(app: tauri::AppHandle, token: String) -> Result<bool, String> {
+    let path = history_import_path(&app, &token)?;
+    Ok(std::fs::remove_file(path).is_ok())
+}
+
+#[tauri::command]
 pub async fn import_history(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
-    json: String,
+    token: String,
 ) -> Result<HistoryImportResult, String> {
-    let result = state
-        .storage
-        .import_history_bundle(&json)
-        .map_err(|e| e.to_string())?;
+    let path = history_import_path(&app, &token)?;
+    if !path.exists() {
+        return Err("The uploaded history file is no longer available".to_string());
+    }
+    let result = state.storage.import_history_file(&path);
+    let _ = std::fs::remove_file(&path);
+    let result = result.map_err(|e| e.to_string())?;
     if result.imported > 0 {
         state.sync_client.request_sync();
     }

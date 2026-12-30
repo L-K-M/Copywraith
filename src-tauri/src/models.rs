@@ -27,6 +27,7 @@ pub struct HistoryExportResult {
     pub path: String,
     pub entries: u32,
     pub blobs: u32,
+    pub left_out_missing: u32,
     pub bytes: u64,
 }
 

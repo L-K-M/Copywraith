@@ -31,6 +31,7 @@ export interface HistoryExportResult {
 	path: string;
 	entries: number;
 	blobs: number;
+	left_out_missing: number;
 	bytes: number;
 }
 

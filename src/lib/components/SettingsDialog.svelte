@@ -37,6 +37,7 @@
 	let backupMessage = $state('');
 	let backupError = $state('');
 	let importInput = $state<HTMLInputElement | undefined>();
+	const IMPORT_CHUNK_BYTES = 4 * 1024 * 1024;
 
 	onMount(() => {
 		void loadSettings();
@@ -211,6 +212,16 @@
 		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 	}
 
+	function formatPicturesAndFiles(count: number): string {
+		if (count === 1) return '1 picture or file';
+		return `${count} pictures and files`;
+	}
+
+	function leftOutMissingMessage(count: number): string {
+		if (count === 1) return '1 clip was left out because its picture is missing.';
+		return `${count} clips were left out because their picture is missing.`;
+	}
+
 	async function handleExportHistory() {
 		if (exportBusy || importBusy) return;
 		exportBusy = true;
@@ -218,7 +229,9 @@
 		backupMessage = '';
 		try {
 			const result = await TauriService.exportHistory(includeSensitive);
-			backupMessage = `Exported ${result.entries} clip${result.entries === 1 ? '' : 's'} and ${result.blobs} blob${result.blobs === 1 ? '' : 's'} (${formatBytes(result.bytes)}) to ${result.path}${includeSensitive ? '' : ' Sensitive clips were left out.'}`;
+			const leftOut =
+				result.left_out_missing > 0 ? ` ${leftOutMissingMessage(result.left_out_missing)}` : '';
+			backupMessage = `Exported ${result.entries} clip${result.entries === 1 ? '' : 's'} and ${formatPicturesAndFiles(result.blobs)} (${formatBytes(result.bytes)}) to ${result.path}${includeSensitive ? '' : ' Sensitive clips were left out.'}${leftOut}`;
 		} catch (e) {
 			console.error('Failed to export history:', e);
 			backupError = `History export failed: ${e}`;
@@ -240,15 +253,28 @@
 		importBusy = true;
 		backupError = '';
 		backupMessage = '';
+		let token: string | null = null;
 		try {
-			const text = await file.text();
-			const result = await TauriService.importHistory(text);
+			token = await TauriService.beginHistoryImport();
+			for (let offset = 0; offset < file.size; offset += IMPORT_CHUNK_BYTES) {
+				const chunk = await file.slice(offset, offset + IMPORT_CHUNK_BYTES).text();
+				await TauriService.appendHistoryImportChunk(token, chunk);
+			}
+			const result = await TauriService.importHistory(token);
+			token = null;
 			await loadEntries();
-			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${result.blobs} blob${result.blobs === 1 ? '' : 's'} verified).`;
+			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${formatPicturesAndFiles(result.blobs)} verified).`;
 		} catch (e) {
 			console.error('Failed to import history:', e);
 			backupError = `History import failed: ${e}`;
 		} finally {
+			if (token) {
+				try {
+					await TauriService.cancelHistoryImport(token);
+				} catch {
+					// The backend removes the temporary file when import runs.
+				}
+			}
 			importBusy = false;
 		}
 	}
@@ -444,38 +470,39 @@
 			{/if}
 		{/if}
 
-		<div class="section-divider"></div>
-		<div class="section-label">Backup</div>
-		<div class="field-hint backup-hint">
-			Exports are readable plain text and hold your full history: passwords and tokens are
-			included if you tick the box. Keep the file private; it is saved with owner-only
-			permissions. Import applies only to this device; existing clips are skipped.
-		</div>
-		<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
-			Include sensitive clips
-		</Checkbox>
-		<div class="settings-actions inline-actions">
-			<Button onclick={handleExportHistory} disabled={exportBusy || importBusy}>
-				{exportBusy ? 'Exporting...' : 'Export History'}
-			</Button>
-			<Button onclick={triggerImport} disabled={exportBusy || importBusy}>
-				{importBusy ? 'Importing...' : 'Import History'}
-			</Button>
-			<input
-				bind:this={importInput}
-				class="file-input"
-				type="file"
-				accept="application/json,.json"
-				onchange={handleImportHistoryFile}
-				tabindex="-1"
-				aria-hidden="true"
-			/>
-		</div>
-		{#if backupError}
-			<div class="field-error" role="alert">{backupError}</div>
-		{/if}
-		{#if backupMessage}
-			<div class="backup-status" role="status">{backupMessage}</div>
+		{#if !$isMobile}
+			<div class="section-divider"></div>
+			<div class="section-label">Backup</div>
+			<div class="field-hint backup-hint">
+				The file is readable by anyone who can open it. Passwords and tokens are left out
+				unless you tick the box.
+			</div>
+			<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
+				Include sensitive clips
+			</Checkbox>
+			<div class="settings-actions inline-actions">
+				<Button onclick={handleExportHistory} disabled={exportBusy || importBusy}>
+					{exportBusy ? 'Exporting...' : 'Export History'}
+				</Button>
+				<Button onclick={triggerImport} disabled={exportBusy || importBusy}>
+					{importBusy ? 'Importing...' : 'Import History'}
+				</Button>
+				<input
+					bind:this={importInput}
+					class="file-input"
+					type="file"
+					accept=".jsonl,application/json"
+					onchange={handleImportHistoryFile}
+					tabindex="-1"
+					aria-hidden="true"
+				/>
+			</div>
+			{#if backupError}
+				<div class="field-error" role="alert">{backupError}</div>
+			{/if}
+			{#if backupMessage}
+				<div class="backup-status" role="status">{backupMessage}</div>
+			{/if}
 		{/if}
 
 		<div class="section-divider"></div>
