@@ -582,10 +582,9 @@
 		<div class="section-divider"></div>
 		<div class="section-label">History Limits</div>
 		<div class="field-hint">
-			Remove old unstarred clips by age, count, or total payload size. Starred clips are always
-			kept and do not count against these limits. Clips that have not synced yet are kept while a
-			server is configured. 0 means no limit. Removed clips are deleted permanently on this
-			device; other devices are not told to delete anything. Saving asks before removing clips.
+			Copywraith removes old clips by itself when they pass a limit. 0 means no limit. Starred clips
+			always stay, and so do clips that haven't synced yet. Removed clips are gone from this device
+			for good; other devices keep theirs.
 		</div>
 		<div class="retention-grid">
 			<div class="s7-form-group">
