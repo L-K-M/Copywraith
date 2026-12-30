@@ -385,6 +385,12 @@ impl LocalStorage {
     ///
     /// Returns the `(hash, size)` pair to store on the entry row, or
     /// `(None, None)` when there is no blob.
+    ///
+    /// A blob already at the final path is trusted only after its length and
+    /// SHA-256 hash are checked; a truncated file left by an interrupted write
+    /// (or any corrupt file) is replaced. New bytes go to a unique temporary
+    /// file, are flushed with `sync_all`, and are renamed into place so a crash
+    /// can never leave a partial file under the final name.
     fn write_blob(
         &self,
         blob_data: Option<&[u8]>,
@@ -400,11 +406,74 @@ impl LocalStorage {
         }
 
         let blob_path = self.blob_dir.join(&hash);
-        if !blob_path.exists() {
-            std::fs::write(&blob_path, data)?;
+        if self.blob_matches(&blob_path, &hash, data.len()) {
+            return Ok((Some(hash), Some(data.len() as u64)));
+        }
+
+        let temp_path = self.blob_dir.join(format!(".tmp-{}", Ulid::generate()));
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+
+        match std::fs::rename(&temp_path, &blob_path) {
+            Ok(()) => {}
+            Err(rename_error) if blob_path.exists() => {
+                // Windows cannot rename over an existing file. The existing
+                // file was already found invalid above, so remove it first.
+                if let Err(remove_error) = std::fs::remove_file(&blob_path) {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(anyhow::anyhow!(
+                        "Failed to replace corrupt blob {}: {} (rename failed: {})",
+                        hash,
+                        remove_error,
+                        rename_error
+                    ));
+                }
+                if let Err(error) = std::fs::rename(&temp_path, &blob_path) {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(error.into());
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error.into());
+            }
+        }
+
+        // Best effort: make the new directory entry durable too. Some
+        // filesystems refuse fsync on a directory; the file itself is already
+        // flushed above.
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(&self.blob_dir) {
+            let _ = dir.sync_all();
         }
 
         Ok((Some(hash), Some(data.len() as u64)))
+    }
+
+    /// Whether the file at `path` is a complete, uncorrupted copy of `hash`.
+    fn blob_matches(&self, path: &Path, hash: &str, expected_len: usize) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() || metadata.len() != expected_len as u64 {
+            return false;
+        }
+        std::fs::read(path)
+            .map(|bytes| copywraith_core::content::hash_bytes(&bytes) == hash)
+            .unwrap_or(false)
     }
 
     pub fn has_content_hash(&self, content_hash: &str) -> anyhow::Result<bool> {
@@ -1250,5 +1319,60 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn insert_replaces_a_truncated_blob_left_at_the_final_path() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"\x89PNG\r\n\x1a\n complete image bytes";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let blob_dir = dir.path().join("blobs");
+        let final_path = blob_dir.join(&hash);
+        // Simulate a process that died mid-write: the final name exists but
+        // holds only a prefix of the payload.
+        std::fs::write(&final_path, &bytes[..8]).unwrap();
+
+        let flavors = ClipboardFlavors::default();
+        let entry = storage
+            .insert_entry(ContentType::Image, &flavors, Some(bytes), &hash, None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(entry.blob_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(
+            storage.get_blob(&hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        let names: Vec<String> = std::fs::read_dir(&blob_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![hash]);
+    }
+
+    #[test]
+    fn insert_keeps_a_valid_existing_blob_without_leaving_temp_files() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"same picture stored twice under two rows";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let blob_dir = dir.path().join("blobs");
+        let final_path = blob_dir.join(&hash);
+        std::fs::write(&final_path, bytes).unwrap();
+
+        let flavors = ClipboardFlavors::default();
+        storage
+            .insert_entry(ContentType::Image, &flavors, Some(bytes), &hash, None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            storage.get_blob(&hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        let names: Vec<String> = std::fs::read_dir(&blob_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![hash]);
     }
 }
