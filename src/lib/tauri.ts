@@ -78,6 +78,14 @@ export class TauriService {
 		return await invoke('get_deleted_entries', { limit });
 	}
 
+	static async deleteEntryPermanently(id: string): Promise<boolean> {
+		return await invoke('delete_entry_permanently', { id });
+	}
+
+	static async emptyGraveyard(): Promise<number> {
+		return await invoke('empty_graveyard');
+	}
+
 	static async getEntryImage(id: string): Promise<string | null> {
 		return await invoke('get_entry_image', { id });
 	}

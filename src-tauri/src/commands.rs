@@ -221,6 +221,22 @@ pub async fn get_deleted_entries(
 }
 
 #[tauri::command]
+pub async fn delete_entry_permanently(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .storage
+        .delete_entry_permanently(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn empty_graveyard(state: State<'_, AppState>) -> Result<usize, String> {
+    state.storage.empty_graveyard().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn paste_entry(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

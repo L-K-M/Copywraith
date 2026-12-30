@@ -131,6 +131,7 @@ pub fn run() {
 
             // Start periodic two-way sync loop (push unsynced + pull remote)
             start_sync_loop(app_handle.clone(), storage.clone(), sync_client.clone());
+            start_graveyard_maintenance_loop(storage.clone());
 
             // Linux/KDE: system tray, single-instance listener, and a command
             // passed on first launch (e.g. `copywraith --toggle` bound to a KDE
@@ -182,6 +183,8 @@ pub fn run() {
             commands::delete_entry,
             commands::restore_entry,
             commands::get_deleted_entries,
+            commands::delete_entry_permanently,
+            commands::empty_graveyard,
             commands::paste_entry,
             commands::paste_entry_plaintext,
             commands::get_settings,
@@ -860,6 +863,19 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     tray.build(app)?;
     Ok(())
+}
+
+/// Remove expired graveyard rows hourly while the app keeps running.
+fn start_graveyard_maintenance_loop(storage: Arc<storage::LocalStorage>) {
+    tauri::async_runtime::spawn(async move {
+        const PURGE_INTERVAL_SECS: u64 = 60 * 60;
+        loop {
+            tokio::time::sleep(Duration::from_secs(PURGE_INTERVAL_SECS)).await;
+            if let Err(error) = storage.purge_expired_graveyard_at(chrono::Utc::now()) {
+                log::warn!("Failed to purge expired graveyard entries: {}", error);
+            }
+        }
+    });
 }
 
 fn start_sync_loop(

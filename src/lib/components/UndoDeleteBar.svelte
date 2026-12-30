@@ -21,8 +21,8 @@
 </script>
 
 {#if $recentlyDeleted}
-	<div class="undo-bar" class:mobile={$isMobile} role="status">
-		<span class="undo-text">
+	<div class="undo-bar" class:mobile={$isMobile}>
+		<span class="undo-text" role="status">
 			Clip deleted:
 			<span class="undo-preview">{$recentlyDeleted.preview}</span>
 		</span>
@@ -33,7 +33,7 @@
 			<button
 				type="button"
 				class="undo-dismiss"
-				aria-label="Dismiss undo"
+				aria-label="Dismiss"
 				onclick={clearRecentlyDeleted}
 			>
 				×

@@ -217,6 +217,13 @@ export function selectEntry(id: string) {
 	selectedEntryId.set(id);
 }
 
+/** Select `id` only when it is on the currently loaded page. */
+export function selectEntryIfLoaded(id: string) {
+	if (get(entries).some((entry) => entry.id === id)) {
+		selectedEntryId.set(id);
+	}
+}
+
 export function moveSelection(delta: number) {
 	if (get(isLoading)) return;
 
@@ -312,6 +319,7 @@ export async function undoDelete() {
 		const restored = await TauriService.restoreEntry(notice.id);
 		if (restored) {
 			await loadEntries();
+			selectEntryIfLoaded(notice.id);
 			notify('success', 'Clip restored');
 		} else {
 			notify('error', 'That clip is no longer in the graveyard');
