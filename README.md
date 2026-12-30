@@ -15,6 +15,8 @@ It has three main pieces:
 - [KDE/Linux app](README.kde.md): the same desktop app on KDE Plasma (Wayland-first) with a system tray, ydotool paste, KDE global shortcuts, and autostart.
 - [Android app](README.android.md): Tauri mobile app with foreground clipboard capture, share-sheet import, and optional Shizuku listener.
 
+On Windows, Copywraith cannot send the paste keystroke to an application that runs as administrator; the clip stays on the clipboard for Ctrl+V.
+
 > [!IMPORTANT]
 > LLM Disclosure: Much of this code base was written with the help of large language models — AI coding agents working from the [`AGENTS.md`](memory/AGENTS.md) brief in this repo.
 

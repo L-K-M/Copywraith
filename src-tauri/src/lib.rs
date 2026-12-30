@@ -282,7 +282,7 @@ pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
                 // modifiers are still held.
                 if event.state == ShortcutState::Released {
                     paste::remember_frontmost_app(&app_handle);
-                    let _ = toggle_popup(&app_handle, false);
+                    let _ = toggle_popup(&app_handle, false, true);
                 }
             })
             .unwrap_or_else(|e| {
@@ -302,7 +302,7 @@ pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
                 .on_shortcut(shortcut_starred.as_str(), move |_app, _shortcut, event| {
                     if event.state == ShortcutState::Released {
                         paste::remember_frontmost_app(&app_handle);
-                        let _ = toggle_popup(&app_handle, true);
+                        let _ = toggle_popup(&app_handle, true, true);
                     }
                 })
                 .unwrap_or_else(|e| {
@@ -330,7 +330,11 @@ pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
 }
 
 #[cfg(desktop)]
-fn toggle_popup(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String> {
+fn toggle_popup(
+    app: &tauri::AppHandle,
+    starred_only: bool,
+    from_shortcut: bool,
+) -> Result<(), String> {
     // Shortcut callbacks can run on worker threads. NSWindow needs the main
     // thread, as do Linux monitor conversions: Tauri returns native monitor
     // handles, then reads their GDK properties on the caller's thread.
@@ -339,7 +343,7 @@ fn toggle_popup(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String
         let app = app.clone();
         if let Some(popup) = app.get_webview_window("popup") {
             let _ = popup.run_on_main_thread(move || {
-                let _ = toggle_popup_impl(&app, starred_only);
+                let _ = toggle_popup_impl(&app, starred_only, from_shortcut);
             });
         }
         Ok(())
@@ -347,12 +351,17 @@ fn toggle_popup(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        toggle_popup_impl(app, starred_only)
+        toggle_popup_impl(app, starred_only, from_shortcut)
     }
 }
 
 #[cfg(desktop)]
-fn toggle_popup_impl(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String> {
+fn toggle_popup_impl(
+    app: &tauri::AppHandle,
+    starred_only: bool,
+    from_shortcut: bool,
+) -> Result<(), String> {
+    let _ = from_shortcut;
     // Guard against key auto-repeat causing immediate open->close toggles.
     {
         let state = app.state::<AppState>();
@@ -410,7 +419,11 @@ fn toggle_popup_impl(app: &tauri::AppHandle, starred_only: bool) -> Result<(), S
 
         log::debug!("Toggle requested open for popup");
         #[cfg(target_os = "windows")]
-        paste::remember_frontmost_app(app);
+        if !from_shortcut {
+            // Only a shortcut knows the app to paste into. Opening from the
+            // tray or another command must not reuse an old shortcut target.
+            paste::clear_remembered_foreground(app);
+        }
         position_popup_near_cursor(&popup);
         #[cfg(target_os = "macos")]
         ensure_popup_panel_for_fullscreen_spaces(app, &popup);
@@ -788,10 +801,10 @@ fn dispatch_cli_command(app: &tauri::AppHandle, argv: &[String]) {
     for arg in argv.iter().skip(1) {
         match arg.as_str() {
             "--toggle" | "toggle" => {
-                let _ = toggle_popup(app, false);
+                let _ = toggle_popup(app, false, false);
             }
             "--starred" | "starred" => {
-                let _ = toggle_popup(app, true);
+                let _ = toggle_popup(app, true, false);
             }
             "--paste-plaintext" | "paste-plaintext" => {
                 paste::paste_most_recent_plaintext(app);
@@ -833,10 +846,10 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "tray_show" => {
-                let _ = toggle_popup(app, false);
+                let _ = toggle_popup(app, false, false);
             }
             "tray_starred" => {
-                let _ = toggle_popup(app, true);
+                let _ = toggle_popup(app, true, false);
             }
             "tray_paste_plain" => {
                 paste::paste_most_recent_plaintext(app);
