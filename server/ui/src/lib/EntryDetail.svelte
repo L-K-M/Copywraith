@@ -32,7 +32,7 @@
 	}
 </script>
 
-<MovableDialog title="Entry: {entry.id.substring(0, 12)}..." {onclose} width="600px">
+<MovableDialog title="Entry: {entry.id.substring(0, 12)}..." {onclose} width="min(600px, calc(100vw - 16px))">
 	<div class="detail-content">
 		<div class="meta">
 			<span>Type: <strong>{entry.content_type}</strong></span>
@@ -65,7 +65,7 @@
 		{:else if entry.content_type === 'image'}
 			<div class="empty-state">Loading image...</div>
 		{:else if entry.flavors?.text_plain || entry.text_content}
-			<pre class="text-content" class:sensitive-content={entry.sensitive}>{entry.flavors?.text_plain ?? entry.text_content}</pre>
+			<pre class={entry.sensitive ? 'text-content sensitive-content' : 'text-content'}>{entry.flavors?.text_plain ?? entry.text_content}</pre>
 		{:else}
 			<div class="empty-state">No displayable content</div>
 		{/if}
@@ -82,15 +82,16 @@
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
-		max-height: min(760px, calc(100dvh - 180px));
+		max-height: min(760px, calc(100dvh - 100px));
 		overflow-y: auto;
 		overflow-x: hidden;
 		padding-right: 2px;
 	}
 
 	.meta {
-		font-size: 11px;
-		color: #888;
+		font-size: 12px;
+		line-height: 1.4;
+		color: #444;
 	}
 
 	.meta span {
@@ -128,8 +129,9 @@
 
 	.empty-state {
 		text-align: center;
-		padding: 32px;
-		color: #888;
+		padding: 32px 12px;
+		font-size: 14px;
+		color: #555;
 	}
 
 	.sensitive-label {
@@ -138,7 +140,7 @@
 	}
 
 	.sensitive-content {
-		color: #888;
+		color: #555;
 	}
 
 	.actions {
