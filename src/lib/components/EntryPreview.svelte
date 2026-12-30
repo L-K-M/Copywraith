@@ -1,9 +1,17 @@
 <script lang="ts">
 	import type { ClipboardEntry } from '#lib/types.ts';
-	import { pasteEntry, pasteEntryPlaintext, toggleStar, deleteEntry } from '#lib/util/clipboardStore.ts';
+	import {
+		pasteEntry,
+		pasteEntryPlaintext,
+		toggleStar,
+		deleteEntry,
+		setEntrySensitive
+	} from '#lib/util/clipboardStore.ts';
 	import { MovableDialog, Button } from '@lkmc/system7-ui';
 	import { TauriService } from '#lib/tauri.ts';
 	import { isMobile } from '#lib/util/platform.ts';
+
+	const REVEAL_TIMEOUT_MS = 15_000;
 
 	let { entry, onclose }: { entry: ClipboardEntry; onclose: () => void } = $props();
 
@@ -16,11 +24,42 @@
 	let fullTextFailed = $state(false);
 	let imageFailed = $state(false);
 
-	let fullText = $derived(fetchedText ?? entry.full_text);
+	// Revealed payloads deliberately live only in this dialog instance. They are
+	// not written to the entry store, and are discarded on close, blur, timeout,
+	// or when the sensitivity answer changes.
+	let revealedText: string | null = $state(null);
+	let revealedImage: string | null = $state(null);
+	let revealBusy = $state(false);
+	let revealFailed = $state(false);
+	let hasRevealed = $state(false);
+	let sensitivityBusy = $state(false);
+	let revealTimer: ReturnType<typeof setTimeout> | null = null;
+	let revealRequest = 0;
+
+	let displayText = $derived(revealedText ?? fetchedText ?? entry.full_text);
+	let visibleImageData = $derived(revealedImage ?? (entry.sensitive ? null : imageData));
+	let isRevealed = $derived(revealedText !== null || revealedImage !== null);
+
+	function clearRevealTimer() {
+		if (revealTimer !== null) {
+			clearTimeout(revealTimer);
+			revealTimer = null;
+		}
+	}
+
+	function hideReveal() {
+		revealRequest += 1;
+		clearRevealTimer();
+		revealedText = null;
+		revealedImage = null;
+		revealBusy = false;
+		revealFailed = false;
+	}
 
 	$effect(() => {
 		const id = entry.id;
 		const hasImage = entry.has_image;
+		const sensitive = entry.sensitive;
 		const needsFullText = entry.full_text_truncated;
 		let disposed = false;
 
@@ -29,8 +68,10 @@
 		isLoadingFullText = false;
 		fullTextFailed = false;
 		imageFailed = false;
+		hasRevealed = false;
+		hideReveal();
 
-		if (hasImage) {
+		if (hasImage && !sensitive) {
 			TauriService.getEntryImage(id)
 				.then((data) => {
 					if (disposed) return;
@@ -67,6 +108,7 @@
 
 		return () => {
 			disposed = true;
+			clearRevealTimer();
 		};
 	});
 
@@ -92,6 +134,58 @@
 		}
 	}
 
+	async function handleReveal() {
+		if (isRevealed) {
+			hideReveal();
+			return;
+		}
+		if (revealBusy || !entry.sensitive) return;
+
+		const id = entry.id;
+		const wantsImage = entry.has_image;
+		const request = ++revealRequest;
+		revealBusy = true;
+		revealFailed = false;
+
+		try {
+			const payload = wantsImage
+				? await TauriService.revealEntryImage(id)
+				: await TauriService.revealEntryText(id);
+			if (request !== revealRequest) return;
+
+			if (payload == null) {
+				revealFailed = true;
+				return;
+			}
+			if (wantsImage) {
+				revealedImage = payload;
+			} else {
+				revealedText = payload;
+			}
+			hasRevealed = true;
+			clearRevealTimer();
+			revealTimer = setTimeout(hideReveal, REVEAL_TIMEOUT_MS);
+		} catch {
+			// Backend errors for this command are generic; never interpolate them
+			// here because clipboard text must not reach logs or notifications.
+			console.error('Sensitive entry reveal failed');
+			if (request === revealRequest) revealFailed = true;
+		} finally {
+			if (request === revealRequest) revealBusy = false;
+		}
+	}
+
+	async function handleSensitiveDecision() {
+		if (sensitivityBusy) return;
+		hideReveal();
+		sensitivityBusy = true;
+		try {
+			await setEntrySensitive(entry.id, !entry.sensitive);
+		} finally {
+			sensitivityBusy = false;
+		}
+	}
+
 	async function handlePaste() {
 		await pasteEntry(entry.id);
 		onclose();
@@ -111,6 +205,8 @@
 		onclose();
 	}
 </script>
+
+<svelte:window onblur={hideReveal} />
 
 <!-- On a phone the width is capped by the viewport; the extra width only
 	matters in landscape, where the preview switches to two columns. -->
@@ -144,18 +240,42 @@
 		</div>
 
 		<div class="content-display">
-			{#if entry.has_image && imageData}
+			<div class="sensitive-tools" role="group" aria-label="Sensitivity controls">
+				{#if entry.sensitive}
+					<Button onclick={handleReveal} disabled={revealBusy}>
+						{revealBusy ? 'Showing...' : isRevealed ? 'Hide' : 'Show'}
+					</Button>
+				{/if}
+				<Button
+					onclick={handleSensitiveDecision}
+					disabled={sensitivityBusy || (entry.sensitive && !hasRevealed)}
+					aria-describedby={entry.sensitive && !hasRevealed ? 'sensitive-decision-reason' : undefined}
+				>
+					{sensitivityBusy
+						? 'Saving...'
+						: entry.sensitive
+							? 'Not Sensitive on This Device'
+							: 'Mark as Sensitive on This Device'}
+				</Button>
+				{#if entry.sensitive && !hasRevealed}
+					<span id="sensitive-decision-reason" class="sensitive-hint">Show before choosing Not Sensitive.</span>
+				{/if}
+			</div>
+			{#if revealFailed}
+				<div class="reveal-error" role="alert">This entry could not be shown. Nothing was revealed.</div>
+			{/if}
+			{#if entry.has_image && visibleImageData}
 				<div class="image-container">
-					<img src="data:image/png;base64,{imageData}" alt="Clipboard preview" />
+					<img src="data:image/png;base64,{visibleImageData}" alt="Clipboard preview" />
 				</div>
-			{:else if entry.has_image && imageFailed}
+			{:else if entry.has_image && imageFailed && !entry.sensitive}
 				<div class="empty-content failed" role="alert">
 					This image could not be loaded. The stored file may be missing.
 				</div>
-			{:else if entry.has_image}
+			{:else if entry.has_image && !entry.sensitive}
 				<div class="empty-content">Loading image...</div>
-			{:else if fullText}
-				<pre class="text-content" class:sensitive-content={entry.sensitive}>{fullText}</pre>
+			{:else if displayText}
+				<pre class="text-content" class:sensitive-content={entry.sensitive && !isRevealed}>{displayText}</pre>
 				{#if isLoadingFullText}
 					<div class="loading-more" role="status">Loading the rest of this entry...</div>
 				{:else if fullTextFailed}
@@ -164,7 +284,7 @@
 					</div>
 				{/if}
 			{:else if entry.preview}
-				<pre class="text-content" class:sensitive-content={entry.sensitive}>{entry.preview}</pre>
+				<pre class="text-content" class:sensitive-content={entry.sensitive && !isRevealed}>{entry.preview}</pre>
 			{:else}
 				<div class="empty-content">No displayable content</div>
 			{/if}
@@ -211,6 +331,35 @@
 		min-height: 60px;
 		max-height: 240px;
 		overflow-y: auto;
+	}
+
+	.sensitive-tools {
+		--system7-control-font-size: 12px;
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		padding: 4px;
+		border-bottom: 1px solid #ddd;
+		background: #f4f4f4;
+	}
+
+	.sensitive-tools :global(.sys7-btn) {
+		min-height: 24px;
+		padding: 2px 8px 1px;
+		border-radius: 4px;
+	}
+
+	.sensitive-hint {
+		align-self: center;
+		color: #666;
+		font-size: 10px;
+	}
+
+	.reveal-error {
+		padding: 4px 6px;
+		border-bottom: 1px solid #ddd;
+		color: #a01717;
+		font-size: 10px;
 	}
 
 	.text-content {
@@ -283,12 +432,13 @@
 	 * The text box is capped so the whole dialog fits the viewport: 93px is
 	 * the backdrop margin plus the dialog frame, title bar and body padding,
 	 * 3px covers the box border and rounding (96px in landscape), and portrait
-	 * also reserves 236px for five meta rows and two button rows (332px).
+	 * also reserves 332px for five meta rows, the sensitivity controls and two
+	 * button rows (428px).
 	 * The flex column below still shrinks the box if that estimate is off.
 	 */
 	.preview-content.mobile {
 		--preview-box-max: calc(
-			100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 332px
+			100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 428px
 		);
 		display: flex;
 		flex-direction: column;
@@ -300,9 +450,31 @@
 	@supports (height: 100dvh) {
 		.preview-content.mobile {
 			--preview-box-max: calc(
-				100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 332px
+				100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 428px
 			);
 		}
+	}
+
+	.mobile .sensitive-tools {
+		--system7-control-font-size: 16px;
+		gap: 8px;
+		padding: 6px;
+	}
+
+	.mobile .sensitive-tools :global(.sys7-btn) {
+		min-height: 44px;
+		padding: 4px 10px 3px;
+	}
+
+	.mobile .sensitive-hint {
+		font-size: 16px;
+		line-height: 20px;
+	}
+
+	.mobile .reveal-error {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 6px 8px;
 	}
 
 	.mobile .meta-row {

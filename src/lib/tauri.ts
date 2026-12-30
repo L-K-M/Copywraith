@@ -73,6 +73,21 @@ export class TauriService {
 		return await invoke('get_entry_image', { id });
 	}
 
+	/** Reveal one sensitive image only for an explicit preview action. */
+	static async revealEntryImage(id: string): Promise<string | null> {
+		return await invoke('reveal_entry_image', { id });
+	}
+
+	/** Reveal one sensitive text payload only for an explicit preview action. */
+	static async revealEntryText(id: string): Promise<string | null> {
+		return await invoke('reveal_entry_text', { id });
+	}
+
+	/** Set the device-local sensitivity decision and return the updated entry projection. */
+	static async setEntrySensitive(id: string, sensitive: boolean): Promise<ClipboardEntry> {
+		return await invoke('set_entry_sensitive', { id, sensitive });
+	}
+
 	/**
 	 * Fetch one entry's complete plain text.
 	 *

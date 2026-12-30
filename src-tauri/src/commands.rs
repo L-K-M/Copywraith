@@ -155,6 +155,37 @@ pub async fn get_entry_text(
     })
 }
 
+fn revealable_plain_text(
+    entry: &copywraith_core::models::ClipboardEntry,
+) -> Result<Option<String>, &'static str> {
+    if !entry.sensitive {
+        return Err("Entry is not marked sensitive on this device");
+    }
+
+    Ok(entry
+        .best_plain_text()
+        .map(|plain| truncate_chars(&plain, ENTRY_TEXT_CHARS).unwrap_or(plain)))
+}
+
+/// Return one sensitive entry's plain text for the open preview only.
+///
+/// This command exists separately from `get_entry_text` so the normal list and
+/// preview path has no accidental way around masking. It is still only a
+/// presentation boundary: pasting always reads the stored plaintext locally.
+#[tauri::command]
+pub async fn reveal_entry_text(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let entry = state
+        .storage
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Entry not found")?;
+
+    revealable_plain_text(&entry).map_err(str::to_string)
+}
+
 #[tauri::command]
 pub async fn get_entry_image(
     state: State<'_, AppState>,
@@ -166,7 +197,7 @@ pub async fn get_entry_image(
         .map_err(|e| e.to_string())?
         .ok_or("Entry not found")?;
 
-    if entry.content_type != ContentType::Image {
+    if entry.sensitive || entry.content_type != ContentType::Image {
         return Ok(None);
     }
 
@@ -177,6 +208,58 @@ pub async fn get_entry_image(
         .map(|data| BASE64.encode(&data));
 
     Ok(image_base64)
+}
+
+/// Return a sensitive image for the open preview only.
+#[tauri::command]
+pub async fn reveal_entry_image(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let entry = state
+        .storage
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Entry not found")?;
+
+    if !entry.sensitive {
+        return Err("Entry is not marked sensitive on this device".to_string());
+    }
+    if entry.content_type != ContentType::Image {
+        return Ok(None);
+    }
+
+    Ok(entry
+        .blob_hash
+        .as_ref()
+        .and_then(|hash| state.storage.get_blob(hash).ok().flatten())
+        .map(|data| BASE64.encode(&data)))
+}
+
+/// Set the device-local sensitivity decision and return the updated projection.
+///
+/// The answer is not synchronized: the server and every other device keep their
+/// own judgement, as do older versions of Copywraith reading the same server.
+#[tauri::command]
+pub async fn set_entry_sensitive(
+    state: State<'_, AppState>,
+    id: String,
+    sensitive: bool,
+) -> Result<EntryForFrontend, String> {
+    if !state
+        .storage
+        .set_sensitive_override(&id, sensitive)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Entry not found".to_string());
+    }
+
+    let entry = state
+        .storage
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Entry not found")?;
+    Ok(project_entry(entry))
 }
 
 #[tauri::command]
@@ -1179,11 +1262,26 @@ mod tests {
         // hidden character, and stays bounded by the preview length.
         let expected = format!("sk-9{}9999", "*".repeat(LIST_PREVIEW_CHARS - 8));
         assert_eq!(projected.preview, expected);
-        let full_text = projected.full_text.expect("a mask is still shown");
-        assert_eq!(full_text, expected);
+        let full_text = projected.full_text.as_ref().expect("a mask is still shown");
+        assert_eq!(full_text, &expected);
+        assert!(!serde_json::to_string(&projected).unwrap().contains(&secret));
         // A mask is already bounded, so there is nothing more to fetch — the
         // dialog must not call get_entry_text and expect the real value.
         assert!(!projected.full_text_truncated);
+    }
+
+    #[test]
+    fn revealing_requires_the_effective_sensitive_state() {
+        let secret = "password=hunter2".to_string();
+        let mut entry = ClipboardEntry::new_text(secret.clone());
+        entry.sensitive = true;
+        assert_eq!(
+            super::revealable_plain_text(&entry).unwrap().as_deref(),
+            Some(secret.as_str())
+        );
+
+        entry.sensitive = false;
+        assert!(super::revealable_plain_text(&entry).is_err());
     }
 
     #[test]

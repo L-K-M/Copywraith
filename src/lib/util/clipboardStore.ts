@@ -257,6 +257,24 @@ export async function toggleStar(id: string) {
 	}
 }
 
+export async function setEntrySensitive(id: string, sensitive: boolean): Promise<boolean> {
+	try {
+		const updated = await TauriService.setEntrySensitive(id, sensitive);
+		entries.update((list) =>
+			list.map((entry) => (entry.id === id ? updated : entry))
+		);
+		return true;
+	} catch (e) {
+		// The backend error must not carry clipboard text; do not interpolate it here.
+		console.error('Failed to update sensitive state');
+		notify(
+			'error',
+			sensitive ? 'Failed to mark entry as sensitive' : 'Failed to mark entry as not sensitive'
+		);
+		return false;
+	}
+}
+
 export async function deleteEntry(id: string) {
 	try {
 		await TauriService.deleteEntry(id);
