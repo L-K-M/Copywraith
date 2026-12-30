@@ -48,7 +48,7 @@ pub fn run() {
         Ok(linux::SingleInstance::Forwarded) => return,
         Ok(linux::SingleInstance::Owner(listener)) => (Some(listener), None),
         Ok(linux::SingleInstance::Unresponsive(message)) => {
-            log::error!("{message}");
+            eprintln!("{message}");
             return;
         }
         Err(error) => (
