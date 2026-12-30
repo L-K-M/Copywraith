@@ -894,15 +894,14 @@ fn start_sync_loop(
                     }
                 }
                 Err(e) => {
-                    let message = sync::redact_url_credentials(&e.to_string());
-                    log::debug!("Pull sync failed: {}", message);
+                    log::debug!("Pull sync failed: {}", e);
                     let _ = app.emit(
                         "sync-endpoint-status",
                         sync::SyncEndpointStatus {
                             state: sync::SyncState::Unreachable,
                             role: None,
                             url: None,
-                            message: Some(message),
+                            message: Some(e.to_string()),
                             checked_at: Some(chrono::Utc::now().to_rfc3339()),
                         },
                     );

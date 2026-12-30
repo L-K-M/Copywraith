@@ -847,21 +847,20 @@ pub async fn sync_now(
             Ok(result)
         }
         Ok(Err(e)) => {
-            let message = sync::redact_url_credentials(&e.to_string());
             let fallback_status = configured_endpoint
                 .as_ref()
                 .map(|endpoint| {
-                    sync::SyncEndpointStatus::unreachable_endpoint(endpoint, message.clone())
+                    sync::SyncEndpointStatus::unreachable_endpoint(endpoint, e.to_string())
                 })
                 .unwrap_or_else(|| sync::SyncEndpointStatus {
                     state: sync::SyncState::Unreachable,
                     role: None,
                     url: None,
-                    message: Some(message.clone()),
+                    message: Some(e.to_string()),
                     checked_at: Some(chrono::Utc::now().to_rfc3339()),
                 });
             let _ = app.emit("sync-endpoint-status", &fallback_status);
-            Err(message)
+            Err(e.to_string())
         }
     }
 }

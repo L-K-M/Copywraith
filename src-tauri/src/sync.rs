@@ -140,80 +140,6 @@ pub struct ServerEndpoint {
     url: String,
 }
 
-impl ServerEndpoint {
-    /// The URL safe to show in status, logs and error messages.
-    fn redacted_url(&self) -> String {
-        redact_url_credentials(&self.url)
-    }
-}
-
-/// Remove `user:password@` from any URL embedded in `text`.
-///
-/// Server URLs are not supposed to contain credentials (the password has its
-/// own field), but old settings or an error string from the HTTP client can
-/// still include them. Keep the host and path so diagnostics stay useful.
-pub fn redact_url_credentials(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-
-    while let Some(marker) = rest.find("://") {
-        let split = marker + 3;
-        out.push_str(&rest[..split]);
-        rest = &rest[split..];
-
-        let authority_end = rest
-            .find(|c: char| {
-                c == '/'
-                    || c == '?'
-                    || c == '#'
-                    || c.is_whitespace()
-                    || matches!(c, ')' | ',' | ';' | '"' | '\'' | '<' | '>')
-            })
-            .unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if let Some(at) = authority.rfind('@') {
-            out.push_str(&authority[at + 1..]);
-        } else {
-            out.push_str(authority);
-        }
-        rest = &rest[authority_end..];
-    }
-
-    out.push_str(rest);
-    out
-}
-
-/// Validate one configured server URL. Empty means "not configured".
-pub fn validate_server_url(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| "Enter a full URL, e.g. http://192.168.1.5:3742".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("URL must start with http:// or https://".to_string());
-    }
-    if parsed.host_str().is_none() {
-        return Err("URL is missing a host name.".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(
-            "Server URLs cannot contain a username or password. Use the Server Password field instead."
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-pub fn validate_settings_urls(settings: &Settings) -> Result<(), String> {
-    validate_server_url(&settings.server_url_primary)
-        .map_err(|message| format!("Local server URL: {message}"))?;
-    validate_server_url(&settings.server_url_fallback)
-        .map_err(|message| format!("VPN server URL: {message}"))?;
-    Ok(())
-}
-
 impl SyncEndpointStatus {
     fn disabled() -> Self {
         Self {
@@ -229,7 +155,7 @@ impl SyncEndpointStatus {
         Self {
             state: SyncState::Unreachable,
             role: Some(endpoint.role.as_str().to_string()),
-            url: Some(endpoint.redacted_url()),
+            url: Some(endpoint.url.clone()),
             message: Some(message.into()),
             checked_at: Some(now_rfc3339()),
         }
@@ -258,7 +184,7 @@ impl SyncEndpointStatus {
         Self {
             state,
             role: Some(endpoint.role.as_str().to_string()),
-            url: Some(endpoint.redacted_url()),
+            url: Some(endpoint.url.clone()),
             message: Some(message),
             checked_at: Some(now_rfc3339()),
         }
@@ -268,7 +194,7 @@ impl SyncEndpointStatus {
         Self {
             state: SyncState::Online,
             role: Some(endpoint.role.as_str().to_string()),
-            url: Some(endpoint.redacted_url()),
+            url: Some(endpoint.url.clone()),
             message: Some("Last sync check completed successfully.".to_string()),
             checked_at: Some(now_rfc3339()),
         }
@@ -282,7 +208,7 @@ fn checking_status_for_endpoint(
     SyncEndpointStatus {
         state: SyncState::Checking,
         role: endpoint.map(|endpoint| endpoint.role.as_str().to_string()),
-        url: endpoint.map(|endpoint| endpoint.redacted_url()),
+        url: endpoint.map(|endpoint| endpoint.url.clone()),
         message: Some(message.into()),
         checked_at: Some(now_rfc3339()),
     }
@@ -705,11 +631,7 @@ impl SyncClient {
                     Ok(true) => pulled += 1,
                     Ok(false) => {}
                     Err(e) => {
-                        log::warn!(
-                            "Failed to ingest remote entry {}: {}",
-                            remote.entry.id,
-                            redact_url_credentials(&e.to_string())
-                        );
+                        log::warn!("Failed to ingest remote entry {}: {}", remote.entry.id, e);
                         had_ingest_error = true;
                     }
                 }
@@ -809,14 +731,14 @@ impl SyncClient {
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Server {} returned {} when syncing entry {}; trying fallback",
-                            endpoint.redacted_url(),
+                            endpoint.url,
                             response.status(),
                             entry_id
                         );
                     } else {
                         log::warn!(
                             "Server {} returned {} when syncing entry {}",
-                            endpoint.redacted_url(),
+                            endpoint.url,
                             response.status(),
                             entry_id
                         );
@@ -826,20 +748,19 @@ impl SyncClient {
                     // A connect failure or a request that could not even be built
                     // never reached a server.
                     connected |= !(e.is_connect() || e.is_builder());
-                    let error = redact_url_credentials(&e.to_string());
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Failed syncing entry {} via {}: {} (trying fallback)",
                             entry_id,
-                            endpoint.redacted_url(),
-                            error
+                            endpoint.url,
+                            e
                         );
                     } else {
                         log::debug!(
                             "Failed syncing entry {} via {} (will retry): {}",
                             entry_id,
-                            endpoint.redacted_url(),
-                            error
+                            endpoint.url,
+                            e
                         );
                     }
                 }
@@ -866,11 +787,7 @@ impl SyncClient {
             let mut url = match reqwest::Url::parse(&format!("{}/api/entries", endpoint.url)) {
                 Ok(url) => url,
                 Err(e) => {
-                    log::warn!(
-                        "Invalid server URL {}: {}",
-                        endpoint.redacted_url(),
-                        redact_url_credentials(&e.to_string())
-                    );
+                    log::warn!("Invalid server URL {}: {}", endpoint.url, e);
                     continue;
                 }
             };
@@ -896,19 +813,14 @@ impl SyncClient {
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(e) => {
-                    let error = redact_url_credentials(&e.to_string());
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Failed to fetch entries from {}: {} (trying fallback)",
-                            endpoint.redacted_url(),
-                            error
+                            endpoint.url,
+                            e
                         );
                     } else {
-                        log::debug!(
-                            "Failed to fetch entries from {}: {}",
-                            endpoint.redacted_url(),
-                            error
-                        );
+                        log::debug!("Failed to fetch entries from {}: {}", endpoint.url, e);
                     }
                     continue;
                 }
@@ -925,13 +837,13 @@ impl SyncClient {
                 if index + 1 < server_urls.len() {
                     log::debug!(
                         "Server {} returned {} when pulling entries; trying fallback",
-                        endpoint.redacted_url(),
+                        endpoint.url,
                         response.status()
                     );
                 } else {
                     log::warn!(
                         "Server {} returned {} when pulling entries",
-                        endpoint.redacted_url(),
+                        endpoint.url,
                         response.status()
                     );
                 }
@@ -951,8 +863,8 @@ impl SyncClient {
                 Err(e) => {
                     log::warn!(
                         "Failed to parse entries response from {}: {}",
-                        endpoint.redacted_url(),
-                        redact_url_credentials(&e.to_string())
+                        endpoint.url,
+                        e
                     );
                     first_rejection
                         .get_or_insert_with(|| (endpoint.clone(), Rejection::UnreadableResponse));
@@ -1083,20 +995,19 @@ impl SyncClient {
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(e) => {
-                    let error = redact_url_credentials(&e.to_string());
                     last_error = Some(anyhow::anyhow!(
                         "Failed to download blob for {} from {}: {}",
                         remote.entry.id,
-                        endpoint.redacted_url(),
-                        error
+                        endpoint.url,
+                        e
                     ));
 
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Failed to download blob for {} via {}: {} (trying fallback)",
                             remote.entry.id,
-                            endpoint.redacted_url(),
-                            error
+                            endpoint.url,
+                            e
                         );
                     }
                     continue;
@@ -1109,7 +1020,7 @@ impl SyncClient {
                 saw_definitive_unavailable = true;
                 last_error = Some(anyhow::anyhow!(
                     "Server {} returned {} when downloading blob for {}",
-                    endpoint.redacted_url(),
+                    endpoint.url,
                     response.status(),
                     remote.entry.id
                 ));
@@ -1117,7 +1028,7 @@ impl SyncClient {
                 if index + 1 < server_urls.len() {
                     log::debug!(
                         "Server {} returned {} for blob {}; trying fallback",
-                        endpoint.redacted_url(),
+                        endpoint.url,
                         response.status(),
                         remote.entry.id
                     );
@@ -1128,13 +1039,13 @@ impl SyncClient {
             match response.bytes().await {
                 Ok(bytes) => return Ok(Some(bytes.to_vec())),
                 Err(e) => {
-                    let error_message = redact_url_credentials(&e.to_string());
-                    last_error = Some(anyhow::anyhow!("{error_message}"));
+                    let error_message = e.to_string();
+                    last_error = Some(e.into());
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Failed reading blob bytes for {} from {}: {} (trying fallback)",
                             remote.entry.id,
-                            endpoint.redacted_url(),
+                            endpoint.url,
                             error_message
                         );
                     }
@@ -1191,6 +1102,68 @@ pub fn server_endpoints_changed(before: &Settings, after: &Settings) -> bool {
     urls(before) != urls(after)
 }
 
+/// Strip embedded `user:password@` from a server URL.
+///
+/// Such URLs have never worked with the server: reqwest turns the userinfo
+/// into a Basic Authorization header while Copywraith appends its own Bearer
+/// header, and the server reads the first one and answers 401. Removing the
+/// credentials here means no status, log line or error message can expose them.
+fn strip_url_credentials(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return raw.to_string();
+        }
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+
+    // Unparseable addresses still must not keep credentials visible. Cut the
+    // authority before the first slash, then through the last `@` in it.
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &raw[authority_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return raw.to_string();
+    };
+    format!("{}{}", &raw[..authority_start], &rest[at + 1..])
+}
+
+/// Validate one configured server URL. Empty means "not configured".
+pub fn validate_server_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Enter a full URL, e.g. http://192.168.1.5:3742".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL is missing a host name.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Server URLs cannot contain a username or password. Use the Server Password field instead."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_settings_urls(settings: &Settings) -> Result<(), String> {
+    validate_server_url(&settings.server_url_primary)
+        .map_err(|message| format!("Local server URL: {message}"))?;
+    validate_server_url(&settings.server_url_fallback)
+        .map_err(|message| format!("VPN server URL: {message}"))?;
+    Ok(())
+}
+
 fn configured_server_urls(settings: &Settings) -> Vec<ServerEndpoint> {
     let mut urls: Vec<ServerEndpoint> = Vec::new();
 
@@ -1198,7 +1171,7 @@ fn configured_server_urls(settings: &Settings) -> Vec<ServerEndpoint> {
         (&settings.server_url_primary, EndpointRole::Local),
         (&settings.server_url_fallback, EndpointRole::Vpn),
     ] {
-        let normalized = raw.trim().trim_end_matches('/');
+        let normalized = strip_url_credentials(raw.trim().trim_end_matches('/'));
         if normalized.is_empty() {
             continue;
         }
@@ -1209,7 +1182,7 @@ fn configured_server_urls(settings: &Settings) -> Vec<ServerEndpoint> {
 
         urls.push(ServerEndpoint {
             role,
-            url: normalized.to_string(),
+            url: normalized,
         });
     }
 
@@ -1922,54 +1895,56 @@ mod timeout_tests {
 }
 
 #[cfg(test)]
-mod credential_redaction_tests {
+mod server_url_tests {
     use super::*;
 
+    fn settings(primary: &str, fallback: &str) -> Settings {
+        Settings {
+            server_url_primary: primary.to_string(),
+            server_url_fallback: fallback.to_string(),
+            ..Settings::default()
+        }
+    }
+
     #[test]
-    fn redacts_userinfo_in_urls_and_error_text() {
+    fn saved_urls_are_stripped_of_credentials_before_use() {
+        let urls = configured_server_urls(&settings(
+            "http://alice:secret@192.0.2.8:3742/",
+            "https://token@copywraith.example:3742/path/",
+        ));
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].url, "http://192.0.2.8:3742");
+        assert_eq!(urls[1].url, "https://copywraith.example:3742/path");
+        assert!(!urls.iter().any(|url| url.url.contains("secret")));
+        assert!(!urls.iter().any(|url| url.url.contains("token")));
+    }
+
+    #[test]
+    fn ipv6_credentials_are_stripped_and_plain_urls_are_unchanged() {
+        let urls = configured_server_urls(&settings(
+            "http://alice:secret@[2001:db8::1]:3742/",
+            "http://192.0.2.8:3742/",
+        ));
+        assert_eq!(urls[0].url, "http://[2001:db8::1]:3742");
+        assert_eq!(urls[1].url, "http://192.0.2.8:3742");
+
+        // An unparseable URL still keeps its host/path shape without userinfo.
         assert_eq!(
-            redact_url_credentials("http://alice:secret@192.0.2.8:3742"),
+            strip_url_credentials("http://alice:secret@bad host:3742/api"),
+            "http://bad host:3742/api"
+        );
+        assert_eq!(
+            strip_url_credentials("http://alice:secret@host:3742/a@b"),
+            "http://host:3742/a@b"
+        );
+        assert_eq!(
+            strip_url_credentials("http://192.0.2.8:3742"),
             "http://192.0.2.8:3742"
         );
-        assert_eq!(
-            redact_url_credentials("https://token@example.test/path?x=1"),
-            "https://example.test/path?x=1"
-        );
-        assert_eq!(
-            redact_url_credentials(
-                "error sending request for url (http://u:p@[::1]:3742/api/entries)"
-            ),
-            "error sending request for url (http://[::1]:3742/api/entries)"
-        );
-        assert_eq!(
-            redact_url_credentials("http://192.0.2.8:3742/api/health"),
-            "http://192.0.2.8:3742/api/health"
-        );
-        assert_eq!(
-            redact_url_credentials("not a url but user:pass@host"),
-            "not a url but user:pass@host"
-        );
     }
 
     #[test]
-    fn endpoint_status_never_contains_url_credentials() {
-        let endpoint = ServerEndpoint {
-            role: EndpointRole::Local,
-            url: "http://alice:secret@192.0.2.8:3742".to_string(),
-        };
-        for status in [
-            SyncEndpointStatus::online(&endpoint),
-            SyncEndpointStatus::rejected(&endpoint, Rejection::Unauthorized),
-            SyncEndpointStatus::unreachable_endpoint(&endpoint, "none"),
-        ] {
-            assert_eq!(status.url.as_deref(), Some("http://192.0.2.8:3742"));
-        }
-        let checking = checking_status_for_endpoint(Some(&endpoint), "checking");
-        assert_eq!(checking.url.as_deref(), Some("http://192.0.2.8:3742"));
-    }
-
-    #[test]
-    fn server_urls_with_credentials_are_rejected_but_plain_urls_pass() {
+    fn server_urls_with_credentials_are_rejected_when_saving() {
         assert!(validate_server_url("http://192.0.2.8:3742").is_ok());
         assert!(validate_server_url("https://copywraith.example/path").is_ok());
         assert!(validate_server_url("").is_ok());
