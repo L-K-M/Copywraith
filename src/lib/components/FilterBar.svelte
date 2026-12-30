@@ -18,6 +18,16 @@
 		filterInput?.select();
 	}
 
+	/** Start a fresh filter with a printable key pressed outside the field. */
+	export function typeToFilter(character: string) {
+		if (!filterInput) return;
+		filterInput.focus();
+		filterInput.value = character;
+		filterText.set(character);
+		debouncedLoad();
+		filterInput.setSelectionRange(character.length, character.length);
+	}
+
 	function handleInput(e: Event) {
 		const target = e.target as HTMLInputElement;
 		filterText.set(target.value);

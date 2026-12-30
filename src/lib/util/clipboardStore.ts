@@ -170,6 +170,16 @@ export async function loadMoreEntries() {
 	}
 }
 
+/** Start a fresh popup session: clear any pending search and set starred mode. */
+export function resetSearchForPopup(starred: boolean) {
+	if (debounceTimer) {
+		clearTimeout(debounceTimer);
+		debounceTimer = null;
+	}
+	filterText.set('');
+	starredOnly.set(starred);
+}
+
 export function debouncedLoad() {
 	if (debounceTimer) clearTimeout(debounceTimer);
 	// Invalidate the visible selection and any in-flight response as soon as

@@ -39,6 +39,77 @@ export const PAGE_JUMP = 10;
 /** Number of rows reachable with Mod+1..9. */
 export const QUICK_PASTE_SLOTS = 9;
 
+export interface FocusTarget {
+	tagName?: string;
+	isContentEditable?: boolean;
+	getAttribute?: (name: string) => string | null;
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+	'checkbox',
+	'radio',
+	'button',
+	'submit',
+	'reset',
+	'file',
+	'color',
+	'range',
+	'image',
+	'hidden'
+]);
+
+const INTERACTIVE_ROLES = new Set([
+	'menuitem',
+	'menuitemcheckbox',
+	'menuitemradio',
+	'link',
+	'checkbox',
+	'radio',
+	'switch',
+	'option',
+	'tab'
+]);
+
+/** True for fields where a printable key edits text rather than acting on the list. */
+export function isTextEditingTarget(target: FocusTarget | null | undefined): boolean {
+	if (!target) return false;
+	if (target.isContentEditable) return true;
+
+	const tag = target.tagName?.toUpperCase() ?? '';
+	if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+	if (tag !== 'INPUT') return false;
+
+	const type = (target.getAttribute?.('type') ?? 'text').toLowerCase();
+	return !NON_TEXT_INPUT_TYPES.has(type);
+}
+
+/**
+ * True for controls that own Enter/Space activation or arrow keys. The history
+ * row (`tr role="button"`) is deliberately not included: it handles Enter and
+ * Space itself, while arrows and global shortcuts still act on the list.
+ */
+export function isInteractiveControl(target: FocusTarget | null | undefined): boolean {
+	if (!target) return false;
+	if (isTextEditingTarget(target)) return true;
+
+	const tag = target.tagName?.toUpperCase() ?? '';
+	if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY' || tag === 'OPTION') {
+		return true;
+	}
+
+	const role = target.getAttribute?.('role')?.toLowerCase() ?? '';
+	return INTERACTIVE_ROLES.has(role);
+}
+
+/** A printable key with no command modifiers that can start the filter field. */
+export function isTypeToFilterKey(event: ShortcutKey): boolean {
+	if (event.metaKey || event.ctrlKey || event.altKey) return false;
+	if (event.key.length !== 1) return false;
+	if (event.key === ' ' || event.key === '\u00a0') return false;
+	// '?' opens the shortcut reference; type it in the field itself if needed.
+	return event.key !== '?';
+}
+
 export function isModKey(key: string, platform: string): boolean {
 	return platform === 'macos' ? key === 'Meta' : key === 'Control';
 }

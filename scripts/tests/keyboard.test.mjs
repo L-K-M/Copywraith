@@ -8,7 +8,13 @@ const keyboard = { exports: {} };
 new Function('module', 'exports', ts.transpileModule(source, {
 	compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText)(keyboard, keyboard.exports);
-const { resolveShortcut, isModKey } = keyboard.exports;
+const {
+	resolveShortcut,
+	isModKey,
+	isInteractiveControl,
+	isTextEditingTarget,
+	isTypeToFilterKey
+} = keyboard.exports;
 
 const key = (overrides) => ({ key: '', metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...overrides });
 const inFilter = { platform: 'macos', inTextField: true, filterEmpty: true };
@@ -85,4 +91,41 @@ test('the quick-paste modifier is Meta on macOS and Control elsewhere', () => {
 	assert.equal(isModKey('Control', 'macos'), false);
 	assert.equal(isModKey('Control', 'linux'), true);
 	assert.equal(isModKey('Meta', 'windows'), false);
+});
+
+const fakeTarget = (tagName, attrs = {}) => ({
+	tagName,
+	getAttribute: (name) => attrs[name.toLowerCase()] ?? null
+});
+
+test('text fields and controls are told apart from list shortcuts', () => {
+	assert.equal(isTextEditingTarget(fakeTarget('INPUT', { type: 'text' })), true);
+	assert.equal(isTextEditingTarget(fakeTarget('INPUT')), true);
+	assert.equal(isTextEditingTarget(fakeTarget('TEXTAREA')), true);
+	assert.equal(isTextEditingTarget(fakeTarget('INPUT', { type: 'checkbox' })), false);
+	assert.equal(isTextEditingTarget({ tagName: 'DIV', isContentEditable: true }), true);
+
+	assert.equal(isInteractiveControl(fakeTarget('BUTTON')), true);
+	assert.equal(isInteractiveControl(fakeTarget('A')), true);
+	assert.equal(isInteractiveControl(fakeTarget('INPUT', { type: 'checkbox' })), true);
+	assert.equal(isInteractiveControl(fakeTarget('DIV', { role: 'menuitem' })), true);
+	assert.equal(isInteractiveControl(fakeTarget('BUTTON', { role: 'menuitem' })), true);
+	// The history row uses role=button but handles its own keys; arrows and
+	// global shortcuts still act on the list while it has focus.
+	assert.equal(isInteractiveControl(fakeTarget('TR', { role: 'button' })), false);
+	assert.equal(isInteractiveControl(fakeTarget('BODY')), false);
+	assert.equal(isInteractiveControl(null), false);
+});
+
+test('printable keys can start type-to-filter without modifiers', () => {
+	assert.equal(isTypeToFilterKey(key({ key: 'f' })), true);
+	assert.equal(isTypeToFilterKey(key({ key: 'F', shiftKey: true })), true);
+	assert.equal(isTypeToFilterKey(key({ key: '7', shiftKey: true })), true);
+	assert.equal(isTypeToFilterKey(key({ key: ' ' })), false);
+	assert.equal(isTypeToFilterKey(key({ key: 'Enter' })), false);
+	assert.equal(isTypeToFilterKey(key({ key: 'ArrowDown' })), false);
+	assert.equal(isTypeToFilterKey(key({ key: 'f', metaKey: true })), false);
+	assert.equal(isTypeToFilterKey(key({ key: 'f', ctrlKey: true })), false);
+	assert.equal(isTypeToFilterKey(key({ key: 'f', altKey: true })), false);
+	assert.equal(isTypeToFilterKey(key({ key: '?' })), false);
 });
