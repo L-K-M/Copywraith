@@ -664,23 +664,62 @@ fn text_flavors_over_image(
     })
 }
 
-/// Whether copied text is the real content rather than a caption or URL that
-/// accompanies an image copy. A browser's "Copy Image" publishes markup that
-/// only wraps an `<img>`; anything with visible text wins over the picture.
+/// Whether copied text is the real content rather than a label that
+/// accompanies an image copy. Text wins unless the HTML only wraps an `<img>`,
+/// or the plain flavour is only a picture address and no HTML has visible text.
+/// WebKit publishes an image copy's URL as the string type with no HTML text;
+/// Chromium and other apps put the URL in image-only markup.
 fn text_outweighs_image(plain: Option<&str>, html: Option<&str>) -> bool {
-    let Some(plain) = plain.filter(|text| !text.trim().is_empty()) else {
+    let Some(plain) = plain.filter(|text| !is_blank_text_decision(text)) else {
         return false;
     };
-    let _ = plain;
-    !html.is_some_and(html_is_only_image)
+    let html_text = html.map(copywraith_core::content::strip_html);
+    let html_has_text = html_text
+        .as_deref()
+        .is_some_and(|text| !is_blank_text_decision(text));
+    if !html_has_text && (html.is_some_and(contains_img_tag) || is_single_picture_address(plain)) {
+        return false;
+    }
+    true
 }
 
-fn html_is_only_image(html: &str) -> bool {
-    let has_image_tag = html
-        .as_bytes()
+/// Characters that carry no readable text beside a picture: whitespace,
+/// zero-width and bidi formatting characters, soft hyphens, and the object
+/// replacement character a rich-text editor writes for an embedded picture.
+fn is_blank_text_decision(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{180B}'..='\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFFC}'
+            )
+    })
+}
+
+fn contains_img_tag(html: &str) -> bool {
+    html.as_bytes()
         .windows(4)
-        .any(|window| window.eq_ignore_ascii_case(b"<img"));
-    has_image_tag && copywraith_core::content::strip_html(html).is_empty()
+        .any(|window| window.eq_ignore_ascii_case(b"<img"))
+}
+
+fn is_single_picture_address(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    ["http:", "https:", "file:", "data:", "blob:"]
+        .iter()
+        .any(|scheme| {
+            trimmed
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })
 }
 
 // Attempt every text representation; the caller reports errors only if none work.
@@ -911,7 +950,8 @@ mod read_tests {
     #[test]
     fn image_copies_keep_the_picture_over_accompanying_text() {
         // A browser's Copy Image can publish an image with an image-only HTML
-        // wrapper and a URL as plain text. Screenshots have no text at all.
+        // wrapper and a URL as plain text (WebKit writes the address as the
+        // string type, with no HTML text). Screenshots have no text at all.
         assert!(!text_outweighs_image(None, None));
         assert!(!text_outweighs_image(Some("  \n "), Some("<p>x</p>")));
         assert!(!text_outweighs_image(Some(""), None));
@@ -926,5 +966,54 @@ mod read_tests {
                 "{html}"
             );
         }
+        // A lone picture address without HTML text must not turn an image
+        // copy into a link.
+        for address in [
+            "https://example.test/cat.png",
+            "HTTP://example.test/cat.png",
+            "file:///Users/me/Desktop/cat.png",
+            "data:image/png;base64,AAAA",
+            "blob:https://example.test/1234",
+            "  https://example.test/cat.png\n",
+        ] {
+            assert!(!text_outweighs_image(Some(address), None), "{address:?}");
+            assert!(
+                !text_outweighs_image(Some(address), Some("<p> </p>")),
+                "{address:?}"
+            );
+        }
+        // Sentences containing an address, or HTML with its own visible text,
+        // are still copied text.
+        assert!(text_outweighs_image(
+            Some("See https://example.test/cat.png for the original"),
+            None
+        ));
+        assert!(text_outweighs_image(
+            Some("https://example.test/cat.png"),
+            Some("<p>A cat on a mat</p>")
+        ));
+        assert!(text_outweighs_image(
+            Some("https://example.test/cat.png"),
+            Some("<img src=\"cat.png\"><p>A cat on a mat</p>")
+        ));
+    }
+
+    #[test]
+    fn object_placeholders_and_zero_width_characters_are_blank_text() {
+        for blank in [
+            "\u{FFFC}",
+            " \u{FFFC}\u{200B}\n",
+            "\u{200C}\u{200D}\u{FEFF}\u{00AD}",
+            "\u{202E}\u{2060} \t",
+        ] {
+            assert!(
+                !text_outweighs_image(Some(blank), Some("<p>\u{FFFC}</p>")),
+                "{blank:?}"
+            );
+        }
+        assert!(text_outweighs_image(
+            Some("\u{FFFC} caption"),
+            Some("<p>\u{FFFC} caption</p>")
+        ));
     }
 }
