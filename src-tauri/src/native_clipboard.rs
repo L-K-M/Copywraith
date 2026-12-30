@@ -210,22 +210,7 @@ impl NativeClipboard {
         flavors: &ClipboardFlavors,
         sensitivity: ClipboardSensitivity,
     ) -> Result<()> {
-        let plain = flavors
-            .text_plain
-            .clone()
-            .or_else(|| {
-                flavors
-                    .text_html
-                    .as_ref()
-                    .map(|s| copywraith_core::content::strip_html(s))
-            })
-            .or_else(|| {
-                flavors
-                    .text_rtf
-                    .as_ref()
-                    .map(|s| copywraith_core::content::strip_rtf(s))
-            })
-            .and_then(nonempty);
+        let plain = plain_flavor_for_write(flavors);
         let mut contents = Vec::new();
         if let Some(text) = plain {
             contents.push(ClipboardContent::Text(text));
@@ -481,6 +466,33 @@ fn owner_matches(current: &[u8], expected: &[u8]) -> bool {
 
 fn nonempty(text: String) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// Plain-text flavour to publish with a rich write.
+///
+/// Each candidate is checked for blankness before falling through, so an
+/// entry whose stored `text_plain` is whitespace-only still publishes the text
+/// derived from its HTML or RTF flavour. Non-blank plain text keeps its exact
+/// whitespace, because plain-text paste must not trim copied code.
+fn plain_flavor_for_write(flavors: &ClipboardFlavors) -> Option<String> {
+    flavors
+        .text_plain
+        .clone()
+        .and_then(nonempty)
+        .or_else(|| {
+            flavors
+                .text_html
+                .as_deref()
+                .map(copywraith_core::content::strip_html)
+                .and_then(nonempty)
+        })
+        .or_else(|| {
+            flavors
+                .text_rtf
+                .as_deref()
+                .map(copywraith_core::content::strip_rtf)
+                .and_then(nonempty)
+        })
 }
 
 /// Windows and X11/Wayland password managers read this marker's presence.
@@ -968,6 +980,50 @@ mod read_tests {
                 (!matches!(failed_format, ContentFormat::Rtf)).then_some("usable")
             );
         }
+    }
+
+    #[test]
+    fn blank_plain_flavor_falls_back_to_the_rich_flavors_for_paste() {
+        let blank_plain = ClipboardFlavors {
+            text_plain: Some("  \n\t ".into()),
+            text_html: Some("<p>rich <b>text</b></p>".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_flavor_for_write(&blank_plain).as_deref(),
+            Some("rich text")
+        );
+
+        let whitespace_rtf = ClipboardFlavors {
+            text_plain: Some("   ".into()),
+            text_rtf: Some("{\\rtf1 fallback text}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_flavor_for_write(&whitespace_rtf).as_deref(),
+            Some("fallback text")
+        );
+
+        let empty_rich = ClipboardFlavors {
+            text_plain: Some("".into()),
+            text_html: Some("<p> </p>".into()),
+            ..Default::default()
+        };
+        assert_eq!(plain_flavor_for_write(&empty_rich), None);
+    }
+
+    #[test]
+    fn real_plain_flavor_keeps_its_whitespace_when_html_is_present() {
+        let code = ClipboardFlavors {
+            text_plain: Some("    indented();\n".into()),
+            text_html: Some("<pre><b>different</b></pre>".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_flavor_for_write(&code).as_deref(),
+            Some("    indented();\n")
+        );
+        assert_eq!(plain_flavor_for_write(&ClipboardFlavors::default()), None);
     }
 
     #[test]
