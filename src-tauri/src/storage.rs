@@ -679,18 +679,35 @@ impl LocalStorage {
         })?;
         let dir = self.paste_files_dir.join(blob_hash);
         let path = dir.join(file_name);
-        if std::fs::metadata(&path)
-            .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-        {
+        if std::fs::read(&path).is_ok_and(|old| old == bytes) {
+            // A copy used again is kept fresh, so startup cleanup does not
+            // remove a file that was pasted just now.
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
             return Ok(path);
         }
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(&path, &bytes)?;
+        let temporary = dir.join(format!(".paste-{}.tmp", ulid::Ulid::generate()));
+        std::fs::write(&temporary, &bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        }
+        // Write the complete file beside the destination and rename it over
+        // the old copy, so a program still reading the old file never sees a
+        // half-written one. Windows cannot rename over an existing file.
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
         }
         Ok(path)
     }
@@ -1382,13 +1399,32 @@ mod tests {
         assert!(pasted.starts_with(dir.path().join("paste-files").join(&hash)));
         assert_eq!(std::fs::read(&pasted).unwrap(), bytes);
 
-        // Same file and right size: the existing copy is reused, not rewritten.
+        // A changed copy of the same size is replaced by the original bytes.
         std::fs::write(&pasted, b"changed same size").unwrap();
         assert_eq!(
             storage.materialize_paste_file(&hash, "report.pdf").unwrap(),
             pasted
         );
-        assert_eq!(std::fs::read(&pasted).unwrap(), b"changed same size");
+        assert_eq!(std::fs::read(&pasted).unwrap(), bytes);
+
+        // Using a day-old copy again refreshes it, so the next start keeps it.
+        let almost_old = std::time::SystemTime::now() - std::time::Duration::from_secs(23 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pasted)
+            .unwrap()
+            .set_modified(almost_old)
+            .unwrap();
+        assert_eq!(
+            storage.materialize_paste_file(&hash, "report.pdf").unwrap(),
+            pasted
+        );
+        assert!(std::fs::metadata(&pasted)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .is_ok_and(|age| age < std::time::Duration::from_secs(60)));
 
         // Make the copy stale, then reopen: startup removes it.
         let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
