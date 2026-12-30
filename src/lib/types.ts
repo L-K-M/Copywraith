@@ -27,6 +27,19 @@ export interface Settings {
 	shizuku_clipboard_enabled: boolean;
 }
 
+export interface HistoryExportResult {
+	path: string;
+	entries: number;
+	blobs: number;
+	bytes: number;
+}
+
+export interface HistoryImportResult {
+	imported: number;
+	skipped: number;
+	blobs: number;
+}
+
 /** One command a user can bind by hand when the app cannot bind it itself. */
 export interface ShortcutCommand {
 	label: string;

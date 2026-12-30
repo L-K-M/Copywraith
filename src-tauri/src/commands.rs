@@ -1,10 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
-#[cfg(target_os = "android")]
-use tauri::Manager;
-
-use crate::models::{EntryForFrontend, Settings};
+use crate::models::{EntryForFrontend, HistoryExportResult, HistoryImportResult, Settings};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -990,6 +987,75 @@ pub async fn get_platform() -> String {
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
     Ok(state.storage.get_settings())
+}
+
+#[tauri::command]
+pub async fn export_history(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    include_sensitive: bool,
+) -> Result<HistoryExportResult, String> {
+    use std::io::Write;
+
+    let bundle = state
+        .storage
+        .export_history_bundle(include_sensitive)
+        .map_err(|e| e.to_string())?;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let exports_dir = data_dir.join("exports");
+    std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exports_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let path = exports_dir.join(format!(
+        "copywraith-history-{}-{}.json",
+        stamp,
+        ulid::Ulid::generate()
+    ));
+    let temp_path = path.with_extension("json.tmp");
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(bundle.json.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp_path, &path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("Could not write the export file: {}", error));
+    }
+
+    Ok(HistoryExportResult {
+        path: path.to_string_lossy().into_owned(),
+        entries: bundle.entries,
+        blobs: bundle.blobs,
+        bytes: bundle.bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn import_history(
+    state: State<'_, AppState>,
+    json: String,
+) -> Result<HistoryImportResult, String> {
+    let result = state
+        .storage
+        .import_history_bundle(&json)
+        .map_err(|e| e.to_string())?;
+    if result.imported > 0 {
+        state.sync_client.request_sync();
+    }
+    Ok(result)
 }
 
 #[tauri::command]

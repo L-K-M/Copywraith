@@ -184,6 +184,8 @@ pub fn run() {
             commands::paste_entry_plaintext,
             commands::get_settings,
             commands::update_settings,
+            commands::export_history,
+            commands::import_history,
             commands::reregister_shortcuts,
             commands::get_shortcut_status,
             commands::capture_clipboard,

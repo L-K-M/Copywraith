@@ -1,5 +1,11 @@
 import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/core';
-import type { ClipboardEntry, Settings, ShortcutStatus } from './types';
+import type {
+	ClipboardEntry,
+	HistoryExportResult,
+	HistoryImportResult,
+	Settings,
+	ShortcutStatus
+} from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
 
@@ -98,6 +104,14 @@ export class TauriService {
 
 	static async updateSettings(settings: Settings): Promise<void> {
 		await invoke('update_settings', { settings });
+	}
+
+	static async exportHistory(includeSensitive = false): Promise<HistoryExportResult> {
+		return await invoke('export_history', { includeSensitive });
+	}
+
+	static async importHistory(json: string): Promise<HistoryImportResult> {
+		return await invoke('import_history', { json });
 	}
 
 	static async reregisterShortcuts(): Promise<void> {

@@ -21,6 +21,23 @@ pub struct EntryForFrontend {
     pub source_app: Option<String>,
 }
 
+/// Where a local history export was written and what it holds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryExportResult {
+    pub path: String,
+    pub entries: u32,
+    pub blobs: u32,
+    pub bytes: u64,
+}
+
+/// How many clips an import added and how many were already present.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryImportResult {
+    pub imported: u32,
+    pub skipped: u32,
+    pub blobs: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Settings {

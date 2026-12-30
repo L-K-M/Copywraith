@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, MovableDialog } from '@lkmc/system7-ui';
+	import { Button, Checkbox, MovableDialog } from '@lkmc/system7-ui';
 	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
 	import { TauriService } from '#lib/tauri.ts';
 	import { isMobile } from '#lib/util/platform.ts';
@@ -7,6 +7,7 @@
 	import { onMount } from 'svelte';
 	import type { ShortcutStatus } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
+	import { loadEntries } from '#lib/util/clipboardStore.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -30,6 +31,12 @@
 	// not the usual in-process grab (i.e. on a Wayland session).
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
 	let showLicenses = $state(false);
+	let exportBusy = $state(false);
+	let importBusy = $state(false);
+	let includeSensitive = $state(false);
+	let backupMessage = $state('');
+	let backupError = $state('');
+	let importInput = $state<HTMLInputElement | undefined>();
 
 	onMount(() => {
 		void loadSettings();
@@ -189,6 +196,60 @@
 			notify('success', 'Sync cursor reset. Re-scanning server entries.');
 		} catch (e) {
 			notify('error', `Failed to reset sync cursor: ${e}`);
+		}
+	}
+
+	function formatBytes(bytes: number): string {
+		if (bytes < 1024) return `${bytes} B`;
+		const units = ['KB', 'MB', 'GB'];
+		let value = bytes;
+		let index = -1;
+		do {
+			value /= 1024;
+			index += 1;
+		} while (value >= 1024 && index < units.length - 1);
+		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+	}
+
+	async function handleExportHistory() {
+		if (exportBusy || importBusy) return;
+		exportBusy = true;
+		backupError = '';
+		backupMessage = '';
+		try {
+			const result = await TauriService.exportHistory(includeSensitive);
+			backupMessage = `Exported ${result.entries} clip${result.entries === 1 ? '' : 's'} and ${result.blobs} blob${result.blobs === 1 ? '' : 's'} (${formatBytes(result.bytes)}) to ${result.path}${includeSensitive ? '' : ' Sensitive clips were left out.'}`;
+		} catch (e) {
+			console.error('Failed to export history:', e);
+			backupError = `History export failed: ${e}`;
+		} finally {
+			exportBusy = false;
+		}
+	}
+
+	function triggerImport() {
+		if (exportBusy || importBusy) return;
+		importInput?.click();
+	}
+
+	async function handleImportHistoryFile(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file || exportBusy || importBusy) return;
+		importBusy = true;
+		backupError = '';
+		backupMessage = '';
+		try {
+			const text = await file.text();
+			const result = await TauriService.importHistory(text);
+			await loadEntries();
+			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${result.blobs} blob${result.blobs === 1 ? '' : 's'} verified).`;
+		} catch (e) {
+			console.error('Failed to import history:', e);
+			backupError = `History import failed: ${e}`;
+		} finally {
+			importBusy = false;
 		}
 	}
 
@@ -384,6 +445,40 @@
 		{/if}
 
 		<div class="section-divider"></div>
+		<div class="section-label">Backup</div>
+		<div class="field-hint backup-hint">
+			Exports are readable plain text and hold your full history: passwords and tokens are
+			included if you tick the box. Keep the file private; it is saved with owner-only
+			permissions. Import applies only to this device; existing clips are skipped.
+		</div>
+		<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
+			Include sensitive clips
+		</Checkbox>
+		<div class="settings-actions inline-actions">
+			<Button onclick={handleExportHistory} disabled={exportBusy || importBusy}>
+				{exportBusy ? 'Exporting...' : 'Export History'}
+			</Button>
+			<Button onclick={triggerImport} disabled={exportBusy || importBusy}>
+				{importBusy ? 'Importing...' : 'Import History'}
+			</Button>
+			<input
+				bind:this={importInput}
+				class="file-input"
+				type="file"
+				accept="application/json,.json"
+				onchange={handleImportHistoryFile}
+				tabindex="-1"
+				aria-hidden="true"
+			/>
+		</div>
+		{#if backupError}
+			<div class="field-error" role="alert">{backupError}</div>
+		{/if}
+		{#if backupMessage}
+			<div class="backup-status" role="status">{backupMessage}</div>
+		{/if}
+
+		<div class="section-divider"></div>
 		<div class="section-label">About</div>
 		<div class="field-hint">
 			Copywraith's own code is public domain (Unlicense). Bundled third-party components keep
@@ -461,6 +556,34 @@
 		font-size: 10px;
 		color: #888;
 		line-height: 1.3;
+	}
+
+	.backup-hint {
+		color: #8a2b00;
+	}
+
+	.file-input {
+		display: none;
+	}
+
+	.backup-status {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.4;
+		color: #333;
+		overflow-wrap: anywhere;
+	}
+
+	.mobile .backup-status {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 8px;
+	}
+
+	.mobile :global(.sys7-checkbox) {
+		min-height: 44px;
 	}
 
 	.shortcut-status {
