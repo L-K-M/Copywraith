@@ -100,6 +100,25 @@ fn ensure_entries_column(
     Ok(())
 }
 
+/// Add `star_changed`: set while a star set or removed here has not reached the
+/// server. In a database without it, a queued row with a star has one to send.
+/// A queued row without a star looks the same whether the star was removed or
+/// never set, so it sends none: a removed star that comes back can be seen and
+/// removed again, but one lost on every device goes unnoticed.
+fn ensure_star_changed_column(conn: &Connection) -> anyhow::Result<()> {
+    if has_entries_column(conn, "star_changed") {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE entries ADD COLUMN star_changed INTEGER DEFAULT 0;
+         UPDATE entries SET star_changed = 1 WHERE synced = 0 AND starred = 1;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn backfill_flavor_columns(conn: &Connection) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE entries
@@ -196,6 +215,7 @@ impl LocalStorage {
                 starred INTEGER DEFAULT 0,
                 sensitive INTEGER DEFAULT 0,
                 synced INTEGER DEFAULT 0,
+                star_changed INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -219,6 +239,7 @@ impl LocalStorage {
         ensure_entries_column(&conn, "text_html", "TEXT")?;
         ensure_entries_column(&conn, "text_rtf", "TEXT")?;
         ensure_entries_column(&conn, "search_text", "TEXT")?;
+        ensure_star_changed_column(&conn)?;
 
         backfill_flavor_columns(&conn)?;
 
@@ -505,10 +526,25 @@ impl LocalStorage {
         let new_value = if current == 0 { 1 } else { 0 };
         let now = Utc::now();
         db.execute(
-            "UPDATE entries SET starred = ?1, synced = 0, updated_at = ?2 WHERE id = ?3",
+            "UPDATE entries SET starred = ?1, star_changed = 1, synced = 0, updated_at = ?2 WHERE id = ?3",
             params![new_value, now.to_rfc3339(), id],
         )?;
         Ok(new_value == 1)
+    }
+
+    /// The star to send along with an entry: `None` unless it was set or removed
+    /// here since the last push. The server keeps its own star then, which
+    /// another device may have set.
+    pub fn star_to_push(&self, id: &str) -> anyhow::Result<Option<bool>> {
+        let db = self.db.lock().unwrap();
+        let starred = db
+            .query_row(
+                "SELECT starred FROM entries WHERE id = ?1 AND star_changed = 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(starred)
     }
 
     pub fn apply_remote_star_state_by_content_hash(
@@ -663,7 +699,10 @@ impl LocalStorage {
             return Ok(false);
         }
 
-        tx.execute("UPDATE entries SET synced = 1 WHERE id = ?1", params![id])?;
+        tx.execute(
+            "UPDATE entries SET synced = 1, star_changed = 0 WHERE id = ?1",
+            params![id],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -889,6 +928,41 @@ mod tests {
             .mark_synced_if_unchanged(&entry.id, latest.updated_at)
             .unwrap());
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stars_queued_before_the_upgrade_are_still_pushed() {
+        let (dir, storage) = temp_storage();
+        let copy = |text: &str| {
+            let flavors = text_flavors(text);
+            let hash = flavors.payload_hash(ContentType::Text, None);
+            storage
+                .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+                .unwrap()
+        };
+        let [recopied, starred, synced] =
+            ["recopied", "starred", "synced"].map(|text| copy(text).unwrap().id);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        copy("recopied");
+        for id in [&starred, &synced] {
+            storage.toggle_star(id).unwrap();
+        }
+        let pushed = storage.get_entry(&synced).unwrap().unwrap().updated_at;
+        assert!(storage.mark_synced_if_unchanged(&synced, pushed).unwrap());
+        // The database as an older version left it.
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE entries DROP COLUMN star_changed;")
+            .unwrap();
+        drop(storage);
+
+        let upgraded = LocalStorage::new(dir.path()).unwrap();
+
+        assert_eq!(upgraded.star_to_push(&recopied).unwrap(), None);
+        assert_eq!(upgraded.star_to_push(&starred).unwrap(), Some(true));
+        assert_eq!(upgraded.star_to_push(&synced).unwrap(), None);
     }
 
     #[test]

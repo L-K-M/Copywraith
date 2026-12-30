@@ -478,6 +478,14 @@ impl SyncClient {
             None
         };
 
+        let starred = match storage.star_to_push(&entry.id) {
+            Ok(starred) => starred,
+            Err(e) => {
+                log::error!("Failed to read the star of entry {}: {}", entry.id, e);
+                return PushOutcome::Failed;
+            }
+        };
+
         let req = CreateEntryRequest {
             content_type: entry.content_type,
             text_content: flavors.to_legacy_text_content(entry.content_type),
@@ -488,7 +496,7 @@ impl SyncClient {
             },
             blob_base64,
             source_app: entry.source_app.clone(),
-            starred: Some(entry.starred),
+            starred,
             content_hash,
         };
 
@@ -1137,11 +1145,18 @@ mod test_support {
     /// Read one request, head and body, and return its head. Stops early if
     /// the client closes the connection.
     pub(super) async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        read_request_parts(socket).await.0
+    }
+
+    /// Like `read_request`, but returns the head and the body.
+    pub(super) async fn read_request_parts(socket: &mut tokio::net::TcpStream) -> (String, String) {
         let mut data = Vec::new();
         let mut buffer = [0u8; 8192];
         loop {
             let read = match socket.read(&mut buffer).await {
-                Ok(0) | Err(_) => return String::from_utf8_lossy(&data).into_owned(),
+                Ok(0) | Err(_) => {
+                    return (String::from_utf8_lossy(&data).into_owned(), String::new());
+                }
                 Ok(read) => read,
             };
             data.extend_from_slice(&buffer[..read]);
@@ -1155,8 +1170,10 @@ mod test_support {
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
                 .unwrap_or(0);
-            if data.len() >= head_end + 4 + body_len {
-                return head;
+            let body_start = head_end + 4;
+            if data.len() >= body_start + body_len {
+                let body = &data[body_start..body_start + body_len];
+                return (head, String::from_utf8_lossy(body).into_owned());
             }
         }
     }
@@ -1243,7 +1260,9 @@ mod compression_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{json_response, read_request, storage_with_servers};
+    use super::test_support::{
+        json_response, read_request, read_request_parts, storage_with_servers,
+    };
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1354,6 +1373,61 @@ mod tests {
         assert_eq!(refusing_requests.load(Ordering::SeqCst), 1);
         // Pausing leaves the whole queue for the next successful sync.
         assert_eq!(storage.get_unsynced_entries().unwrap().len(), 3);
+    }
+
+    /// A server that accepts every entry and keeps what was sent.
+    async fn recording_server() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let received = bodies.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (_, body) = read_request_parts(&mut socket).await;
+                received
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body).unwrap());
+                let response = json_response("201 Created", "{}");
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (url, bodies)
+    }
+
+    #[tokio::test]
+    async fn only_a_star_changed_here_is_sent() {
+        let (url, bodies) = recording_server().await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        let client = SyncClient::new(&storage);
+        let last_star = || {
+            bodies
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("starred")
+                .cloned()
+        };
+
+        // Another device may have starred the same text already. A fresh copy
+        // has nothing to say about that.
+        queue_text(&storage, "meeting notes");
+        let id = storage.get_unsynced_entries().unwrap()[0].id.clone();
+        client.sync_unsynced_entries(&storage).await;
+        assert_eq!(last_star(), None);
+
+        for starred in [true, false] {
+            assert_eq!(storage.toggle_star(&id).unwrap(), starred);
+            client.sync_unsynced_entries(&storage).await;
+            assert_eq!(last_star(), Some(starred.into()));
+        }
+
+        assert_eq!(bodies.lock().unwrap().len(), 3);
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
     }
 
     #[test]
