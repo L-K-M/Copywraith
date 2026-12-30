@@ -159,18 +159,16 @@ pub fn tray_icon_dir() -> Option<PathBuf> {
 // app: bind a shortcut to `copywraith --toggle` and the second launch forwards
 // `--toggle` to the instance already in the tray.
 
-fn single_instance_socket_path() -> Option<PathBuf> {
+fn single_instance_socket_path() -> std::io::Result<PathBuf> {
     let uid = current_uid();
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
 
     match runtime {
-        Some(dir) => Some(socket_path(dir, flatpak_id().as_deref(), uid)),
+        Some(dir) => Ok(socket_path(dir, flatpak_id().as_deref(), uid)),
         None => private_socket_dir(&std::env::temp_dir(), uid)
-            .map(|dir| dir.join(format!("copywraith-{uid}.sock")))
-            .map_err(|e| log::warn!("Single-instance socket directory unavailable: {e}"))
-            .ok(),
+            .map(|dir| dir.join(format!("copywraith-{uid}.sock"))),
     }
 }
 
@@ -243,31 +241,95 @@ fn current_uid() -> u32 {
     unsafe { getuid() }
 }
 
-/// If another instance is already running, forward our argv to it and return
-/// `true` (the caller should exit). Returns `false` if we are the first instance.
-pub fn forward_to_running_instance() -> bool {
-    let uid = current_uid();
-    let Some(path) = single_instance_socket_path() else {
-        return false;
-    };
+/// A bound single-instance socket owned by this process until shutdown.
+pub struct SingleInstanceListener {
+    listener: UnixListener,
+    path: PathBuf,
+    /// Held for the life of the process; the kernel releases it however the
+    /// process ends, so a crash never leaves a lock behind.
+    _lock: std::fs::File,
+}
 
-    let connected = owned_socket(&path, uid)
-        .then(|| UnixStream::connect(&path))
-        .and_then(Result::ok);
-    if let Some(mut stream) = connected {
-        // Send the full argv (including argv[0]); the receiver's dispatcher
-        // skips the program name, matching the first-launch path.
-        let argv: Vec<String> = std::env::args().collect();
-        let payload = argv.join("\n");
-        let _ = stream.write_all(payload.as_bytes());
-        let _ = stream.flush();
-        return true;
+/// Outcome of trying to become (or reach) the running instance.
+pub enum SingleInstance {
+    Owner(SingleInstanceListener),
+    /// Another instance accepted our argv; this process should exit.
+    Forwarded,
+    /// Another process holds the lock but did not accept a connection within
+    /// the wait; do not start a second full app over it.
+    Unresponsive(String),
+}
+
+const SINGLE_INSTANCE_LOCK_ATTEMPTS: usize = 200;
+
+const SINGLE_INSTANCE_LOCK_WAIT: Duration = Duration::from_millis(5);
+
+/// Bind the single-instance socket before the app starts, or forward argv to
+/// the instance that owns it.
+///
+/// A lock file next to the socket decides which process owns the instance. The
+/// kernel releases the lock when its process dies, however it dies. The owner
+/// removes any leftover socket file only while holding the lock, so a second
+/// launch can never delete a fresh socket that was just bound; it either
+/// forwards to it or waits for the owner to finish binding.
+pub fn acquire_single_instance() -> Result<SingleInstance, String> {
+    let path = single_instance_socket_path()
+        .map_err(|error| format!("no private folder for the socket: {error}"))?;
+    let argv: Vec<String> = std::env::args().collect();
+    claim_instance_at(&path, &argv)
+}
+
+fn claim_instance_at(path: &Path, argv: &[String]) -> Result<SingleInstance, String> {
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("could not open single-instance lock: {error}"))?;
+
+    for _ in 0..SINGLE_INSTANCE_LOCK_ATTEMPTS {
+        if lock.try_lock().is_ok() {
+            // Nobody else can own the instance now, so a socket of ours is stale.
+            // Anything else at this path stays, and then the bind fails.
+            remove_stale_socket(path, current_uid());
+            let listener = UnixListener::bind(path).map_err(|error| error.to_string())?;
+            if let Err(error) = set_private_socket_mode(path) {
+                let _ = std::fs::remove_file(path);
+                return Err(format!("could not make the socket private: {error}"));
+            }
+            return Ok(SingleInstance::Owner(SingleInstanceListener {
+                listener,
+                path: path.to_path_buf(),
+                _lock: lock,
+            }));
+        }
+        if forward_argv(path, argv) {
+            return Ok(SingleInstance::Forwarded);
+        }
+        std::thread::sleep(SINGLE_INSTANCE_LOCK_WAIT);
     }
 
-    // No listener (socket absent or stale). Remove only our own stale socket so
-    // the listener can bind cleanly later.
-    remove_stale_socket(&path, uid);
-    false
+    Ok(SingleInstance::Unresponsive(
+        "Another Copywraith instance holds the single-instance lock but did not accept \
+         the forwarded command; exiting instead of starting a second copy."
+            .to_string(),
+    ))
+}
+
+fn forward_argv(path: &Path, argv: &[String]) -> bool {
+    if !owned_socket(path, current_uid()) {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    // Send the full argv (including argv[0]); the receiver's dispatcher skips
+    // the program name, matching the first-launch path.
+    let payload = argv.join("\n");
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+    true
 }
 
 /// Start listening for forwarded commands from later invocations.
@@ -275,32 +337,20 @@ pub fn forward_to_running_instance() -> bool {
 /// `on_command` receives the forwarded argv (without the program name) and is
 /// invoked on the listener thread; callers should marshal back to the main
 /// thread for any UI work.
-pub fn start_single_instance_listener<F>(on_command: F)
+pub fn start_single_instance_listener<F>(instance: SingleInstanceListener, on_command: F)
 where
     F: Fn(Vec<String>) + Send + 'static,
 {
-    let uid = current_uid();
-    let Some(path) = single_instance_socket_path() else {
-        return;
-    };
-    remove_stale_socket(&path, uid);
-
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(e) => {
-            log::warn!("Single-instance listener disabled (bind failed): {e}");
-            return;
-        }
-    };
-    if let Err(e) = set_private_socket_mode(&path) {
-        log::warn!("Single-instance listener disabled (socket permissions failed): {e}");
-        let _ = std::fs::remove_file(&path);
-        return;
-    }
-
+    let SingleInstanceListener {
+        listener,
+        path,
+        _lock: lock,
+    } = instance;
     std::thread::Builder::new()
         .name("single-instance".into())
         .spawn(move || {
+            // Keep the lock file open for as long as this listener lives.
+            let _lock = lock;
             for stream in listener.incoming() {
                 match stream {
                     Ok(mut stream) => {
@@ -319,6 +369,7 @@ where
                     Err(e) => log::debug!("Single-instance accept error: {e}"),
                 }
             }
+            let _ = std::fs::remove_file(path);
         })
         .expect("failed to spawn single-instance listener thread");
 }
@@ -519,5 +570,103 @@ mod tests {
             "\"/home/me/My Apps/100%% Copy.AppImage\""
         );
         assert_eq!(exec_quote(r#"/a "b" $c \d"#), r#""/a \\"b\\" \\$c \\\\d""#);
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn first_bind_owns_the_socket_and_later_launches_forward_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        let owner = claim_instance_at(&path, &argv(&["copywraith"])).unwrap();
+        let SingleInstance::Owner(listener) = owner else {
+            panic!("first claim must own the socket");
+        };
+        let accepting = std::thread::spawn(move || {
+            let (mut stream, _) = listener.listener.accept().unwrap();
+            let mut payload = String::new();
+            stream.read_to_string(&mut payload).unwrap();
+            payload
+        });
+
+        let second = claim_instance_at(&path, &argv(&["copywraith", "--toggle"])).unwrap();
+        assert!(matches!(second, SingleInstance::Forwarded));
+        assert_eq!(accepting.join().unwrap(), "copywraith\n--toggle");
+    }
+
+    #[test]
+    fn stale_socket_file_is_replaced_by_the_next_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let claim = claim_instance_at(&path, &argv(&["copywraith"])).unwrap();
+        assert!(matches!(claim, SingleInstance::Owner(_)));
+    }
+
+    #[test]
+    fn simultaneous_cold_starts_over_a_stale_socket_produce_one_owner() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        // A crash leaves the socket file behind without holding the lock.
+        drop(UnixListener::bind(&path).unwrap());
+
+        for iteration in 0..200 {
+            let barrier = Arc::new(Barrier::new(6));
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    claim_instance_at(&path, &argv(&["copywraith", "--toggle"])).unwrap()
+                }));
+            }
+            let claims: Vec<SingleInstance> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            let owners = claims
+                .iter()
+                .filter(|claim| matches!(claim, SingleInstance::Owner(_)))
+                .count();
+            let forwarded = claims
+                .iter()
+                .filter(|claim| matches!(claim, SingleInstance::Forwarded))
+                .count();
+            assert_eq!(
+                owners, 1,
+                "iteration {iteration}: exactly one cold start must own the socket"
+            );
+            assert_eq!(
+                forwarded, 5,
+                "iteration {iteration}: the others must forward and exit"
+            );
+            // Drop the owner after counting so the next iteration starts with
+            // a leftover socket file again.
+            drop(claims);
+        }
+    }
+
+    #[test]
+    fn a_second_process_that_cannot_reach_the_locked_owner_does_not_become_an_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copywraith.sock");
+        let lock_path = path.with_extension("lock");
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+        let claim = claim_instance_at(&path, &argv(&["copywraith", "--toggle"])).unwrap();
+        assert!(matches!(claim, SingleInstance::Unresponsive(_)));
+        assert!(!path.exists(), "an unresponsive owner must not be replaced");
     }
 }

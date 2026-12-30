@@ -38,16 +38,24 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Linux/KDE: if Copywraith is already running, forward this invocation's
-    // arguments (e.g. a KDE global shortcut bound to `copywraith --toggle`) to
-    // the running instance over a Unix socket and exit. Done before building the
-    // app so the second process stays cheap and short-lived.
+    // Linux/KDE: bind the single-instance socket before the app is built, or
+    // forward this invocation's arguments (e.g. a KDE global shortcut bound to
+    // `copywraith --toggle`) to the running instance and exit. Binding here
+    // keeps two cold starts from both becoming owners, and lets a later launch
+    // connect even before the setup hook starts accepting commands.
     #[cfg(target_os = "linux")]
-    {
-        if linux::forward_to_running_instance() {
+    let (single_instance, single_instance_warning) = match linux::acquire_single_instance() {
+        Ok(linux::SingleInstance::Forwarded) => return,
+        Ok(linux::SingleInstance::Owner(listener)) => (Some(listener), None),
+        Ok(linux::SingleInstance::Unresponsive(message)) => {
+            eprintln!("{message}");
             return;
         }
-    }
+        Err(error) => (
+            None,
+            Some(format!("Single-instance listener disabled: {error}")),
+        ),
+    };
 
     let mut builder = tauri::Builder::default();
 
@@ -71,7 +79,7 @@ pub fn run() {
     }
 
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let app_handle = app.handle().clone();
             if let Some(popup) = app.get_webview_window("popup") {
                 // Activity tracking must not prevent the clipboard app from starting.
@@ -143,14 +151,22 @@ pub fn run() {
                     log::warn!("Failed to build system tray: {}", e);
                 }
 
-                // Listen for forwarded commands from later invocations.
-                let listener_app = app_handle.clone();
-                linux::start_single_instance_listener(move |argv| {
-                    let dispatch_app = listener_app.clone();
-                    let _ = listener_app.run_on_main_thread(move || {
-                        dispatch_cli_command(&dispatch_app, &argv);
+                if let Some(warning) = single_instance_warning {
+                    log::warn!("{warning}");
+                }
+
+                // Listen for forwarded commands from later invocations. The
+                // socket is already bound, so commands that arrive meanwhile
+                // wait in the kernel queue for this thread.
+                if let Some(listener) = single_instance {
+                    let listener_app = app_handle.clone();
+                    linux::start_single_instance_listener(listener, move |argv| {
+                        let dispatch_app = listener_app.clone();
+                        let _ = listener_app.run_on_main_thread(move || {
+                            dispatch_cli_command(&dispatch_app, &argv);
+                        });
                     });
-                });
+                }
 
                 let argv: Vec<String> = std::env::args().collect();
                 dispatch_cli_command(&app_handle, &argv);
