@@ -1,12 +1,13 @@
 <script lang="ts">
-	import { Button, MovableDialog } from '@lkmc/system7-ui';
+	import { Button, ConfirmDialog, MovableDialog } from '@lkmc/system7-ui';
 	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
 	import { TauriService } from '#lib/tauri.ts';
 	import { isMobile } from '#lib/util/platform.ts';
 	import { notify } from '#lib/util/notifications.ts';
-	import { onMount } from 'svelte';
-	import type { ShortcutStatus, StorageUsage } from '#lib/types.ts';
+	import { onMount, tick } from 'svelte';
+	import type { RetentionLimits, RetentionSummary, ShortcutStatus, StorageUsage } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
+	import { loadEntries } from '#lib/util/clipboardStore.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -32,7 +33,22 @@
 	let showLicenses = $state(false);
 	let storageUsage = $state<StorageUsage | null>(null);
 	let storageUsageError = $state('');
-	let storageUsageBusy = $state(false);
+	let retentionMaxAgeDays = $state<number | null>(0);
+	let retentionMaxEntries = $state<number | null>(0);
+	let retentionMaxMb = $state<number | null>(0);
+	let retentionPreview = $state<RetentionSummary | null>(null);
+	let retentionApplied = $state('');
+	let retentionError = $state('');
+	let retentionBusy = $state(false);
+	let retentionSummaryEl = $state<HTMLDivElement | undefined>();
+	type PendingRetention = { kind: 'save' | 'cleanup'; limits: RetentionLimits; count: number };
+	let pendingRetention = $state<PendingRetention | null>(null);
+	let pendingRetentionMessage = $derived.by(() => {
+		const pending = pendingRetention;
+		if (!pending) return '';
+		const count = pending.count.toLocaleString('en-US');
+		return `Remove ${count} clip${pending.count === 1 ? '' : 's'} from this device?`;
+	});
 
 	onMount(() => {
 		void loadSettings();
@@ -50,6 +66,12 @@
 			shortcutStarredPopup = settings.shortcut_starred_popup;
 			shortcutPastePlaintext = settings.shortcut_paste_plaintext;
 			shizukuClipboardEnabled = settings.shizuku_clipboard_enabled;
+			retentionMaxAgeDays = settings.retention_max_age_days;
+			retentionMaxEntries = settings.retention_max_entries;
+			retentionMaxMb = Math.round(settings.retention_max_bytes / (1024 * 1024));
+			retentionPreview = null;
+			retentionApplied = '';
+			retentionError = '';
 			void loadStorageUsage();
 			if ($isMobile) {
 				void refreshShizukuStatus();
@@ -66,6 +88,34 @@
 
 	async function handleSave() {
 		if (isLoadingSettings || isSaving || loadError) return;
+		if (!validateSettingsFields()) return;
+		const limits = currentRetentionLimits();
+		const limitsDisabled =
+			limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0;
+		if (!limitsDisabled) {
+			isSaving = true;
+			try {
+				const preview = await TauriService.previewRetention(limits, serverConfiguredFromFields());
+				if (preview.removed_entries > 0) {
+					pendingRetention = {
+						kind: 'save',
+						limits,
+						count: preview.removed_entries
+					};
+					return;
+				}
+			} catch (e) {
+				console.error('Failed to preview retention before saving:', e);
+				notify('error', `Could not check what saving would remove: ${e}`);
+				return;
+			} finally {
+				isSaving = false;
+			}
+		}
+		await performSave(limits, false);
+	}
+
+	function validateSettingsFields(): boolean {
 		// Validate URLs before saving so misconfiguration surfaces here instead of
 		// silently failing later at sync time.
 		primaryUrlError = validateServerUrl(primaryServerUrl) ?? '';
@@ -78,19 +128,47 @@
 				: (bearerPasswordProblem(apiKey) ?? '');
 		if (primaryUrlError || fallbackUrlError || apiKeyError) {
 			notify('error', 'Please fix the highlighted fields before saving.');
-			return;
+			return false;
 		}
+		return true;
+	}
+
+	function serverConfiguredFromFields(): boolean {
+		return Boolean(
+			normalizeServerUrl(primaryServerUrl) || normalizeServerUrl(fallbackServerUrl)
+		);
+	}
+
+	function buildSettings(limits: RetentionLimits) {
+		return {
+			server_url_primary: normalizeServerUrl(primaryServerUrl),
+			server_url_fallback: normalizeServerUrl(fallbackServerUrl),
+			api_key: apiKey,
+			shortcut_toggle_popup: shortcutTogglePopup,
+			shortcut_starred_popup: shortcutStarredPopup,
+			shortcut_paste_plaintext: shortcutPastePlaintext,
+			shizuku_clipboard_enabled: shizukuClipboardEnabled,
+			retention_max_age_days: limits.max_age_days,
+			retention_max_entries: limits.max_entries,
+			retention_max_bytes: limits.max_bytes
+		};
+	}
+
+	async function performSave(limits: RetentionLimits, applyLimits: boolean) {
 		isSaving = true;
 		try {
-			await TauriService.updateSettings({
-				server_url_primary: normalizeServerUrl(primaryServerUrl),
-				server_url_fallback: normalizeServerUrl(fallbackServerUrl),
-				api_key: apiKey,
-				shortcut_toggle_popup: shortcutTogglePopup,
-				shortcut_starred_popup: shortcutStarredPopup,
-				shortcut_paste_plaintext: shortcutPastePlaintext,
-				shizuku_clipboard_enabled: shizukuClipboardEnabled
-			});
+			await TauriService.updateSettings(buildSettings(limits));
+			if (applyLimits) {
+				try {
+					await TauriService.applyRetention(limits);
+				} catch (e) {
+					console.error('Failed to apply retention after saving:', e);
+					notify('error', `Settings saved, but cleanup failed: ${e}`);
+					await loadEntries();
+					onclose();
+					return;
+				}
+			}
 			if (!$isMobile) {
 				await TauriService.reregisterShortcuts();
 				await refreshShortcutStatus();
@@ -107,6 +185,7 @@
 			void TauriService.syncNow().catch((e) => {
 				console.error('Failed to refresh sync status after saving settings:', e);
 			});
+			void loadEntries();
 			notify('success', 'Settings saved');
 			onclose();
 		} catch (e) {
@@ -114,6 +193,21 @@
 		} finally {
 			isSaving = false;
 		}
+	}
+
+	async function handleConfirmRetention() {
+		const pending = pendingRetention;
+		pendingRetention = null;
+		if (!pending) return;
+		if (pending.kind === 'save') {
+			await performSave(pending.limits, true);
+		} else {
+			await performCleanup(pending.limits);
+		}
+	}
+
+	function handleCancelRetention() {
+		pendingRetention = null;
 	}
 
 	async function refreshShortcutStatus() {
@@ -196,18 +290,25 @@
 		}
 	}
 
-	async function loadStorageUsage() {
-		if (storageUsageBusy) return;
-		storageUsageBusy = true;
-		storageUsageError = '';
-		try {
-			storageUsage = await TauriService.getStorageUsage();
-		} catch (e) {
-			console.error('Failed to read storage usage:', e);
-			storageUsageError = 'Storage use could not be read.';
-		} finally {
-			storageUsageBusy = false;
-		}
+	function normalizeServerUrl(url: string) {
+		return url.trim().replace(/\/+$/, '');
+	}
+
+	function currentRetentionLimits(): RetentionLimits {
+		const days = Math.max(0, Math.floor(retentionMaxAgeDays ?? 0));
+		const entries = Math.max(0, Math.floor(retentionMaxEntries ?? 0));
+		const mb = Math.max(0, retentionMaxMb ?? 0);
+		return {
+			max_age_days: days,
+			max_entries: entries,
+			max_bytes: Math.round(mb * 1024 * 1024)
+		};
+	}
+
+	function clearRetentionPreview() {
+		retentionPreview = null;
+		retentionApplied = '';
+		retentionError = '';
 	}
 
 	function formatBytes(bytes: number): string {
@@ -222,31 +323,94 @@
 		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 	}
 
-	function storageIntegrityText(usage: StorageUsage): string {
-		const problems: string[] = [];
-		if (usage.missing_blobs > 0) {
-			problems.push(`${usage.missing_blobs} missing blob${usage.missing_blobs === 1 ? '' : 's'}`);
+	async function loadStorageUsage() {
+		storageUsageError = '';
+		try {
+			storageUsage = await TauriService.getStorageUsage();
+		} catch (e) {
+			console.error('Failed to read storage usage:', e);
+			storageUsageError = 'Storage use could not be read.';
 		}
-		if (usage.corrupt_blobs > 0) {
-			problems.push(`${usage.corrupt_blobs} damaged blob${usage.corrupt_blobs === 1 ? '' : 's'}`);
+	}
+
+	function formatCount(count: number): string {
+		return count.toLocaleString('en-US');
+	}
+
+	function blobProblemText(count: number, message: string): string {
+		return `${formatCount(count)} picture${count === 1 ? ' or file is' : 's or files are'} ${message}`;
+	}
+
+	function formatRetentionPreview(summary: RetentionSummary, limits: RetentionLimits): string {
+		if (limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0) {
+			return `No limits set. ${summary.kept_starred_entries} starred clips stay and nothing is removed automatically.`;
 		}
-		if (usage.orphan_blobs > 0) {
-			problems.push(
-				`${usage.orphan_blobs} orphan file${usage.orphan_blobs === 1 ? '' : 's'} (${formatBytes(usage.orphan_blob_bytes)})`
+		const removed =
+			summary.removed_entries === 0
+				? 'Nothing would be removed right now.'
+				: `Would remove ${summary.removed_entries} unstarred clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
+		const unsynced =
+			summary.kept_unsynced_entries > 0
+				? ` ${summary.kept_unsynced_entries} clip${summary.kept_unsynced_entries === 1 ? ' is' : 's are'} kept because ${summary.kept_unsynced_entries === 1 ? "it hasn't" : "they haven't"} been synced yet.`
+				: '';
+		return `${removed} ${summary.kept_starred_entries} starred clip${summary.kept_starred_entries === 1 ? ' stays' : 's stay'} and ${summary.kept_unstarred_entries} unstarred clip${summary.kept_unstarred_entries === 1 ? ' remains' : 's remain'} (${formatBytes(summary.kept_unstarred_bytes)}).${unsynced}${retentionApplied ? ` ${retentionApplied}` : ''}`;
+	}
+
+	async function handlePreviewRetention() {
+		if (retentionBusy) return;
+		retentionBusy = true;
+		retentionError = '';
+		retentionApplied = '';
+		try {
+			retentionPreview = await TauriService.previewRetention(
+				currentRetentionLimits(),
+				serverConfiguredFromFields()
 			);
+			await tick();
+			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
+		} catch (e) {
+			console.error('Failed to preview retention:', e);
+			retentionError = 'The cleanup preview could not be loaded.';
+		} finally {
+			retentionBusy = false;
 		}
-		if (problems.length === 0) {
-			return 'All blobs are present and healthy.';
-		}
-		return `Storage check: ${problems.join(', ')}.`;
 	}
 
-	function storageIntegrityHealthy(usage: StorageUsage): boolean {
-		return usage.missing_blobs === 0 && usage.corrupt_blobs === 0 && usage.orphan_blobs === 0;
+	async function handleApplyRetention() {
+		if (retentionBusy || !retentionPreview) return;
+		const limits = currentRetentionLimits();
+		if (retentionPreview.removed_entries > 0) {
+			pendingRetention = {
+				kind: 'cleanup',
+				limits,
+				count: retentionPreview.removed_entries
+			};
+			return;
+		}
+		await performCleanup(limits);
 	}
 
-	function normalizeServerUrl(url: string) {
-		return url.trim().replace(/\/+$/, '');
+	async function performCleanup(limits: RetentionLimits) {
+		if (retentionBusy) return;
+		retentionBusy = true;
+		retentionError = '';
+		retentionApplied = '';
+		try {
+			const summary = await TauriService.applyRetention(limits);
+			retentionPreview = summary;
+			retentionApplied =
+				summary.removed_entries === 0
+					? 'Nothing was removed.'
+					: `Removed ${summary.removed_entries} clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
+			await loadEntries();
+			await tick();
+			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
+		} catch (e) {
+			console.error('Failed to apply retention:', e);
+			retentionError = 'The cleanup could not be completed.';
+		} finally {
+			retentionBusy = false;
+		}
 	}
 
 	/// Returns an error message if the URL is malformed, or null if it's valid.
@@ -441,31 +605,97 @@
 		{#if storageUsage}
 			<div class="storage-usage" role="status">
 				<div>
-					<strong>{storageUsage.total_entries} clip{storageUsage.total_entries === 1 ? '' : 's'}</strong> ·
-					{storageUsage.starred_entries} starred · {storageUsage.sensitive_entries} sensitive
+					{formatCount(storageUsage.total_entries)} clip{storageUsage.total_entries === 1 ? '' : 's'} use
+					{formatBytes(storageUsage.db_bytes +
+						storageUsage.wal_bytes +
+						storageUsage.shm_bytes +
+						storageUsage.blob_bytes)} on this device:
+					{formatBytes(storageUsage.text_bytes)} text, {formatBytes(storageUsage.blob_bytes)} pictures and files.
 				</div>
-				<div>
-					Payloads: {formatBytes(storageUsage.text_bytes)} text · {formatBytes(storageUsage.blob_bytes)} in
-					{storageUsage.blob_files} blob file{storageUsage.blob_files === 1 ? '' : 's'}
-				</div>
-				<div>
-					Database: {formatBytes(storageUsage.db_bytes + storageUsage.wal_bytes + storageUsage.shm_bytes)} file
-					(WAL {formatBytes(storageUsage.wal_bytes)})
-				</div>
-				<div class:storage-warning={!storageIntegrityHealthy(storageUsage)}>
-					{storageIntegrityText(storageUsage)}
-				</div>
+				{#if storageUsage.missing_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.missing_blobs, "missing and can't be pasted.")}
+					</div>
+				{/if}
+				{#if storageUsage.corrupt_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.corrupt_blobs, 'damaged.')}
+					</div>
+				{/if}
+				{#if storageUsage.orphan_blobs > 0}
+					<div class="storage-warning">
+						Leftover files without a clip: {formatCount(storageUsage.orphan_blobs)} ({formatBytes(storageUsage.orphan_blob_bytes)}).
+					</div>
+				{/if}
 			</div>
 		{:else if storageUsageError}
 			<div class="field-error" role="alert">{storageUsageError}</div>
 		{:else}
 			<div class="field-hint" role="status">Reading storage use...</div>
 		{/if}
+
+		<div class="section-divider"></div>
+		<div class="section-label">History Limits</div>
+		<div class="field-hint">
+			Copywraith removes old clips by itself when they pass a limit. 0 means no limit. Starred clips
+			always stay, and so do clips that haven't synced yet. Removed clips are gone from this device
+			for good; other devices keep theirs.
+		</div>
+		<div class="retention-grid">
+			<div class="s7-form-group">
+				<label for="retention-days">Days</label>
+				<input
+					id="retention-days"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxAgeDays}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+			<div class="s7-form-group">
+				<label for="retention-entries">Max clips</label>
+				<input
+					id="retention-entries"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxEntries}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+			<div class="s7-form-group">
+				<label for="retention-mb">Max MB</label>
+				<input
+					id="retention-mb"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxMb}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+		</div>
 		<div class="settings-actions inline-actions">
-			<Button onclick={loadStorageUsage} disabled={storageUsageBusy}>
-				{storageUsageBusy ? 'Checking...' : 'Refresh Storage'}
+			<Button onclick={handlePreviewRetention} disabled={retentionBusy}>Preview Cleanup</Button>
+			<Button
+				onclick={handleApplyRetention}
+				disabled={retentionBusy || !retentionPreview}
+			>
+				{retentionBusy ? 'Working...' : 'Clean Up Now'}
 			</Button>
 		</div>
+		{#if retentionError}
+			<div class="field-error" role="alert">{retentionError}</div>
+		{/if}
+		{#if retentionPreview}
+			<div class="retention-summary" role="status" bind:this={retentionSummaryEl}>
+				{formatRetentionPreview(retentionPreview, currentRetentionLimits())}
+			</div>
+		{/if}
 
 		<div class="section-divider"></div>
 		<div class="section-label">About</div>
@@ -505,6 +735,16 @@
 
 {#if showLicenses}
 	<LicensesDialog onclose={() => (showLicenses = false)} />
+{/if}
+
+{#if pendingRetention}
+	<ConfirmDialog
+		message={pendingRetentionMessage}
+		okText="Remove"
+		cancelText="Cancel"
+		onconfirm={handleConfirmRetention}
+		oncancel={handleCancelRetention}
+	/>
 {/if}
 
 <style>
@@ -547,6 +787,25 @@
 		line-height: 1.3;
 	}
 
+	.retention-grid {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.retention-grid :global(.s7-form-group) {
+		min-width: 0;
+	}
+
+	.retention-summary {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.35;
+		color: #333;
+	}
+
 	.storage-usage {
 		border: 1px solid #999;
 		background: #f5f5f5;
@@ -562,6 +821,12 @@
 	}
 
 	.mobile .storage-usage {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 8px;
+	}
+
+	.mobile .retention-summary {
 		font-size: 16px;
 		line-height: 20px;
 		padding: 8px;

@@ -4,7 +4,7 @@ use tauri::{Emitter, State};
 #[cfg(target_os = "android")]
 use tauri::Manager;
 
-use crate::models::{EntryForFrontend, Settings, StorageUsage};
+use crate::models::{EntryForFrontend, RetentionLimits, RetentionSummary, Settings, StorageUsage};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -995,6 +995,29 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 #[tauri::command]
 pub async fn get_storage_usage(state: State<'_, AppState>) -> Result<StorageUsage, String> {
     state.storage.storage_usage().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn preview_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+    server_configured: Option<bool>,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .preview_retention_with_server_state_at(chrono::Utc::now(), &limits, server_configured)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .apply_retention_at(chrono::Utc::now(), &limits)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

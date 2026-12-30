@@ -25,6 +25,37 @@ export interface Settings {
 	shortcut_starred_popup: string;
 	shortcut_paste_plaintext: string;
 	shizuku_clipboard_enabled: boolean;
+	retention_max_age_days: number;
+	retention_max_entries: number;
+	retention_max_bytes: number;
+}
+
+export interface RetentionLimits {
+	max_age_days: number;
+	max_entries: number;
+	max_bytes: number;
+}
+
+export interface RetentionSummary {
+	removed_entries: number;
+	removed_bytes: number;
+	kept_unstarred_entries: number;
+	kept_unstarred_bytes: number;
+	kept_starred_entries: number;
+	kept_unsynced_entries: number;
+}
+
+export interface StorageUsage {
+	total_entries: number;
+	text_bytes: number;
+	blob_bytes: number;
+	db_bytes: number;
+	wal_bytes: number;
+	shm_bytes: number;
+	missing_blobs: number;
+	corrupt_blobs: number;
+	orphan_blobs: number;
+	orphan_blob_bytes: number;
 }
 
 export interface StorageUsage {
