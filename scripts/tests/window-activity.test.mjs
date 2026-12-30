@@ -66,7 +66,10 @@ function popup(t, platformName = 'linux') {
 			return state.nativeActive;
 		} },
 		'#lib/tauri.ts': { TauriService },
-		'#lib/util/mobileRefresh.ts': { planMobileRefresh: () => 'full' },
+		'#lib/util/mobileRefresh.ts': {
+			planMobileRefresh: () => 'full',
+			nextMobileRefreshFinishedAt: (_previous, _plan, _endpointState, now) => now
+		},
 		'#lib/util/windowState.ts': { windowFocused: { set: (active) => { state.active = active; } } },
 		'#lib/util/platform.ts': { platform: { set() {} } },
 		'#lib/util/syncStatusStore.ts': { setSyncEndpointStatus() {} },

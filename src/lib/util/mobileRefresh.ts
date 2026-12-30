@@ -29,3 +29,20 @@ export function planMobileRefresh(
   }
   return 'full';
 }
+
+/**
+ * Remember when a full refresh last finished successfully enough to justify
+ * skipping the server sync on a later focus event. A local refresh never
+ * touches the server, and neither a failed nor a disabled full refresh proves
+ * that the phone just synced, so only a full refresh whose endpoint state was
+ * online advances the timestamp.
+ */
+export function nextMobileRefreshFinishedAt(
+  previous: number | null,
+  plan: MobileRefreshPlan,
+  endpointState: string | null | undefined,
+  now: number
+): number | null {
+  if (plan === 'full' && endpointState === 'online') return now;
+  return previous;
+}

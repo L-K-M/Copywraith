@@ -9,7 +9,7 @@ new Function('module', 'exports', ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText)(module, module.exports);
 
-const { planMobileRefresh, FOCUS_FULL_SYNC_COOLDOWN_MS } = module.exports;
+const { planMobileRefresh, nextMobileRefreshFinishedAt, FOCUS_FULL_SYNC_COOLDOWN_MS } = module.exports;
 
 const finished = 100_000;
 
@@ -53,4 +53,35 @@ test('a focus refresh after the cooldown syncs again', () => {
     }),
     'full'
   );
+});
+
+test('a failed full sync does not start the cooldown, so a focus after 1 s syncs again', () => {
+  let finished = null;
+  const first = planMobileRefresh('focus', { inFlight: false, lastFinishedAt: finished, now: 1_000 });
+  assert.equal(first, 'full');
+  finished = nextMobileRefreshFinishedAt(finished, first, 'unreachable', 2_000);
+  assert.equal(finished, null);
+  assert.equal(
+    planMobileRefresh('focus', { inFlight: false, lastFinishedAt: finished, now: 3_000 }),
+    'full'
+  );
+});
+
+test('only a full online sync sets the cooldown time', () => {
+  assert.equal(nextMobileRefreshFinishedAt(null, 'full', 'online', 5_000), 5_000);
+  assert.equal(nextMobileRefreshFinishedAt(5_000, 'full', 'unreachable', 6_000), 5_000);
+  assert.equal(nextMobileRefreshFinishedAt(5_000, 'full', 'disabled', 6_000), 5_000);
+  assert.equal(nextMobileRefreshFinishedAt(5_000, 'full', null, 6_000), 5_000);
+  assert.equal(nextMobileRefreshFinishedAt(5_000, 'local', 'online', 6_000), 5_000);
+});
+
+test('full, then two local refreshes 3 s apart, makes the third focus full again', () => {
+  let finished = nextMobileRefreshFinishedAt(null, 'full', 'online', 0);
+  const second = planMobileRefresh('focus', { inFlight: false, lastFinishedAt: finished, now: 3_000 });
+  assert.equal(second, 'local');
+  finished = nextMobileRefreshFinishedAt(finished, second, null, 3_000);
+  assert.equal(finished, 0);
+
+  const third = planMobileRefresh('focus', { inFlight: false, lastFinishedAt: finished, now: 6_000 });
+  assert.equal(third, 'full');
 });

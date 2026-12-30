@@ -28,6 +28,7 @@
 	} from '#lib/util/clipboardStore.ts';
 	import { isModKey, resolveShortcut, type ShortcutAction } from '#lib/util/keyboard.ts';
 	import {
+		nextMobileRefreshFinishedAt,
 		planMobileRefresh,
 		type MobileRefreshSource
 	} from '#lib/util/mobileRefresh.ts';
@@ -245,15 +246,20 @@
 		if (refreshPlan === 'skip') return;
 		mobileRefreshInFlight = true;
 		const syncWithServer = refreshPlan === 'full';
-		const configuredEndpoint = await getConfiguredSyncEndpoint();
 		let hadWarning = false;
-		showMobileSyncProgress(syncWithServer ? 'Preparing mobile sync...' : 'Refreshing clipboard...', 5, reason);
-		setSyncEndpointStatus({
-			state: 'checking',
-			role: configuredEndpoint.role,
-			url: configuredEndpoint.url,
-			message: `${reason} Refreshing clipboard${syncWithServer ? ' and contacting the sync server' : ''}.`
-		});
+		let progressShown = false;
+		let syncEndpointState: string | null = null;
+		if (syncWithServer) {
+			const configuredEndpoint = await getConfiguredSyncEndpoint();
+			showMobileSyncProgress('Preparing mobile sync...', 5, reason);
+			progressShown = true;
+			setSyncEndpointStatus({
+				state: 'checking',
+				role: configuredEndpoint.role,
+				url: configuredEndpoint.url,
+				message: `${reason} Refreshing clipboard and contacting the sync server.`
+			});
+		}
 
 
 		if ($platform === 'android') {
@@ -297,6 +303,7 @@
 						}
 					} catch (e) {
 						hadWarning = true;
+						progressShown = true;
 						console.error('Failed to import Android shared items:', e);
 						updateShareProgress('Share Import Failed', 'Could not import shared items.', 100, String(e));
 					} finally {
@@ -305,36 +312,43 @@
 				}
 			} catch (e) {
 				hadWarning = true;
+				progressShown = true;
 				console.error('Failed to check Android shared items:', e);
 			}
 		}
 
-		try {
+		if (syncWithServer) {
 			updateMobileSyncProgress('Capturing clipboard...', 30, 'Checking the current mobile clipboard.');
+		}
+		try {
 			const captured = await withTimeout(
 				TauriService.captureClipboard(),
 				5000,
 				'Clipboard capture did not respond within 5 seconds.'
 			);
 			if (captured) {
-				updateMobileSyncProgress('Clipboard captured locally.', 45, 'Updating local history before server sync.');
+				if (syncWithServer) {
+					updateMobileSyncProgress('Clipboard captured locally.', 45, 'Updating local history before server sync.');
+				} else {
+					progressShown = true;
+					showMobileSyncProgress('Clipboard captured locally.', 45, 'Updating local history.');
+				}
 				await loadEntries();
-			} else {
+			} else if (syncWithServer) {
 				updateMobileSyncProgress('Clipboard capture complete.', 45);
 			}
 		} catch (e) {
 			hadWarning = true;
+			progressShown = true;
 			console.error('Failed to capture clipboard:', e);
-			updateMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
+			if (syncWithServer) {
+				updateMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
+			} else {
+				showMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
+			}
 		}
 
-		if (!syncWithServer) {
-			updateMobileSyncProgress(
-				'Copied on this phone only',
-				65,
-				'A recent refresh already synced; the background pass will check the server again.'
-			);
-		} else {
+		if (syncWithServer) {
 			try {
 				updateMobileSyncProgress('Syncing with server...', 65, 'Uploading local entries and pulling server changes.');
 				const result = await withTimeout(
@@ -342,6 +356,7 @@
 					45000,
 					'Sync did not finish within 45 seconds. Check the server URL and network.'
 				);
+				syncEndpointState = result.endpoint_status.state;
 				setSyncEndpointStatus(result.endpoint_status);
 				// The backend reports failures as a status, not an exception.
 				if (result.endpoint_status.state === 'disabled') {
@@ -370,21 +385,37 @@
 		}
 
 		try {
-			updateMobileSyncProgress('Reloading history...', 92, 'Refreshing local clipboard history.');
+			if (syncWithServer) {
+				updateMobileSyncProgress('Reloading history...', 92, 'Refreshing local clipboard history.');
+			}
 			await loadEntries();
-			updateMobileSyncProgress(
-				hadWarning ? 'Refresh finished with warnings.' : 'Clipboard history is up to date.',
-				100,
-				hadWarning ? 'Open Sync Details if entries are missing.' : '',
-				hadWarning ? 'error' : 'success'
-			);
+			if (syncWithServer || progressShown) {
+				updateMobileSyncProgress(
+					hadWarning ? 'Refresh finished with warnings.' : 'Clipboard history is up to date.',
+					100,
+					hadWarning ? 'Open Sync Details if entries are missing.' : '',
+					hadWarning ? 'error' : 'success'
+				);
+			}
 		} catch (e) {
+			progressShown = true;
 			console.error('Failed to reload clipboard history:', e);
-			updateMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
+			if (syncWithServer) {
+				updateMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
+			} else {
+				showMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
+			}
 		} finally {
 			mobileRefreshInFlight = false;
-			lastMobileRefreshFinishedAt = Date.now();
-			scheduleMobileSyncProgressHide();
+			lastMobileRefreshFinishedAt = nextMobileRefreshFinishedAt(
+				lastMobileRefreshFinishedAt,
+				refreshPlan,
+				syncEndpointState,
+				Date.now()
+			);
+			if (progressShown) {
+				scheduleMobileSyncProgressHide();
+			}
 		}
 	}
 
