@@ -49,6 +49,23 @@ pub struct PendingPull {
     pub before_id: String,
 }
 
+/// A clip whose remote content the server answered for but could not deliver
+/// usefully (a blob that keeps failing, a hash mismatch, and so on).
+///
+/// The pull walk treats such an entry as handled and moves on; this record
+/// retries the clip itself later without re-walking the pages around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSyncEntry {
+    pub entry_id: String,
+    pub attempts: u32,
+    pub next_attempt_at: String,
+    pub first_failed_at: String,
+    pub last_error: String,
+}
+
+/// How many remembered failed clips are kept; the oldest are dropped first.
+pub const MAX_FAILED_SYNC_ENTRIES: usize = 500;
+
 /// Parse a SQLite row (with the standard entry SELECT columns) into a ClipboardEntry.
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
     let content_type = row
@@ -224,6 +241,15 @@ impl LocalStorage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sync_failed_entries (
+                entry_id TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                next_attempt_at TEXT NOT NULL,
+                first_failed_at TEXT NOT NULL,
+                last_error TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_failed_next ON sync_failed_entries(next_attempt_at);
             ",
         )?;
 
@@ -892,6 +918,122 @@ impl LocalStorage {
         Ok(())
     }
 
+    /// Record a failed remote clip, incrementing its attempt count and calling
+    /// `next_attempt_at` with the new count for the next retry time. Returns
+    /// how many oldest records were dropped to stay under the limit.
+    pub fn record_failed_sync_entry(
+        &self,
+        entry_id: &str,
+        error: &str,
+        now: chrono::DateTime<Utc>,
+        next_attempt_at: impl FnOnce(u32) -> chrono::DateTime<Utc>,
+    ) -> anyhow::Result<usize> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let existing: Option<(u32, String)> = tx
+            .query_row(
+                "SELECT attempts, first_failed_at FROM sync_failed_entries WHERE entry_id = ?1",
+                params![entry_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (attempts, first_failed_at) = match existing {
+            Some((attempts, first_failed_at)) => (attempts.saturating_add(1), first_failed_at),
+            None => (1, now.to_rfc3339()),
+        };
+        let next = next_attempt_at(attempts).to_rfc3339();
+        tx.execute(
+            "INSERT INTO sync_failed_entries
+                (entry_id, attempts, next_attempt_at, first_failed_at, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(entry_id) DO UPDATE SET
+                attempts = excluded.attempts,
+                next_attempt_at = excluded.next_attempt_at,
+                last_error = excluded.last_error",
+            params![entry_id, attempts, next, first_failed_at, error],
+        )?;
+
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM sync_failed_entries", [], |row| {
+            row.get(0)
+        })?;
+        let mut dropped = 0usize;
+        if count as usize > MAX_FAILED_SYNC_ENTRIES {
+            let excess = count as usize - MAX_FAILED_SYNC_ENTRIES;
+            let oldest: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT entry_id FROM sync_failed_entries
+                     ORDER BY first_failed_at ASC, entry_id ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![excess as i64], |row| row.get(0))?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            };
+            for entry_id in &oldest {
+                tx.execute(
+                    "DELETE FROM sync_failed_entries WHERE entry_id = ?1",
+                    params![entry_id],
+                )?;
+            }
+            dropped = oldest.len();
+        }
+        tx.commit()?;
+        Ok(dropped)
+    }
+
+    /// Failed clips whose retry is due (or every remembered clip when
+    /// `due_by` is `None`, as Sync Now requests), oldest retry first.
+    pub fn list_failed_sync_entries(
+        &self,
+        due_by: Option<chrono::DateTime<Utc>>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<FailedSyncEntry>> {
+        let db = self.db.lock().unwrap();
+        let limit = limit.min(MAX_FAILED_SYNC_ENTRIES) as i64;
+        let mut entries = Vec::new();
+        let map_row = |row: &rusqlite::Row| {
+            Ok(FailedSyncEntry {
+                entry_id: row.get(0)?,
+                attempts: row.get(1)?,
+                next_attempt_at: row.get(2)?,
+                first_failed_at: row.get(3)?,
+                last_error: row.get(4)?,
+            })
+        };
+        if let Some(due) = due_by {
+            let mut stmt = db.prepare(
+                "SELECT entry_id, attempts, next_attempt_at, first_failed_at, last_error
+                 FROM sync_failed_entries
+                 WHERE next_attempt_at <= ?1
+                 ORDER BY next_attempt_at ASC, entry_id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![due.to_rfc3339(), limit], map_row)?;
+            for row in rows {
+                entries.push(row?);
+            }
+        } else {
+            let mut stmt = db.prepare(
+                "SELECT entry_id, attempts, next_attempt_at, first_failed_at, last_error
+                 FROM sync_failed_entries
+                 ORDER BY next_attempt_at ASC, entry_id ASC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            for row in rows {
+                entries.push(row?);
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn remove_failed_sync_entry(&self, entry_id: &str) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM sync_failed_entries WHERE entry_id = ?1",
+            params![entry_id],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_sync_watermark(&self) -> anyhow::Result<()> {
         let db = self.db.lock().unwrap();
         db.execute(
@@ -1345,5 +1487,56 @@ mod tests {
         storage.clear_sync_watermark().unwrap();
         assert_eq!(storage.get_pending_pull(), None);
         assert_eq!(storage.get_sync_watermark(), None);
+    }
+
+    #[test]
+    fn failed_sync_entries_record_attempts_and_retry_times() {
+        let (_dir, storage) = temp_storage();
+        let now = ts("2026-09-05T12:00:00Z");
+        let first = now + chrono::Duration::minutes(1);
+        let dropped = storage
+            .record_failed_sync_entry("01M1RKPBQ7JNSQ9DWFTYZT8QYZ", "HTTP 500", now, |attempts| {
+                assert_eq!(attempts, 1);
+                first
+            })
+            .unwrap();
+        assert_eq!(dropped, 0);
+
+        let due_before = storage
+            .list_failed_sync_entries(Some(now + chrono::Duration::seconds(30)), 10)
+            .unwrap();
+        assert!(due_before.is_empty());
+        let due_at = storage.list_failed_sync_entries(Some(first), 10).unwrap();
+        assert_eq!(due_at.len(), 1);
+        assert_eq!(due_at[0].attempts, 1);
+        assert_eq!(due_at[0].last_error, "HTTP 500");
+        assert_eq!(due_at[0].first_failed_at, now.to_rfc3339());
+
+        let second = now + chrono::Duration::minutes(6);
+        storage
+            .record_failed_sync_entry(
+                "01M1RKPBQ7JNSQ9DWFTYZT8QYZ",
+                "HTTP 500 again",
+                now,
+                |attempts| {
+                    assert_eq!(attempts, 2);
+                    second
+                },
+            )
+            .unwrap();
+        let all = storage.list_failed_sync_entries(None, 10).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].attempts, 2);
+        assert_eq!(all[0].last_error, "HTTP 500 again");
+        assert_eq!(all[0].next_attempt_at, second.to_rfc3339());
+        assert_eq!(all[0].first_failed_at, now.to_rfc3339());
+
+        storage
+            .remove_failed_sync_entry("01M1RKPBQ7JNSQ9DWFTYZT8QYZ")
+            .unwrap();
+        assert!(storage
+            .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
     }
 }

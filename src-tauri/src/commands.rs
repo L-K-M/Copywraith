@@ -819,7 +819,7 @@ pub async fn sync_now(
     // progress page by page. Cancelling it at a fixed time made a large
     // history impossible to finish. Waiting for a pull already running in the
     // background loop also no longer turns into a timeout.
-    match sync_client.pull_new_entries(&storage).await {
+    match sync_client.pull_new_entries_retrying_all(&storage).await {
         Ok(result) => {
             let _ = app.emit("sync-endpoint-status", &result.endpoint_status);
             if result.pulled > 0 {
