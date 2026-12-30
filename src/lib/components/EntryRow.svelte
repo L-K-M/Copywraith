@@ -688,7 +688,13 @@
 		text-align: right;
 	}
 
+	/*
+	 * The hidden date is positioned absolutely. Without a positioned parent in
+	 * the row it leaves the scrolling list and makes the window taller, and the
+	 * next scrollIntoView then pushes the filter bar out of sight.
+	 */
 	.entry-row.mobile .time {
+		position: relative;
 		font-size: 16px;
 	}
 
