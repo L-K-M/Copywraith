@@ -123,7 +123,8 @@ entropy/heuristic checks. Categories include:
   reverse-domain name, a plain hex build-folder name, or split at `_`, `-`,
   `.` or space into words, numbers, short letter/digit mixes up to seven
   characters and hex pieces. A longer random mix such as `9Lw4Tn8R` is then
-  checked with the standalone rule. Root-relative
+  checked with the standalone rule. This piece splitting applies only to path
+  components, not to tokens outside a path. Root-relative
   `/…` paths need a known first folder (`Users`, `home`, `root`, `tmp`, `var`,
   `etc`, `opt`, `usr`, `srv`, `mnt`, `media`, `private`, `Volumes`,
   `Applications`, `Library`, `System`, `storage`, `sdcard`, `data` and other
