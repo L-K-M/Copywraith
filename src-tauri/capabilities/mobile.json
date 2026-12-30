@@ -4,6 +4,8 @@
 	"description": "Permissions for Copywraith on mobile (Android/iOS)",
 	"platforms": ["android", "iOS"],
 	"permissions": [
-		"core:default"
+		"core:default",
+		"copywraith-share-target:allow-register-listener",
+		"copywraith-share-target:allow-remove-listener"
 	]
 }

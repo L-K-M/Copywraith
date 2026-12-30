@@ -239,6 +239,7 @@ mod settings_projection_tests {
         }
         .apply_to(&existing);
         assert_eq!(cleared.api_key, "");
+        assert!(!SettingsForFrontend::from(&cleared).has_api_key);
     }
 }
 

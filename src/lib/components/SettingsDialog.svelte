@@ -276,7 +276,7 @@
 				id="server-password"
 				type="password"
 				class="s7-input"
-				placeholder={hasSavedApiKey ? 'Saved password (leave empty to keep)' : 'Password from admin UI'}
+				placeholder={hasSavedApiKey ? 'Saved' : 'Password from admin UI'}
 				bind:value={apiKey}
 				disabled={removeApiKey}
 				aria-invalid={apiKeyError ? 'true' : undefined}
@@ -301,8 +301,12 @@
 				<div class="field-error" role="alert">{apiKeyError}</div>
 			{/if}
 			<div class="field-hint">
-				Use the same password configured on the server admin UI. Copywraith sends it as an
-				Authorization: Bearer header. The saved password is never sent back to this window.
+				{#if hasSavedApiKey}
+					Leave this empty to keep the saved password.
+				{:else}
+					Use the same password configured on the server admin UI. Copywraith sends it as an
+					Authorization: Bearer header.
+				{/if}
 			</div>
 		</div>
 
