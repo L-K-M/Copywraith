@@ -22,6 +22,12 @@ const HISTORY_EXPORT_VERSION: u32 = 1;
 const HISTORY_EXPORT_PAGE_SIZE: usize = 200;
 const HISTORY_IMPORT_BATCH_SIZE: usize = 100;
 
+/// The `synced` value of an imported clip: nothing to send. A push carries the
+/// clip's star and the server dates it now, so sending an old backup would take
+/// away stars that were set after it was made and move its clips to the top of
+/// the list on every other device. A clip that is starred here is sent as usual.
+const IMPORTED_SYNCED: i32 = 1;
+
 /// Own record types for the on-disk format. They are intentionally separate
 /// from `ClipboardEntry` so adding fields to the model later cannot change an
 /// older backup's checksum or make it unreadable. Unknown fields are ignored
@@ -1204,7 +1210,7 @@ impl LocalStorage {
                         record.source_app,
                         record.starred as i32,
                         sensitive as i32,
-                        0i32,
+                        IMPORTED_SYNCED,
                         record.local_only as i32,
                         created_at,
                         updated_at,
@@ -1228,7 +1234,7 @@ impl LocalStorage {
                         record.source_app,
                         record.starred as i32,
                         sensitive as i32,
-                        0i32,
+                        IMPORTED_SYNCED,
                         created_at,
                         updated_at,
                     ],
@@ -2021,12 +2027,38 @@ mod tests {
             Some(&bytes[..])
         );
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 3);
-        assert_eq!(target.get_unsynced_entries().unwrap().len(), 3);
+        assert!(target.get_unsynced_entries().unwrap().is_empty());
 
         let repeated = target.import_history_file(&path).unwrap();
         assert_eq!(repeated.imported, 0);
         assert_eq!(repeated.skipped, 3);
         assert_eq!(target.get_entries(10, 0, false, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_imported_clip_does_not_undo_a_star_the_server_has() {
+        // The backup is older than the star that another device gave the clip.
+        let (_source_dir, source) = temp_storage();
+        let clip = insert_text_entry(&source, "starred after the backup");
+        let (_export_dir, path, _) = export_file(&source, false);
+
+        let (_target_dir, target) = temp_storage();
+        assert_eq!(target.import_history_file(&path).unwrap().imported, 1);
+        assert!(
+            target.get_unsynced_entries().unwrap().is_empty(),
+            "a push would send the clip without its star and with the current time"
+        );
+
+        // The next pull tells this device about the star.
+        let hash = text_flavors("starred after the backup").payload_hash(ContentType::Text, None);
+        assert!(target
+            .apply_remote_star_state_by_content_hash(&hash, true)
+            .unwrap());
+        assert!(target.get_entry(&clip.id).unwrap().unwrap().starred);
+
+        // A star the user changes here still goes to the server.
+        assert!(!target.toggle_star(&clip.id).unwrap());
+        assert_eq!(target.get_unsynced_entries().unwrap().len(), 1);
     }
 
     #[test]

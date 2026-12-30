@@ -265,6 +265,10 @@
 			token = null;
 			await loadEntries();
 			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${formatPicturesAndFiles(result.blobs)} verified).`;
+			// An import is never pushed, so say where the clips are now.
+			if (result.imported > 0 && (primaryServerUrl.trim() || fallbackServerUrl.trim())) {
+				backupMessage += ' They stay on this device; a clip you star is sent to the server.';
+			}
 		} catch (e) {
 			console.error('Failed to import history:', e);
 			backupError = `History import failed: ${e}`;
@@ -475,8 +479,8 @@
 			<div class="section-divider"></div>
 			<div class="section-label">Backup</div>
 			<div class="field-hint backup-hint">
-				The file is readable by anyone who can open it. Passwords and tokens are left out
-				unless you tick the box.
+				The file is readable by anyone who can open it. Clips that look like passwords or
+				tokens are left out unless you tick the box.
 			</div>
 			<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
 				Include sensitive clips
