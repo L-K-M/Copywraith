@@ -47,6 +47,15 @@ const PRIVATE_CONTENT_MARKERS: &[&str] = &[
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const PRIVATE_CONTENT_MARKERS: &[&str] = &["x-kde-passwordManagerHint"];
 
+/// clipboard-rs gives the application that holds an X11 clipboard 500 ms for an
+/// answer and then reports an error, as it does at once when nobody holds it. An
+/// error after more than this is silence.
+#[cfg(target_os = "linux")]
+const SILENCE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often it is asked for its formats before its content is left alone.
+#[cfg(any(target_os = "linux", test))]
+const FORMAT_QUESTIONS: usize = 6;
+
 /// Windows clipboard history skips content whose DWORD value for this format
 /// is zero; a non-zero value explicitly allows it.
 #[cfg(target_os = "windows")]
@@ -138,14 +147,17 @@ impl NativeClipboard {
         #[cfg(target_os = "macos")]
         return read_consistent(macos::change_count, || self.read_payload(&context));
         #[cfg(not(target_os = "macos"))]
-        self.read_payload(&context)
+        unless_replaced_by_private(
+            || self.read_payload(&context),
+            || is_marked_private(&context),
+        )
     }
 
     fn read_payload(&self, context: &ClipboardContext) -> Result<ClipboardPayload> {
         // Check markers before requesting any payload. On macOS the enclosing
         // change-count guard discards the entire result if another app copies
         // while we check markers or read any of the representations.
-        if is_marked_private(context) {
+        if is_marked_private(context)? {
             return Ok(ClipboardPayload::Private);
         }
         if context
@@ -494,7 +506,53 @@ fn push_sensitive_marker(contents: &mut Vec<ClipboardContent>, sensitivity: Clip
     }
 }
 
-fn is_marked_private(context: &ClipboardContext) -> bool {
+/// Whether the source marked its content as private. On X11 only the source
+/// itself can tell, and a busy one may answer too late. That is not a "no": the
+/// next question, for the text, may well be answered.
+#[cfg(target_os = "linux")]
+fn is_marked_private(context: &ClipboardContext) -> Result<bool> {
+    has_private_marker(|| {
+        let asked = std::time::Instant::now();
+        match context.available_formats() {
+            Ok(formats) => Some(formats),
+            Err(_) if asked.elapsed() > SILENCE => None,
+            Err(_) => Some(Vec::new()),
+        }
+    })
+}
+
+/// `formats` returns nothing when a question was not answered in time.
+#[cfg(any(target_os = "linux", test))]
+fn has_private_marker(mut formats: impl FnMut() -> Option<Vec<String>>) -> Result<bool> {
+    (0..FORMAT_QUESTIONS)
+        .find_map(|_| formats())
+        .map(|formats| {
+            formats
+                .iter()
+                .any(|format| PRIVATE_CONTENT_MARKERS.contains(&format.as_str()))
+        })
+        .ok_or_else(|| {
+            "The source did not say whether its content is private, so it was not recorded".into()
+        })
+}
+
+/// Outside macOS nothing tells whether the clipboard changed during a read.
+/// Something private may have been copied while the parts of older content were
+/// read, so ask once more before the result is used.
+#[cfg(any(not(target_os = "macos"), test))]
+fn unless_replaced_by_private(
+    read: impl FnOnce() -> Result<ClipboardPayload>,
+    is_private: impl FnOnce() -> Result<bool>,
+) -> Result<ClipboardPayload> {
+    let payload = read()?;
+    if matches!(payload, ClipboardPayload::Private | ClipboardPayload::Empty) || !is_private()? {
+        return Ok(payload);
+    }
+    Ok(ClipboardPayload::Private)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_marked_private(context: &ClipboardContext) -> Result<bool> {
     let has_marker = PRIVATE_CONTENT_MARKERS
         .iter()
         .any(|marker| context.has(ContentFormat::Other((*marker).to_string())));
@@ -506,7 +564,7 @@ fn is_marked_private(context: &ClipboardContext) -> bool {
                 .get_buffer(CLIPBOARD_HISTORY_OPT_OUT)
                 .is_ok_and(|value| history_opt_out_denies(&value)));
 
-    has_marker
+    Ok(has_marker)
 }
 
 /// Interpret the `CanIncludeInClipboardHistory` DWORD: zero denies recording.
@@ -686,6 +744,55 @@ mod read_tests {
         );
         assert_eq!(result.unwrap(), "new content");
         assert!(read_consistent(|| 1, || Err::<(), _>("unreadable".into())).is_err());
+    }
+
+    #[test]
+    fn a_source_that_does_not_answer_in_time_is_asked_again() {
+        let marked = || {
+            Some(vec![
+                "UTF8_STRING".into(),
+                PRIVATE_CONTENT_MARKERS[0].into(),
+            ])
+        };
+        let mut answers = vec![None, None, marked()].into_iter();
+        assert_eq!(has_private_marker(|| answers.next().unwrap()), Ok(true));
+
+        let mut answers = vec![None, Some(vec!["UTF8_STRING".into()])].into_iter();
+        assert_eq!(has_private_marker(|| answers.next().unwrap()), Ok(false));
+        assert_eq!(has_private_marker(|| Some(Vec::new())), Ok(false));
+
+        // Silence is not a "no", however often it is asked.
+        let mut questions = 0;
+        let unanswered = has_private_marker(|| {
+            questions += 1;
+            None
+        });
+        assert!(unanswered.is_err());
+        assert_eq!(questions, FORMAT_QUESTIONS);
+    }
+
+    #[test]
+    fn a_secret_copied_during_a_read_is_not_recorded() {
+        let text = || {
+            Ok(ClipboardPayload::Flavors(ClipboardFlavors {
+                text_plain: Some("read a moment too late".into()),
+                ..Default::default()
+            }))
+        };
+        assert!(matches!(
+            unless_replaced_by_private(text, || Ok(true)),
+            Ok(ClipboardPayload::Private)
+        ));
+        assert!(unless_replaced_by_private(text, || Err("no answer".into())).is_err());
+        assert!(matches!(
+            unless_replaced_by_private(text, || Ok(false)),
+            Ok(ClipboardPayload::Flavors(_))
+        ));
+        // Nothing was read, so there is nothing to ask about.
+        assert!(matches!(
+            unless_replaced_by_private(|| Ok(ClipboardPayload::Empty), || unreachable!()),
+            Ok(ClipboardPayload::Empty)
+        ));
     }
 
     #[test]
