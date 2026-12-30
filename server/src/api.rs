@@ -629,26 +629,36 @@ async fn get_blob(
         raw_data
     };
 
-    let content_type = match entry.content_type {
+    let (content_type, inline_extension) = match entry.content_type {
         ContentType::Image => {
             let format = copywraith_core::content::detect_image_format(&data);
             match format {
-                Some("png") => "image/png",
-                Some("jpeg") => "image/jpeg",
-                Some("gif") => "image/gif",
-                Some("webp") => "image/webp",
-                _ => "application/octet-stream",
+                Some("png") => ("image/png", Some("png")),
+                Some("jpeg") => ("image/jpeg", Some("jpg")),
+                Some("gif") => ("image/gif", Some("gif")),
+                Some("webp") => ("image/webp", Some("webp")),
+                _ => ("application/octet-stream", None),
             }
         }
-        _ => "application/octet-stream",
+        _ => ("application/octet-stream", None),
+    };
+    let disposition = match inline_extension {
+        Some(extension) => format!("inline; filename=\"entry-{id}.{extension}\""),
+        None => format!("attachment; filename=\"entry-{id}.bin\""),
     };
 
-    Ok((
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, content_type)],
-        data,
-    )
-        .into_response())
+    let mut response = (StatusCode::OK, data).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_str(&disposition)
+            .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid Content-Disposition")))?,
+    );
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +916,90 @@ mod tests {
 
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn blob_responses_only_inline_detected_images() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfixture image pixels".to_vec();
+        let (image, _) = storage
+            .create_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(&copywraith_core::content::bytes_to_base64(&png_bytes)),
+                None,
+                None,
+                "blob-disposition-image",
+                None,
+            )
+            .unwrap();
+        let html_bytes = b"<html><script>alert(1)</script></html>".to_vec();
+        let (file, _) = storage
+            .create_entry(
+                ContentType::File,
+                &ClipboardFlavors::default(),
+                Some(&copywraith_core::content::bytes_to_base64(&html_bytes)),
+                None,
+                None,
+                "blob-disposition-file",
+                None,
+            )
+            .unwrap();
+
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        crypto.setup_password("fixture-password").unwrap();
+        let state = Arc::new(crate::AppState {
+            storage,
+            crypto: std::sync::Mutex::new(crypto),
+        });
+        let app = super::router().with_state(state);
+
+        let get = |id: &str| {
+            Request::get(format!("/entries/{id}/blob"))
+                .header(header::AUTHORIZATION, "Bearer fixture-password")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(get(&image.id)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let disposition = response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(disposition.starts_with("inline;"), "{disposition}");
+        assert!(disposition.contains(&image.id));
+
+        let response = app.oneshot(get(&file.id)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let disposition = response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(disposition.starts_with("attachment;"), "{disposition}");
+        assert!(disposition.contains(&file.id));
     }
 
     #[test]
