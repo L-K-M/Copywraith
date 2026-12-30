@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import type { ClipboardEntry } from '#lib/types.ts';
 	import {
 		pasteEntry,
@@ -38,6 +39,7 @@
 	let sensitivityBusy = $state(false);
 	let revealTimer: ReturnType<typeof setTimeout> | null = null;
 	let revealRequest = 0;
+	let contentColumn: HTMLDivElement | null = $state(null);
 
 	let displayText = $derived(revealedText ?? fetchedText ?? entry.full_text);
 	let visibleImageData = $derived(revealedImage ?? (entry.sensitive ? null : imageData));
@@ -195,6 +197,12 @@
 		} finally {
 			sensitivityBusy = false;
 		}
+		// The button that was pressed is gone now. Without this the keyboard
+		// would start over at the top of the window.
+		await tick();
+		contentColumn
+			?.querySelector<HTMLButtonElement>('.sensitive-tools button, .sensitivity-secondary button')
+			?.focus();
 	}
 
 	async function handlePaste() {
@@ -256,54 +264,59 @@
 			{/if}
 		</div>
 
-		<div class="content-display">
-			<div class="sensitive-tools" role="group" aria-label="Sensitivity controls">
+		<div class="content-column" class:sensitive={entry.sensitive} bind:this={contentColumn}>
+			<div class="content-display">
 				{#if entry.sensitive}
-					<Button onclick={handleReveal} disabled={revealBusy}>
-						{revealBusy ? 'Showing...' : isRevealed ? 'Hide' : 'Show'}
-					</Button>
-				{/if}
-				<Button
-					onclick={handleSensitiveDecision}
-					disabled={sensitivityBusy || (entry.sensitive && !hasRevealed)}
-					aria-describedby={entry.sensitive && !hasRevealed ? 'sensitive-decision-reason' : undefined}
-				>
-					{sensitivityBusy
-						? 'Saving...'
-						: entry.sensitive
-							? 'Not Sensitive on This Device'
-							: 'Mark as Sensitive on This Device'}
-				</Button>
-				{#if entry.sensitive && !hasRevealed}
-					<span id="sensitive-decision-reason" class="sensitive-hint">Show before choosing Not Sensitive.</span>
-				{/if}
-			</div>
-			{#if revealFailed}
-				<div class="reveal-error" role="alert">This entry could not be shown. Nothing was revealed.</div>
-			{/if}
-			{#if entry.has_image && imageSrc}
-				<div class="image-container">
-					<img src={imageSrc} alt="Clipboard preview" onerror={handleImageDecodeError} />
-				</div>
-			{:else if entry.has_image && imageFailed && !entry.sensitive}
-				<div class="empty-content failed" role="alert">
-					This image could not be loaded. The stored file may be missing.
-				</div>
-			{:else if entry.has_image && !entry.sensitive}
-				<div class="empty-content">Loading image...</div>
-			{:else if displayText}
-				<pre class="text-content" class:sensitive-content={entry.sensitive && !isRevealed}>{displayText}</pre>
-				{#if isLoadingFullText}
-					<div class="loading-more" role="status">Loading the rest of this entry...</div>
-				{:else if fullTextFailed}
-					<div class="loading-more failed" role="alert">
-						Showing a shortened version — the rest of this entry could not be loaded.
+					<div class="sensitive-tools" role="group" aria-label="Sensitivity controls">
+						<Button onclick={handleReveal} disabled={revealBusy}>
+							{revealBusy ? 'Showing...' : isRevealed ? 'Hide' : 'Show'}
+						</Button>
+						<Button
+							onclick={handleSensitiveDecision}
+							disabled={sensitivityBusy || !hasRevealed}
+							aria-describedby={!hasRevealed ? 'sensitive-decision-reason' : undefined}
+						>
+							{sensitivityBusy ? 'Saving...' : 'Not Sensitive on This Device'}
+						</Button>
+						{#if !hasRevealed}
+							<span id="sensitive-decision-reason" class="sensitive-hint">Show before choosing Not Sensitive.</span>
+						{/if}
 					</div>
 				{/if}
-			{:else if entry.preview}
-				<pre class="text-content" class:sensitive-content={entry.sensitive && !isRevealed}>{entry.preview}</pre>
-			{:else}
-				<div class="empty-content">No displayable content</div>
+				{#if revealFailed}
+					<div class="reveal-error" role="alert">This entry could not be shown. Nothing was revealed.</div>
+				{/if}
+				{#if entry.has_image && imageSrc}
+					<div class="image-container">
+						<img src={imageSrc} alt="Clipboard preview" onerror={handleImageDecodeError} />
+					</div>
+				{:else if entry.has_image && imageFailed && !entry.sensitive}
+					<div class="empty-content failed" role="alert">
+						This image could not be loaded. The stored file may be missing.
+					</div>
+				{:else if entry.has_image && !entry.sensitive}
+					<div class="empty-content">Loading image...</div>
+				{:else if displayText}
+					<pre class="text-content" class:sensitive-content={entry.sensitive && !isRevealed}>{displayText}</pre>
+					{#if isLoadingFullText}
+						<div class="loading-more" role="status">Loading the rest of this entry...</div>
+					{:else if fullTextFailed}
+						<div class="loading-more failed" role="alert">
+							Showing a shortened version — the rest of this entry could not be loaded.
+						</div>
+					{/if}
+				{:else if entry.preview}
+					<pre class="text-content" class:sensitive-content={entry.sensitive && !isRevealed}>{entry.preview}</pre>
+				{:else}
+					<div class="empty-content">No displayable content</div>
+				{/if}
+			</div>
+			{#if !entry.sensitive}
+				<div class="sensitivity-secondary">
+					<Button onclick={handleSensitiveDecision} disabled={sensitivityBusy}>
+						{sensitivityBusy ? 'Saving...' : 'Mark as Sensitive on This Device'}
+					</Button>
+				</div>
 			{/if}
 		</div>
 
@@ -339,14 +352,28 @@
 		color: #444;
 	}
 
-	.content-display {
+	/* The content and its buttons share this height, so the actions below stay
+	   inside a 480px window. */
+	.content-column {
+		--image-max: 192px;
+		display: flex;
+		flex-direction: column;
 		margin-top: 8px;
+		max-height: 240px;
+	}
+
+	/* A sensitive entry has one more line of details above. */
+	.content-column.sensitive {
+		--image-max: 178px;
+		max-height: 222px;
+	}
+
+	.content-display {
 		border: 1px solid #000;
 		border-right-color: #fff;
 		border-bottom-color: #fff;
 		background: #fff;
 		min-height: 60px;
-		max-height: 240px;
 		overflow-y: auto;
 	}
 
@@ -370,6 +397,19 @@
 		align-self: center;
 		color: #666;
 		font-size: 10px;
+	}
+
+	.sensitivity-secondary {
+		--system7-control-font-size: 12px;
+		display: flex;
+		justify-content: flex-end;
+		margin-top: 4px;
+	}
+
+	.sensitivity-secondary :global(.sys7-btn) {
+		min-height: 24px;
+		padding: 2px 8px 1px;
+		border-radius: 4px;
 	}
 
 	.reveal-error {
@@ -397,7 +437,7 @@
 
 	.image-container img {
 		max-width: 100%;
-		max-height: 220px;
+		max-height: var(--image-max);
 		image-rendering: auto;
 	}
 
@@ -458,10 +498,14 @@
 			padding: 0;
 		}
 
-		.preview-content:not(.mobile) .content-display {
+		.preview-content:not(.mobile) .content-column {
+			--image-max: 72px;
 			margin-top: 4px;
-			min-height: 40px;
 			max-height: 120px;
+		}
+
+		.preview-content:not(.mobile) .content-display {
+			min-height: 40px;
 		}
 
 		.preview-content:not(.mobile) .actions {
@@ -482,13 +526,12 @@
 	 * The text box is capped so the whole dialog fits the viewport: 93px is
 	 * the backdrop margin plus the dialog frame, title bar and body padding,
 	 * 3px covers the box border and rounding (96px in landscape), and portrait
-	 * also reserves 332px for five meta rows, the sensitivity controls and two
-	 * button rows (428px).
+	 * also reserves 236px for five meta rows and two button rows (332px).
 	 * The flex column below still shrinks the box if that estimate is off.
 	 */
 	.preview-content.mobile {
 		--preview-box-max: calc(
-			100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 428px
+			100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 332px
 		);
 		display: flex;
 		flex-direction: column;
@@ -500,7 +543,7 @@
 	@supports (height: 100dvh) {
 		.preview-content.mobile {
 			--preview-box-max: calc(
-				100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 428px
+				100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 332px
 			);
 		}
 	}
@@ -519,6 +562,16 @@
 	.mobile .sensitive-hint {
 		font-size: 16px;
 		line-height: 20px;
+	}
+
+	.mobile .sensitivity-secondary {
+		--system7-control-font-size: 16px;
+		margin-top: 6px;
+	}
+
+	.mobile .sensitivity-secondary :global(.sys7-btn) {
+		min-height: 44px;
+		padding: 4px 10px 3px;
 	}
 
 	.mobile .reveal-error {
@@ -545,7 +598,8 @@
 		overflow-wrap: anywhere;
 	}
 
-	.mobile .content-display {
+	.mobile .content-column {
+		--image-max: calc(var(--preview-box-max) - 68px);
 		flex: 0 1 auto;
 		min-height: 96px;
 		max-height: var(--preview-box-max);
@@ -561,10 +615,6 @@
 		padding: 8px;
 		word-break: normal;
 		overflow-wrap: anywhere;
-	}
-
-	.mobile .image-container img {
-		max-height: calc(var(--preview-box-max) - 8px);
 	}
 
 	.mobile .empty-content,
@@ -625,9 +675,13 @@
 			padding: 0;
 		}
 
-		.mobile .content-display {
+		.mobile .content-column {
 			grid-area: content;
 			margin-top: 0;
+			min-height: 0;
+		}
+
+		.mobile .content-display {
 			min-height: 0;
 		}
 

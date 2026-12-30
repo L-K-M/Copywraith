@@ -50,7 +50,9 @@
 	let imageVisible = $state(false);
 
 	// Metadata refreshes replace entry objects without changing their image.
-	let imageEntryId = $derived(entry.has_image ? entry.id : null);
+	// A locally sensitive image must not even keep its decoded thumbnail in the
+	// row's memory; clearing the answer fetches it again without a restart.
+	let imageEntryId = $derived(entry.has_image && !entry.sensitive ? entry.id : null);
 
 	// The mobile time column fits about three characters, not a date.
 	let relativeTime = $derived(
@@ -72,7 +74,7 @@
 			: $filterText
 	);
 	let rowPreview = $derived(
-		entry.has_image ? null : buildRowPreview(entry.preview, entry.full_text, literalQuery, entry.sensitive)
+		entry.has_image && !entry.sensitive ? null : buildRowPreview(entry.preview, entry.full_text, literalQuery, entry.sensitive)
 	);
 
 	// Only fetch a row's image once the row is on (or near) screen. Loading every
@@ -102,7 +104,13 @@
 
 	$effect(() => {
 		const id = imageEntryId;
-		if (!id || !imageVisible) return;
+		if (!id) {
+			imageData = null;
+			imageLoading = false;
+			imageFailed = false;
+			return;
+		}
+		if (!imageVisible) return;
 
 		let disposed = false;
 
@@ -255,7 +263,7 @@
 			{#if quickKey !== null}
 				<span class="quick-key" aria-hidden="true">{quickKey}</span>
 			{/if}
-			{#if entry.has_image && imageSrc}
+			{#if entry.has_image && !entry.sensitive && imageSrc}
 				<div class="image-preview">
 					<!--
 						A blob can be truncated, corrupt, or in a format this WebView
@@ -269,11 +277,11 @@
 						onerror={handleImageDecodeError}
 					/>
 				</div>
-			{:else if entry.has_image && imageLoading}
+			{:else if entry.has_image && !entry.sensitive && imageLoading}
 				<div class="text-preview muted">[Loading image...]</div>
-			{:else if entry.has_image && imageFailed}
+			{:else if entry.has_image && !entry.sensitive && imageFailed}
 				<div class="text-preview muted">[Image unavailable]</div>
-			{:else if entry.has_image}
+			{:else if entry.has_image && !entry.sensitive}
 				<div class="text-preview muted">[Image]</div>
 			{:else if rowPreview}
 				<div
