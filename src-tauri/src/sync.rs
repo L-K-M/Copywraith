@@ -9,7 +9,10 @@ use copywraith_core::content::{bytes_to_base64, hash_bytes};
 use copywraith_core::models::{ClipboardEntry, ClipboardFlavors, ContentType};
 use serde::Serialize;
 
-use crate::{models::Settings, storage::LocalStorage};
+use crate::{
+    models::Settings,
+    storage::{LocalStorage, RemoteReconcile},
+};
 
 /// Where the most recent sync attempt ended up, as shown in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1437,9 +1440,14 @@ impl SyncClient {
             remote_flavors.payload_hash(remote.entry.content_type, None)
         };
 
-        if storage.has_content_hash(&content_hash)? {
-            storage.apply_remote_star_state_by_content_hash(&content_hash, remote.entry.starred)?;
-            return Ok(IngestOutcome::AlreadyPresent);
+        match storage.reconcile_remote_entry_by_content_hash(
+            &content_hash,
+            remote.entry.updated_at,
+            remote.entry.starred,
+        )? {
+            RemoteReconcile::Revived => return Ok(IngestOutcome::Inserted),
+            RemoteReconcile::Existing => return Ok(IngestOutcome::AlreadyPresent),
+            RemoteReconcile::NotFound => {}
         }
 
         if remote.entry.blob_hash.is_some() && blob_data.is_none() {

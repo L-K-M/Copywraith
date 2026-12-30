@@ -4,7 +4,9 @@ use tauri::{Emitter, State};
 #[cfg(target_os = "android")]
 use tauri::Manager;
 
-use crate::models::{EntryForFrontend, SettingsForFrontend, SettingsUpdate};
+use crate::models::{
+    DeletedEntryForFrontend, EntryForFrontend, SettingsForFrontend, SettingsUpdate,
+};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -195,6 +197,45 @@ pub async fn toggle_star(state: State<'_, AppState>, id: String) -> Result<bool,
 #[tauri::command]
 pub async fn delete_entry(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     state.storage.delete_entry(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn restore_entry(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.storage.restore_entry(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_deleted_entries(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<DeletedEntryForFrontend>, String> {
+    let entries = state
+        .storage
+        .get_deleted_entries(limit.unwrap_or(100))
+        .map_err(|e| e.to_string())?;
+    Ok(entries
+        .into_iter()
+        .map(|deleted| DeletedEntryForFrontend {
+            entry: project_entry(deleted.entry),
+            deleted_at: deleted.deleted_at.to_rfc3339(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn delete_entry_permanently(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .storage
+        .delete_entry_permanently(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn empty_graveyard(state: State<'_, AppState>) -> Result<usize, String> {
+    state.storage.empty_graveyard().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

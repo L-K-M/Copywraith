@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Button, MovableDialog } from '@lkmc/system7-ui';
 	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
+	import GraveyardDialog from '#lib/components/GraveyardDialog.svelte';
 	import { TauriService } from '#lib/tauri.ts';
 	import { isMobile } from '#lib/util/platform.ts';
 	import { notify } from '#lib/util/notifications.ts';
@@ -33,6 +34,7 @@
 	// not the usual in-process grab (i.e. on a Wayland session).
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
 	let showLicenses = $state(false);
+	let showGraveyard = $state(false);
 
 	onMount(() => {
 		void loadSettings();
@@ -393,6 +395,15 @@
 		{/if}
 
 		<div class="section-divider"></div>
+		<div class="section-label">History</div>
+		<div class="field-hint">
+			Deleted clips rest in the graveyard for 24 hours before they are removed for good.
+		</div>
+		<div class="settings-actions inline-actions">
+			<Button onclick={() => (showGraveyard = true)}>Open Graveyard</Button>
+		</div>
+
+		<div class="section-divider"></div>
 		<div class="section-label">About</div>
 		<div class="field-hint">
 			Copywraith's own code is public domain (Unlicense). Bundled third-party components keep
@@ -430,6 +441,10 @@
 
 {#if showLicenses}
 	<LicensesDialog onclose={() => (showLicenses = false)} />
+{/if}
+
+{#if showGraveyard}
+	<GraveyardDialog onclose={() => (showGraveyard = false)} />
 {/if}
 
 <style>

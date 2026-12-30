@@ -17,6 +17,11 @@ export interface ClipboardEntry {
 	source_app: string | null;
 }
 
+export interface DeletedEntry {
+	entry: ClipboardEntry;
+	deleted_at: string;
+}
+
 export interface Settings {
 	server_url_primary: string;
 	server_url_fallback: string;
