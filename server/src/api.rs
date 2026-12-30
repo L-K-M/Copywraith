@@ -1456,8 +1456,9 @@ mod tests {
                 "at most two derivations may run at once, saw {}",
                 stats.max_active
             );
-            // Let the bounded derivations finish before the test ends.
-            for _ in 0..500 {
+            // Let the bounded derivations finish before the test ends. A busy
+            // machine needs many seconds for each of them.
+            for _ in 0..6000 {
                 if crate::crypto::verify_password_stats(wrong).active == 0 {
                     break;
                 }
