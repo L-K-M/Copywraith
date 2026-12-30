@@ -14,6 +14,7 @@ const ENTRY_SELECT_COLUMNS: &str =
 pub struct LocalStorage {
     db: Mutex<Connection>,
     blob_dir: std::path::PathBuf,
+    paste_files_dir: std::path::PathBuf,
 }
 
 /// The server's identity for an entry being pulled into local storage.
@@ -154,16 +155,76 @@ fn backfill_flavor_columns(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long a copy made for pasting to another program is kept.
+const PASTE_FILE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove paste copies whose blob no longer exists or that are more than a day
+/// old. Runs at startup, outside the database lock.
+fn cleanup_paste_files(paste_files_dir: &Path, blob_dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(paste_files_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let hash = entry.file_name();
+        let hash = hash.to_string_lossy();
+        if !copywraith_core::content::is_valid_hash(&hash)
+            || !blob_dir.join(hash.as_ref()).is_file()
+        {
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        let mut remaining = 0usize;
+        for file in files.flatten() {
+            let file_path = file.path();
+            let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else {
+                continue;
+            };
+            let stale = match file_meta.modified() {
+                Ok(modified) => now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > PASTE_FILE_MAX_AGE),
+                Err(_) => true,
+            };
+            if !file_meta.file_type().is_file() || stale {
+                if file_meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(&file_path);
+                } else {
+                    let _ = std::fs::remove_file(&file_path);
+                }
+            } else {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 {
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
+}
+
 impl LocalStorage {
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
         let db_path = data_dir.join("copywraith.db");
         let blob_dir = data_dir.join("blobs");
+        let paste_files_dir = data_dir.join("paste-files");
         std::fs::create_dir_all(&blob_dir)?;
+        std::fs::create_dir_all(&paste_files_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
             std::fs::set_permissions(&blob_dir, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&paste_files_dir, std::fs::Permissions::from_mode(0o700))?;
         }
 
         let conn = Connection::open(&db_path)?;
@@ -221,10 +282,12 @@ impl LocalStorage {
         ensure_entries_column(&conn, "search_text", "TEXT")?;
 
         backfill_flavor_columns(&conn)?;
+        cleanup_paste_files(&paste_files_dir, &blob_dir, std::time::SystemTime::now());
 
         Ok(Self {
             db: Mutex::new(conn),
             blob_dir,
+            paste_files_dir,
         })
     }
 
@@ -571,6 +634,9 @@ impl LocalStorage {
                 if count == 0 {
                     let blob_path = self.blob_dir.join(hash);
                     let _ = std::fs::remove_file(blob_path);
+                    if copywraith_core::content::is_valid_hash(hash) {
+                        let _ = std::fs::remove_dir_all(self.paste_files_dir.join(hash));
+                    }
                 }
             }
         }
@@ -588,6 +654,45 @@ impl LocalStorage {
         } else {
             Ok(None)
         }
+    }
+
+    /// Copy a stored blob into the app's private paste-files folder so another
+    /// program can open it after a paste. Uses the blob hash as the folder so
+    /// the same file pasted twice reuses the copy when its size is right.
+    pub fn materialize_paste_file(
+        &self,
+        blob_hash: &str,
+        file_name: &str,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        if !copywraith_core::content::is_valid_hash(blob_hash) {
+            anyhow::bail!("Invalid blob hash: {}", blob_hash);
+        }
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains(['/', '\\'])
+        {
+            anyhow::bail!("Invalid paste file name: {}", file_name);
+        }
+        let bytes = self.get_blob(blob_hash)?.ok_or_else(|| {
+            anyhow::anyhow!("The shared file's data is missing from local storage")
+        })?;
+        let dir = self.paste_files_dir.join(blob_hash);
+        let path = dir.join(file_name);
+        if std::fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        {
+            return Ok(path);
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&path, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(path)
     }
 
     pub fn get_most_recent_entry(&self) -> anyhow::Result<Option<ClipboardEntry>> {
@@ -1250,5 +1355,89 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn paste_files_live_under_data_and_are_cleaned_with_their_entry_or_age() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"shared file bytes";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let flavors = ClipboardFlavors {
+            file_list: Some(vec!["report.pdf".into()]),
+            ..Default::default()
+        };
+        let content_hash = flavors.payload_hash(ContentType::File, Some(&hash));
+        let entry = storage
+            .insert_entry(
+                ContentType::File,
+                &flavors,
+                Some(bytes),
+                &content_hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        let pasted = storage.materialize_paste_file(&hash, "report.pdf").unwrap();
+        assert!(pasted.starts_with(dir.path().join("paste-files").join(&hash)));
+        assert_eq!(std::fs::read(&pasted).unwrap(), bytes);
+
+        // Same file and right size: the existing copy is reused, not rewritten.
+        std::fs::write(&pasted, b"changed same size").unwrap();
+        assert_eq!(
+            storage.materialize_paste_file(&hash, "report.pdf").unwrap(),
+            pasted
+        );
+        assert_eq!(std::fs::read(&pasted).unwrap(), b"changed same size");
+
+        // Make the copy stale, then reopen: startup removes it.
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pasted)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        drop(storage);
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        assert!(
+            !pasted.exists(),
+            "a copy older than a day is removed at start"
+        );
+
+        // Materialising again and deleting the entry removes both copy and blob.
+        let pasted = storage.materialize_paste_file(&hash, "report.pdf").unwrap();
+        assert!(pasted.exists());
+        assert!(storage.delete_entry(&entry.id).unwrap());
+        assert!(!pasted.exists(), "the paste copy goes with its entry");
+        assert!(!dir.path().join("blobs").join(&hash).exists());
+
+        // A copy whose blob disappeared is also removed at start.
+        let orphan_bytes = b"orphan bytes";
+        let orphan_hash = copywraith_core::content::hash_bytes(orphan_bytes);
+        let flavors = ClipboardFlavors {
+            file_list: Some(vec!["orphan.txt".into()]),
+            ..Default::default()
+        };
+        let content_hash = flavors.payload_hash(ContentType::File, Some(&orphan_hash));
+        storage
+            .insert_entry(
+                ContentType::File,
+                &flavors,
+                Some(orphan_bytes),
+                &content_hash,
+                None,
+            )
+            .unwrap();
+        let orphan = storage
+            .materialize_paste_file(&orphan_hash, "orphan.txt")
+            .unwrap();
+        std::fs::remove_file(dir.path().join("blobs").join(&orphan_hash)).unwrap();
+        drop(storage);
+        let _storage = LocalStorage::new(dir.path()).unwrap();
+        assert!(
+            !orphan.exists(),
+            "a copy without its blob is removed at start"
+        );
     }
 }

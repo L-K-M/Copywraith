@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use tauri::{Emitter, State};
 
-#[cfg(any(target_os = "android", desktop))]
+#[cfg(target_os = "android")]
 use tauri::Manager;
 
 use crate::models::{EntryForFrontend, Settings};
@@ -224,8 +224,7 @@ pub async fn paste_entry(
                 let Some(files) = flavors.file_list.as_deref() else {
                     return Err("This entry has no files to paste".to_string());
                 };
-                let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-                let files = desktop_paste_file_paths(&cache_dir, &state.storage, &entry, files)?;
+                let files = desktop_paste_file_paths(&state.storage, &entry, files)?;
                 paste::write_and_paste_files(&app, &files, entry.sensitive.into())?;
             }
             _ => {
@@ -247,15 +246,18 @@ pub async fn paste_entry(
     Ok(())
 }
 
+/// User-facing error for a relative path with no local blob (for example a
+/// Windows path copied on one computer and pasted on another).
+const FOREIGN_PASTE_FILE_ERROR: &str = "This file is on another device and can't be pasted here.";
+
 /// File paths to put on the clipboard for a desktop paste.
 ///
 /// Paths copied from a file manager are already absolute local files. A file
 /// shared from Android stores only its display name and the bytes in the blob
-/// store, so those bytes are written to a cache folder with a safe file name
-/// and the real path is pasted instead of an invalid relative `file://` URI.
+/// store, so those bytes are copied into the app data folder under a safe file
+/// name and the real path is pasted instead of an invalid relative URI.
 #[cfg(desktop)]
 fn desktop_paste_file_paths(
-    cache_dir: &std::path::Path,
     storage: &crate::storage::LocalStorage,
     entry: &copywraith_core::models::ClipboardEntry,
     files: &[String],
@@ -266,33 +268,28 @@ fn desktop_paste_file_paths(
     {
         return Ok(files.to_vec());
     }
-    if files.len() != 1 {
-        return Err("Shared file entries with more than one path cannot be pasted yet".to_string());
-    }
     let Some(hash) = entry.blob_hash.as_deref() else {
-        return Ok(files.to_vec());
+        return Err(FOREIGN_PASTE_FILE_ERROR.to_string());
     };
-    let bytes = storage
-        .get_blob(hash)
-        .map_err(|e| e.to_string())?
-        .ok_or("The shared file's data is missing from local storage")?;
-    let path = materialize_shared_file(cache_dir, &entry.id, &files[0], &bytes)
-        .map_err(|e| format!("Could not prepare the shared file for pasting: {e}"))?;
+    if files.len() != 1 {
+        return Err("This entry has several files that cannot be pasted together.".to_string());
+    }
+    let name = safe_paste_file_name(&files[0]);
+    let path = storage
+        .materialize_paste_file(hash, &name)
+        .map_err(|e| e.to_string())?;
     Ok(vec![path.to_string_lossy().into_owned()])
 }
 
-#[cfg(desktop)]
-fn materialize_shared_file(
-    cache_dir: &std::path::Path,
-    entry_id: &str,
-    display_name: &str,
-    bytes: &[u8],
-) -> std::io::Result<std::path::PathBuf> {
-    let dir = cache_dir.join("paste-files").join(entry_id);
-    std::fs::create_dir_all(&dir)?;
+/// A single file name safe to write in the paste-files folder on every desktop.
+///
+/// Rejects path separators and control/bidi characters through
+/// `shared_file_display_name`, replaces characters Windows forbids, trims
+/// trailing spaces and dots, and prefixes Windows reserved device names
+/// (CON, PRN, AUX, NUL, COM1-9, LPT1-9) with an underscore.
+#[cfg(any(desktop, test))]
+fn safe_paste_file_name(display_name: &str) -> String {
     let name = shared_file_display_name(Some(display_name), std::path::Path::new("shared-file"));
-    // Android allows characters Windows does not; keep the file name usable
-    // on every desktop so pasting works on Windows too.
     let mut safe: String = name
         .chars()
         .map(|c| {
@@ -309,9 +306,27 @@ fn materialize_shared_file(
     if safe.is_empty() {
         safe = "shared-file".to_string();
     }
-    let path = dir.join(safe);
-    std::fs::write(&path, bytes)?;
-    Ok(path)
+    if is_windows_reserved_name(&safe) {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+#[cfg(any(desktop, test))]
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
 }
 
 #[tauri::command]
@@ -1319,7 +1334,7 @@ mod tests {
 
     #[cfg(desktop)]
     #[test]
-    fn shared_file_entry_is_materialised_for_desktop_paste() {
+    fn shared_file_entry_is_materialised_under_data_for_desktop_paste() {
         use super::desktop_paste_file_paths;
         use crate::storage::LocalStorage;
         use copywraith_core::content::hash_bytes;
@@ -1327,7 +1342,6 @@ mod tests {
 
         let data_dir = tempfile::tempdir().unwrap();
         let storage = LocalStorage::new(data_dir.path()).unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
         let bytes = b"%PDF-1.7 invented shared file";
         let hash = hash_bytes(bytes);
         let flavors = ClipboardFlavors {
@@ -1346,22 +1360,16 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let paths = desktop_paste_file_paths(
-            cache_dir.path(),
-            &storage,
-            &entry,
-            &["report: 2026?.pdf".into()],
-        )
-        .unwrap();
+        let paths =
+            desktop_paste_file_paths(&storage, &entry, &["report: 2026?.pdf".into()]).unwrap();
         assert_eq!(paths.len(), 1);
         let path = std::path::Path::new(&paths[0]);
         assert!(path.is_absolute());
-        assert!(path.starts_with(cache_dir.path()));
+        assert!(path.starts_with(data_dir.path().join("paste-files").join(&hash)));
         assert_eq!(path.file_name().unwrap(), "report_ 2026_.pdf");
         assert_eq!(std::fs::read(path).unwrap(), bytes);
 
         let unchanged = desktop_paste_file_paths(
-            cache_dir.path(),
             &storage,
             &entry,
             &["/Users/example/Documents/real.pdf".into()],
@@ -1370,22 +1378,57 @@ mod tests {
         assert_eq!(unchanged, ["/Users/example/Documents/real.pdf"]);
     }
 
+    #[test]
+    fn safe_paste_file_names_cannot_escape_and_prefix_windows_devices() {
+        use super::safe_paste_file_name;
+
+        assert_eq!(
+            safe_paste_file_name("../../secret/report.pdf"),
+            "report.pdf"
+        );
+        for (raw, expected) in [
+            ("CON", "_CON"),
+            ("con.txt", "_con.txt"),
+            ("PRN.pdf", "_PRN.pdf"),
+            ("aux.tar.gz", "_aux.tar.gz"),
+            ("NUL", "_NUL"),
+            ("COM1", "_COM1"),
+            ("com9.log", "_com9.log"),
+            ("LPT1.txt", "_LPT1.txt"),
+            ("lpt9", "_lpt9"),
+            ("COM0.txt", "COM0.txt"),
+            ("LPT10.txt", "LPT10.txt"),
+            ("report: 2026?.pdf", "report_ 2026_.pdf"),
+        ] {
+            assert_eq!(safe_paste_file_name(raw), expected, "{raw}");
+        }
+    }
+
     #[cfg(desktop)]
     #[test]
-    fn shared_file_names_cannot_escape_the_cache_folder() {
-        use super::materialize_shared_file;
+    fn a_foreign_path_without_a_blob_says_it_is_on_another_device() {
+        use super::{desktop_paste_file_paths, FOREIGN_PASTE_FILE_ERROR};
+        use crate::storage::LocalStorage;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let path = materialize_shared_file(
-            cache_dir.path(),
-            "01JQZ0R0000000000000000001",
-            "../../secret/report.pdf",
-            b"data",
-        )
-        .unwrap();
-        assert!(path.starts_with(cache_dir.path()));
-        assert_eq!(path.file_name().unwrap(), "report.pdf");
-        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        let data_dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(data_dir.path()).unwrap();
+        for files in [
+            vec!["C:\\Users\\me\\report.pdf".to_string()],
+            vec!["C:\\a.txt".to_string(), "C:\\b.txt".to_string()],
+        ] {
+            let flavors = ClipboardFlavors {
+                file_list: Some(files.clone()),
+                ..Default::default()
+            };
+            let content_hash = flavors.payload_hash(ContentType::File, None);
+            let entry = storage
+                .insert_entry(ContentType::File, &flavors, None, &content_hash, None)
+                .unwrap()
+                .unwrap();
+            let error = desktop_paste_file_paths(&storage, &entry, &files).unwrap_err();
+            assert_eq!(error, FOREIGN_PASTE_FILE_ERROR);
+        }
     }
 
     #[cfg(desktop)]
@@ -1398,7 +1441,6 @@ mod tests {
 
         let data_dir = tempfile::tempdir().unwrap();
         let storage = LocalStorage::new(data_dir.path()).unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
         let bytes = b"gone";
         let hash = hash_bytes(bytes);
         let flavors = ClipboardFlavors {
@@ -1418,9 +1460,7 @@ mod tests {
             .unwrap();
         std::fs::remove_file(data_dir.path().join("blobs").join(&hash)).unwrap();
 
-        let error =
-            desktop_paste_file_paths(cache_dir.path(), &storage, &entry, &["gone.txt".into()])
-                .unwrap_err();
+        let error = desktop_paste_file_paths(&storage, &entry, &["gone.txt".into()]).unwrap_err();
         assert!(error.contains("missing from local storage"), "{error}");
     }
 }
