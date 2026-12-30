@@ -2142,12 +2142,10 @@ mod tests {
     #[test]
     fn storage_usage_does_not_count_graveyard_rows_or_hold_the_lock_during_file_checks() {
         let (_dir, storage) = temp_storage();
-        storage
-            .db
-            .lock()
-            .unwrap()
-            .execute_batch("ALTER TABLE entries ADD COLUMN deleted_at TEXT;")
-            .unwrap();
+        {
+            let db = storage.db.lock().unwrap();
+            ensure_entries_column(&db, "deleted_at", "TEXT").unwrap();
+        }
         let active = insert_text(&storage, "active clip");
         let deleted = insert_text(&storage, "deleted clip");
         storage
