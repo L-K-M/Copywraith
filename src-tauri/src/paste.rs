@@ -149,7 +149,7 @@ pub(crate) fn write_and_paste_image(
 
 #[cfg(any(target_os = "macos", test))]
 const MODIFIER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const MODIFIER_RELEASE_WAIT_STEPS: usize = 20;
 
 /// Poll until no paste modifier is held, up to `max_waits` sleeps. Returns
