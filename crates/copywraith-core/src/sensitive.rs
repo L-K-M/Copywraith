@@ -6,6 +6,7 @@
 
 use std::sync::LazyLock;
 
+use base64::Engine;
 use regex::Regex;
 
 // ---------------------------------------------------------------------------
@@ -26,10 +27,14 @@ pub fn contains_sensitive_data(text: &str) -> bool {
         || check_ssn(text)
         || check_password_assignment(text)
         || check_api_keys(text)
+        || check_credentials_in_url(text)
+        || check_basic_auth(text)
+        || check_bearer_token(text)
         || check_private_key(text)
         || check_jwt(text)
         || check_aws_key(text)
         || check_generic_secret_assignment(text)
+        || check_recovery_phrase(text)
         || check_standalone_generated_secret(text)
 }
 
@@ -109,15 +114,232 @@ fn check_ssn(text: &str) -> bool {
 // Password / secret assignments in config-file-style text
 // ---------------------------------------------------------------------------
 
-static RE_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+// Core technical words also match camelCase names such as `userPassword` or
+// `refreshToken`; other-language labels are matched only as whole words.
+static RE_PASSWORD_CORE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?:password|passwd|pwd|secret|token|api_key|apikey|api[-_]?secret|auth[-_]?token|access[-_]?token|private[-_]?key|client[-_]?secret|database[-_]?url|db[-_]?password)\s*[:=]\s*\S+"#,
+        r#"(?i)(?:^|[^\p{L}\p{N}]|[a-z])(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|apikey|api[-_]?secret|auth[-_]?token|access[-_]?token|private[-_]?key|client[-_]?secret|database[-_]?url|db[-_]?password|aws[-_]?secret[-_]?access[-_]?key|credential)\s*["']?\s*(?:=>|[:=：])\s*(?:"([^"\n]{0,200})"|'([^'\n]{0,200})'|`([^`\n]{0,200})`|([^\s]{1,200}))"#,
+    )
+    .unwrap()
+});
+
+static RE_PASSWORD_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:^|[^\p{L}\p{N}])(?:passwort|kennwort|mot\s+de\s+passe|motdepasse|contraseña|clave\s+de\s+acceso|clave\s+secreta|senha|palavra[-_ ]?passe|parola\s+d['’]ordine|wachtwoord|пароль|токен|密码|口令|密钥|令牌|パスワード|暗証番号|秘密鍵|トークン|비밀번호|암호|비밀\s*키|토큰)\s*["']?\s*(?:=>|[:=：])\s*(?:"([^"\n]{0,200})"|'([^'\n]{0,200})'|`([^`\n]{0,200})`|([^\s]{1,200}))"#,
     )
     .unwrap()
 });
 
 fn check_password_assignment(text: &str) -> bool {
-    RE_PASSWORD.is_match(text)
+    [&*RE_PASSWORD_CORE, &*RE_PASSWORD_WORDS]
+        .into_iter()
+        .any(|pattern| {
+            pattern.captures_iter(text).any(|captures| {
+                (1..=4).any(|group| {
+                    captures.get(group).is_some_and(|value| {
+                        looks_like_assignment_secret(value.as_str(), group <= 3)
+                    })
+                })
+            })
+        })
+}
+
+/// Reject obvious code expressions, masks and documentation placeholders while
+/// keeping real passwords, including generated passwords with symbol runs.
+fn looks_like_assignment_secret(value: &str, quoted: bool) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if value
+        .chars()
+        .all(|c| matches!(c, '*' | '•' | '·' | '.' | '-' | '_'))
+    {
+        return false;
+    }
+    let lower = value.to_lowercase();
+    const PLACEHOLDERS: &[&str] = &[
+        "required",
+        "optional",
+        "omitted",
+        "hidden",
+        "redacted",
+        "null",
+        "none",
+        "nil",
+        "true",
+        "false",
+        "empty",
+        "unset",
+        "unknown",
+        "string",
+        "str",
+        "int",
+        "i32",
+        "u32",
+        "i64",
+        "u64",
+        "usize",
+        "isize",
+        "bool",
+        "boolean",
+        "number",
+        "float",
+        "f64",
+        "f32",
+        "char",
+        "option",
+        "vec",
+        "hashmap",
+        "password",
+        "secret",
+        "token",
+        "placeholder",
+        "example",
+        "change-me",
+        "changeme",
+        "erforderlich",
+        "obligatoire",
+        "requerido",
+        "obrigatório",
+        "обязательно",
+        "必须",
+        "必需",
+        "必須",
+    ];
+    if PLACEHOLDERS.contains(&lower.as_str()) {
+        return false;
+    }
+    if (value.starts_with("{{") && value.ends_with("}}"))
+        || (value.starts_with("${") && value.ends_with('}'))
+        || (value.starts_with('<') && value.ends_with('>'))
+    {
+        return false;
+    }
+    if quoted {
+        return true;
+    }
+    if value.chars().count() < 4 {
+        return false;
+    }
+
+    // Code-shaped expressions, not passwords with punctuation.
+    if value.starts_with("${") || value.starts_with("$(") {
+        return false;
+    }
+    if is_upper_env_var(value) {
+        return false;
+    }
+    if looks_like_code_expression(value) {
+        return false;
+    }
+    true
+}
+
+/// `$NAME` and `%NAME%` in capitals are shell/environment references.
+fn is_upper_env_var(value: &str) -> bool {
+    let name = if let Some(rest) = value.strip_prefix('$') {
+        rest
+    } else if let Some(rest) = value.strip_prefix('%') {
+        let Some(rest) = rest.strip_suffix('%') else {
+            return false;
+        };
+        rest
+    } else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_uppercase() || first == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn looks_like_code_expression(value: &str) -> bool {
+    // Trailing commas, semicolons and question marks appear around struct
+    // fields, calls and TypeScript annotations; they do not make a value a
+    // password.
+    let trimmed = value.trim_end_matches([',', ';', '?']);
+    let lower = trimmed.to_lowercase();
+
+    // `Option<String>`, `Vec<u8>`, etc.
+    if let Some(open) = trimmed.find('<') {
+        if trimmed.ends_with('>') && !trimmed.contains(char::is_whitespace) {
+            let prefix = &trimmed[..open];
+            let mut chars = prefix.chars();
+            if chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                && prefix
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.'))
+            {
+                return true;
+            }
+        }
+    }
+
+    // `parse(input)`, `env::var("API_KEY")`, `getpass.getpass()`, `foo()?`.
+    if trimmed.ends_with(')') {
+        if let Some(open) = trimmed.find('(') {
+            let prefix = &trimmed[..open];
+            if prefix
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+            {
+                return true;
+            }
+        }
+    }
+
+    // `string):` from a TypeScript parameter annotation.
+    const TYPE_NAMES: &[&str] = &[
+        "string", "str", "int", "i32", "u32", "i64", "u64", "usize", "isize", "bool", "boolean",
+        "number", "float", "f64", "f32", "char", "option", "vec", "hashmap",
+    ];
+    TYPE_NAMES.iter().any(|name| {
+        lower.strip_prefix(name).is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| !c.is_alphanumeric() && c != '_')
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Credentials embedded in URLs or Authorization headers
+// ---------------------------------------------------------------------------
+
+static RE_URL_CREDENTIALS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@[^/\s]+").unwrap());
+
+fn check_credentials_in_url(text: &str) -> bool {
+    RE_URL_CREDENTIALS.is_match(text)
+}
+
+static RE_BEARER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}").unwrap());
+
+fn check_bearer_token(text: &str) -> bool {
+    RE_BEARER.is_match(text)
+}
+
+static RE_BASIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBasic\s+([A-Za-z0-9+/]{8,}={0,2})").unwrap());
+
+fn check_basic_auth(text: &str) -> bool {
+    RE_BASIC.captures_iter(text).any(|captures| {
+        base64::engine::general_purpose::STANDARD
+            .decode(captures[1].as_bytes())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|decoded| {
+                let (user, password) = decoded.split_once(':')?;
+                Some(!user.is_empty() && !password.is_empty())
+            })
+            .unwrap_or(false)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -126,7 +348,7 @@ fn check_password_assignment(text: &str) -> bool {
 
 static RE_API_KEYS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:\b)(sk-[A-Za-z0-9]{20,}|pk_live_[A-Za-z0-9]{20,}|pk_test_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{20,}|sk_test_[A-Za-z0-9]{20,}|rk_live_[A-Za-z0-9]{20,}|rk_test_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36,}|gho_[A-Za-z0-9]{36,}|ghu_[A-Za-z0-9]{36,}|ghs_[A-Za-z0-9]{36,}|ghr_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,}|xoxb-[0-9A-Za-z\-]{20,}|xoxp-[0-9A-Za-z\-]{20,}|xoxo-[0-9A-Za-z\-]{20,}|xapp-[0-9A-Za-z\-]{20,}|glpat-[A-Za-z0-9\-_]{20,}|sq0atp-[A-Za-z0-9\-_]{20,}|sq0csp-[A-Za-z0-9\-_]{20,}|SG\.[A-Za-z0-9\-_]{22,}\.[A-Za-z0-9\-_]{22,}|key-[A-Za-z0-9]{20,}|sk-ant-api[A-Za-z0-9\-_]{20,})",
+        r"(?:\b)(sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|sk-ant-api[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|pk_live_[A-Za-z0-9]{20,}|pk_test_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{20,}|sk_test_[A-Za-z0-9]{20,}|rk_live_[A-Za-z0-9]{20,}|rk_test_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36,}|gho_[A-Za-z0-9]{36,}|ghu_[A-Za-z0-9]{36,}|ghs_[A-Za-z0-9]{36,}|ghr_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,}|xox[baposcd]-[0-9A-Za-z\-]{20,}|xapp-[0-9A-Za-z\-]{20,}|glpat-[A-Za-z0-9\-_]{20,}|sq0atp-[A-Za-z0-9\-_]{20,}|sq0csp-[A-Za-z0-9\-_]{20,}|SG\.[A-Za-z0-9\-_]{22,}\.[A-Za-z0-9\-_]{22,}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{20,}|key-[A-Za-z0-9]{20,}|https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{20,})",
     )
     .unwrap()
 });
@@ -185,6 +407,102 @@ fn check_generic_secret_assignment(text: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Wallet recovery / seed phrases
+// ---------------------------------------------------------------------------
+
+static RE_RECOVERY_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:seed\s+phrase|recovery\s+phrase|secret\s+recovery\s+phrase|seed\s+words|recovery\s+words|mnemonic|wallet\s+backup|wiederherstellungsphrase|seed[-\s]?phrase|mnemonik|phrase\s+de\s+récupération|phrase\s+mnémonique|graine|frase\s+de\s+recuperación|frase\s+semilla|mnemónico|frase\s+de\s+recuperação|frase\s+semente|mnemônico|сид-?фраза|фраза\s+восстановления|мнемоническая\s+фраза|助记词|恢复短语|种子短语|シードフレーズ|回復フレーズ|ニーモニック|복구\s*구문|시드\s*구문|니모닉|frase\s+di\s+recupero|frase\s+mnemonica|herstelzin|wachtwoordzin)\s*[:=：]\s*\s*(?:"([^"\n]{10,240})"|'([^'\n]{10,240})'|`([^`\n]{10,240})`|([^\n]{10,240}))"#,
+    )
+    .unwrap()
+});
+
+const MNEMONIC_WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
+
+static BIP39_ENGLISH: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| include_str!("bip39_english.txt").lines().collect());
+
+fn check_recovery_phrase(text: &str) -> bool {
+    for captures in RE_RECOVERY_LABEL.captures_iter(text) {
+        let phrase = (1..=4)
+            .find_map(|group| captures.get(group).map(|value| value.as_str()))
+            .unwrap_or("");
+        if is_mnemonic_phrase(phrase, false) {
+            return true;
+        }
+    }
+    is_mnemonic_phrase(text, true)
+}
+
+fn is_mnemonic_phrase(phrase: &str, bare: bool) -> bool {
+    let Some(words) = parse_mnemonic_words(phrase) else {
+        return false;
+    };
+    if bare {
+        // Only English BIP-39 phrases are detected without a label; other
+        // languages need one of the labels above. Phone keyboards may
+        // capitalise the first word.
+        return words.iter().all(|word| {
+            let lower = word.to_ascii_lowercase();
+            BIP39_ENGLISH.binary_search(&lower.as_str()).is_ok()
+        });
+    }
+    words.iter().all(|word| {
+        let len = word.chars().count();
+        (2..=16).contains(&len) && word.chars().all(|c| c.is_alphabetic())
+    })
+}
+
+/// Parse at most 48 tokens (a 24-word numbered list) so megabyte clips stay
+/// cheap. Supports plain word lists and wallet-style `1. word 2. word` lists.
+fn parse_mnemonic_words(phrase: &str) -> Option<Vec<&str>> {
+    let trimmed = phrase
+        .trim()
+        .trim_matches(['"', '\'', '`'])
+        .trim_end_matches(['.', ',', ';']);
+    let tokens: Vec<&str> = trimmed.split_whitespace().take(48).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut words = Vec::with_capacity(tokens.len());
+    if list_number(tokens[0]).is_some() {
+        let mut index = 0;
+        while index < tokens.len() {
+            let number = list_number(tokens[index])?;
+            if number != words.len() + 1 {
+                return None;
+            }
+            index += 1;
+            words.push(*tokens.get(index)?);
+            index += 1;
+        }
+    } else {
+        if tokens.iter().any(|token| list_number(token).is_some()) {
+            return None;
+        }
+        words.extend(tokens);
+    }
+
+    if !MNEMONIC_WORD_COUNTS.contains(&words.len()) {
+        return None;
+    }
+    Some(words)
+}
+
+fn list_number(token: &str) -> Option<usize> {
+    let digits = token.trim_end_matches(['.', ')', ':', '．']);
+    if digits.len() == token.len()
+        || digits.is_empty()
+        || digits.len() > 2
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
 // Standalone generated passwords
 // ---------------------------------------------------------------------------
 
@@ -203,7 +521,11 @@ fn check_standalone_generated_secret(text: &str) -> bool {
     if candidate.bytes().any(|b| !b.is_ascii_graphic()) {
         return false;
     }
-    if looks_like_url(candidate) || looks_like_email(candidate) || RE_UUID.is_match(candidate) {
+    if looks_like_url(candidate)
+        || looks_like_email(candidate)
+        || RE_UUID.is_match(candidate)
+        || looks_like_base64_plain_text(candidate)
+    {
         return false;
     }
 
@@ -237,6 +559,33 @@ fn check_standalone_generated_secret(text: &str) -> bool {
         && stats.entropy_bits >= 60.0
         && !has_lowercase_run(candidate, 4)
         && !has_single_edge_digit_run_with_long_alpha(candidate)
+}
+
+/// A long base64-looking string that decodes to readable prose with spaces is
+/// encoded text, not a generated secret. A base64 password without spaces or an
+/// API key with a known prefix still passes through the secret checks.
+fn looks_like_base64_plain_text(candidate: &str) -> bool {
+    if !candidate
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    let decoded = engine.decode(candidate).or_else(|_| {
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(candidate.trim_end_matches('='))
+    });
+    let Ok(bytes) = decoded else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    text.contains(' ')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' ' || c == '\n' || c == '\t')
+        && text.split_whitespace().count() >= 2
 }
 
 fn unquote(text: &str) -> &str {
@@ -533,5 +882,202 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000"
         ));
         assert!(!contains_sensitive_data("alice123@example.com"));
+        // Base64 of an ordinary sentence with spaces is not a secret.
+        assert!(!contains_sensitive_data("dGhlIHF1aWNrIGJyb3duIGZveA=="));
+    }
+
+    #[test]
+    fn detects_assignments_in_several_languages_and_quoted_spaces() {
+        for text in [
+            "Passwort: Sommer2026!",
+            "mot de passe = \"two words inside\"",
+            "contraseña: invierno-lago-42",
+            "senha = palavra-secreta-9",
+            "пароль: Зима2026!",
+            "密码：invented-value-42",
+            "パスワード=fixture-value-42",
+            "비밀번호: fixture-value-42",
+            "password = \"two words inside\"",
+            "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ] {
+            assert!(contains_sensitive_data(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn ignores_code_assignments_masks_and_placeholders() {
+        for text in [
+            "let token = parse(input);",
+            "const token = getToken(request);",
+            "password = hash_password(password)",
+            "api_key = env::var(\"API_KEY\")",
+            "token: Option<String>",
+            "token: Option<String>,",
+            "password: required",
+            "token: 5",
+            "password: no",
+            "The secret: be kind",
+            "password: $PASSWORD",
+            "api_key: ${API_KEY}",
+            "Password: ********",
+            "password: omitted",
+            "token = null",
+            "secret: false",
+            "password = \"\"",
+            "The seed phrase was printed on paper for safekeeping.",
+        ] {
+            assert!(!contains_sensitive_data(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn detects_modern_token_prefixes_and_credential_headers() {
+        for text in [
+            "sk-proj-BdenT0MXnKnTkAgiD4B8GbrFYw3L4qxj2aMbP1_9OVN00Qw_",
+            "sk-or-v1-2224c4f1589cc3baac347a94d6d89cd6b2c491a21e24280c",
+            "AIzam2zMl2kg4m1ghQT9KQkc19jNOKNufuIEbDI",
+            "hf_nrAVOYQXU7Uf32b6p51eW2HrstAHhqzoLL",
+            "Authorization: Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            "Basic dXNlcjpwYXNzd29yZA==",
+            "postgres://admin:fixturepass@db.example.org:5432/app",
+        ] {
+            assert!(contains_sensitive_data(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn detects_symbol_passwords_camel_case_json_and_arrows() {
+        let samples = [
+            "password: q7(Kd;x2]Lw!9",
+            "password: \"q7(Kd;x2]Lw!9\"",
+            "password: tr<ub>4dor&3",
+            "password: $ecret123",
+            "password: %7Kd%x2!",
+            "password => hunter2",
+            "userPassword: hunter2",
+            "refreshToken: abc123def",
+            "{\"password\": \"hunter2\"}",
+            "\"apiKey\": \"abc123def\"",
+            "'password' => 'hunter2'",
+            "password: A9!x#Lm2@Qz7",
+            "password: k8$Pw3^Rt5&Yb",
+            "password: m4*Nv7(Vc2)Xk",
+            "password: z1?Ts6>Ju9<He",
+            "password: b3[Lw8]Qp4{Rn",
+            "password: c5=Gd2+Hs7/Kf",
+            "password: d6;Jk9:La3\"Mv",
+            "password: e2,Wx5.Nb8~Pq",
+            "password: f7`Ty3\\Uo6!Zc",
+            "password: g1@Iy4#Tp7$Md",
+            "password: h9%Op2^We5&Xr",
+            "password: i4&As8*Df1(Jg",
+            "password: j0)Gh3?Zx6<Kc",
+            "password: l2]Vb9[Mn4}Tw",
+            "password: n8{Ui1|Yt5:Sd",
+            "password: o3/Pm6=Qw9,Rf",
+            "password: r7\\Ny4!Hm8;Kb",
+        ];
+        for text in samples {
+            assert!(contains_sensitive_data(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn ignores_common_words_and_lower_case_sentences() {
+        for text in [
+            "please send the report before the meeting tomorrow morning thanks and regards",
+            "thanks for the great dinner last night the kids loved the cake",
+            "kannst dir bitte noch schnell die neue adresse vom arzt merken danke",
+            "milk eggs bread butter cheese apples bananas onions garlic pasta rice beans",
+            "auth: oauth2",
+            "auth: basic",
+            "La clave: trabajar con calma",
+            "geheim: nur ein beispielsatz",
+            "segredo: apenas uma frase comum",
+            "jeton: un exemple ordinaire",
+        ] {
+            assert!(!contains_sensitive_data(text), "{text}");
+        }
+
+        let english = [
+            "please", "send", "the", "report", "before", "the", "meeting", "tomorrow", "morning",
+            "thanks", "and", "regards", "bring", "coffee", "for", "everyone", "in", "office",
+            "today", "later", "we", "will", "discuss", "plans",
+        ];
+        let german = [
+            "bitte",
+            "sende",
+            "den",
+            "bericht",
+            "vor",
+            "dem",
+            "termin",
+            "morgen",
+            "früh",
+            "danke",
+            "und",
+            "grüße",
+            "bringe",
+            "kaffee",
+            "für",
+            "alle",
+            "ins",
+            "büro",
+            "heute",
+            "später",
+            "wir",
+            "besprechen",
+            "die",
+            "pläne",
+        ];
+        for count in [12, 15, 18, 21, 24] {
+            for variant in 0..4 {
+                for (language, pool) in [("en", english), ("de", german)] {
+                    let words: Vec<&str> = (0..count)
+                        .map(|index| pool[(index + variant * 5) % pool.len()])
+                        .collect();
+                    let sentence = words.join(" ");
+                    assert_eq!(words.len(), count);
+                    assert!(
+                        !contains_sensitive_data(&sentence),
+                        "{language}: {sentence}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detects_labelled_and_bare_wallet_recovery_phrases() {
+        let phrase =
+            "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        for text in [
+            phrase.to_string(),
+            format!("seed phrase: {phrase}"),
+            format!("Wiederherstellungsphrase = \"{phrase}\""),
+            format!("phrase de récupération : {phrase}"),
+            format!("frase de recuperación: {phrase}"),
+            format!("сид-фраза: {phrase}"),
+            format!("助记词：{phrase}"),
+            format!("シードフレーズ: {phrase}"),
+            format!("복구 구문: {phrase}"),
+        ] {
+            assert!(contains_sensitive_data(&text), "{text}");
+        }
+        assert!(contains_sensitive_data(
+            "1. abandon 2. ability 3. able 4. about 5. above 6. absent 7. absorb 8. abstract 9. absurd 10. abuse 11. access 12. accident"
+        ));
+        assert!(contains_sensitive_data(
+            "Abandon ability able about above absent absorb abstract absurd abuse access accident"
+        ));
+        assert!(contains_sensitive_data(
+            "1. abandon\n2. ability\n3. able\n4. about\n5. above\n6. absent\n7. absorb\n8. abstract\n9. absurd\n10. abuse\n11. access\n12. accident"
+        ));
+        assert!(!contains_sensitive_data(
+            "abandon ability able about above absent absorb abstract absurd abuse access accident adjust"
+        ));
+        assert!(!contains_sensitive_data(
+            "please send me the report before the meeting tomorrow morning thanks a lot"
+        ));
     }
 }
