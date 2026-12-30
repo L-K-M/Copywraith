@@ -20,6 +20,13 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHER_STARTUP: Duration = Duration::from_millis(300);
 const PNG: &[u8] = include_bytes!("../../src-tauri/icons/32x32.png");
 
+/// An application that has not copied anything yet. After losing an X11
+/// clipboard, a context can process the delayed SelectionClear after it copies
+/// again and erase that new copy. Reusing it cannot model a new application.
+fn fresh_peer() -> ClipboardContext {
+    ClipboardContext::new().unwrap()
+}
+
 #[test]
 #[ignore = "requires an isolated native clipboard (Xvfb on Linux)"]
 fn native_clipboard_roundtrip_events_and_cleanup() {
@@ -160,14 +167,6 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     assert!(first_event(&peer, &receiver).contains("panicked"));
     assert!(matches!(adapter.monitor_status(), MonitorStatus::Failed(_)));
     adapter.stop_monitor().unwrap();
-}
-
-/// Another application that has not copied anything yet. When an X11 context
-/// loses the clipboard, its backend hears of it a moment later and then drops
-/// its data, even if it has copied again by then. A copy that follows one of the
-/// adapter's writes therefore comes from a context that never held the clipboard.
-fn fresh_peer() -> ClipboardContext {
-    ClipboardContext::new().unwrap()
 }
 
 /// What a monitor that was just started reports first. Nothing tells when its
@@ -554,15 +553,19 @@ fn own_writes_are_ignored_without_losing_external_copies() {
         ClipboardPayload::Flavors(_)
     ));
     // There is also no grace period that hides an immediate external copy.
-    let peer = fresh_peer();
-    adapter
-        .write_text("rapid copy", ClipboardSensitivity::Ordinary)
-        .unwrap();
-    peer.set_text("rapid copy".into()).unwrap();
-    let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
-        panic!("an immediate external copy must be captured")
-    };
-    assert_eq!(flavors.text_plain.as_deref(), Some("rapid copy"));
+    // Repeat the transition so the X11 ownership race is exercised reliably.
+    for iteration in 0..8 {
+        let peer = fresh_peer();
+        let text = format!("rapid copy {iteration}");
+        adapter
+            .write_text(&text, ClipboardSensitivity::Ordinary)
+            .unwrap();
+        peer.set_text(text.clone()).unwrap();
+        let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
+            panic!("an immediate external copy must be captured: {text}")
+        };
+        assert_eq!(flavors.text_plain.as_deref(), Some(text.as_str()));
+    }
 }
 
 #[cfg(target_os = "macos")]
