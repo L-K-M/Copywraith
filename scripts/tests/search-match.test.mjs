@@ -72,3 +72,28 @@ test('right-to-left and multi-byte text is preserved', () => {
 	assert.deepEqual(matches(result), ['العالم']);
 	assert.equal(result.matchHidden, false);
 });
+
+test('marks stay aligned after a letter whose lower case is longer', () => {
+	const preview = 'İstanbul ferry';
+	const result = buildRowPreview(preview, preview, 'ferry');
+	assert.equal(text(result), preview);
+	assert.deepEqual(matches(result), ['ferry']);
+	assert.deepEqual(result.segments, [
+		{ text: 'İstanbul ', match: false },
+		{ text: 'ferry', match: true }
+	]);
+});
+
+test('regular-expression characters in the query match literally', () => {
+	for (const query of ['.*(', '\\', '[a]', '^$', 'a|b']) {
+		const preview = `literal ${query} here`;
+		const result = buildRowPreview(preview, preview, query);
+		assert.equal(text(result), preview, query);
+		assert.deepEqual(matches(result), [query], query);
+		assert.equal(result.matchHidden, false, query);
+	}
+
+	const metachar = buildRowPreview('abc', 'abc', '.');
+	assert.equal(metachar.matchHidden, true);
+	assert.deepEqual(matches(metachar), []);
+});

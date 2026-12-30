@@ -395,7 +395,7 @@
 	.quick-key {
 		flex: 0 0 auto;
 		min-width: 14px;
-		margin-top: 2px;
+		margin-top: 1px;
 		padding: 0 2px;
 		border: 1px solid currentColor;
 		border-radius: 3px;
@@ -406,9 +406,8 @@
 	}
 
 	/*
-	 * A fixed line box keeps rows with emoji on the same rhythm as plain
-	 * text. On normal desktop widths long clips may use two lines; small
-	 * windows and phones keep one so more rows stay visible.
+	 * One line per row, with a fixed line box so rows containing emoji keep the
+	 * same height and rhythm as plain text.
 	 */
 	.text-preview {
 		flex: 1;
@@ -417,21 +416,8 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		font-size: 24px;
-		line-height: 22px;
-		height: 22px;
-	}
-
-	@media (min-width: 460px) {
-		.entry-row:not(.mobile) .text-preview {
-			display: -webkit-box;
-			-webkit-box-orient: vertical;
-			-webkit-line-clamp: 2;
-			line-clamp: 2;
-			white-space: pre-line;
-			overflow-wrap: anywhere;
-			height: auto;
-			max-height: 44px;
-		}
+		line-height: 18px;
+		height: 18px;
 	}
 
 	.text-preview.muted {
@@ -621,8 +607,6 @@
 
 	.entry-row.mobile .text-preview {
 		font-size: 24px;
-		line-height: 22px;
-		height: 22px;
 	}
 
 	.entry-row.mobile .image-preview {

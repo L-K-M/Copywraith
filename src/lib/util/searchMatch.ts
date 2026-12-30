@@ -33,25 +33,36 @@ function plain(text: string): RowPreview {
 	};
 }
 
-function findInsensitive(haystack: string, needle: string, from = 0): number {
-	return haystack.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase(), from);
+function escapeRegex(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface FoundMatch {
+	index: number;
+	length: number;
+}
+
+function findInsensitive(haystack: string, needle: string, from = 0): FoundMatch | null {
+	const match = new RegExp(escapeRegex(needle), 'iu').exec(haystack.slice(from));
+	return match ? { index: from + match.index, length: match[0].length } : null;
 }
 
 function splitMatches(text: string, query: string): MatchSegment[] {
 	const segments: MatchSegment[] = [];
 	let cursor = 0;
+	const pattern = new RegExp(escapeRegex(query), 'giu');
 
-	while (cursor < text.length) {
-		const found = findInsensitive(text, query, cursor);
-		if (found < 0) {
-			segments.push({ text: text.slice(cursor), match: false });
-			break;
+	for (const found of text.matchAll(pattern)) {
+		const index = found.index ?? 0;
+		if (index > cursor) {
+			segments.push({ text: text.slice(cursor, index), match: false });
 		}
-		if (found > cursor) {
-			segments.push({ text: text.slice(cursor, found), match: false });
-		}
-		segments.push({ text: text.slice(found, found + query.length), match: true });
-		cursor = found + query.length;
+		segments.push({ text: found[0], match: true });
+		cursor = index + found[0].length;
+	}
+
+	if (cursor < text.length) {
+		segments.push({ text: text.slice(cursor), match: false });
 	}
 
 	return segments.length > 0 ? segments : [{ text, match: false }];
@@ -69,6 +80,7 @@ function clampToCodePoint(text: string, index: number): number {
 function snippetAround(
 	fullText: string,
 	matchIndex: number,
+	matchLength: number,
 	query: string
 ): RowPreview {
 	let rawStart = clampToCodePoint(
@@ -80,7 +92,7 @@ function snippetAround(
 		if (space >= 0) rawStart += space + 1;
 	}
 
-	const matchEnd = matchIndex + query.length;
+	const matchEnd = matchIndex + matchLength;
 	let rawEnd = matchEnd + SNIPPET_CONTEXT_AFTER;
 	if (rawEnd < fullText.length) {
 		const tail = fullText.slice(matchEnd, rawEnd);
@@ -119,7 +131,7 @@ export function buildRowPreview(
 ): RowPreview {
 	if (!query || sensitive) return plain(preview);
 
-	if (findInsensitive(preview, query) >= 0) {
+	if (findInsensitive(preview, query)) {
 		return {
 			segments: splitMatches(preview, query),
 			isSnippet: false,
@@ -128,9 +140,9 @@ export function buildRowPreview(
 	}
 
 	if (fullText) {
-		const matchIndex = findInsensitive(fullText, query);
-		if (matchIndex >= 0) {
-			return snippetAround(fullText, matchIndex, query);
+		const found = findInsensitive(fullText, query);
+		if (found) {
+			return snippetAround(fullText, found.index, found.length, query);
 		}
 	}
 
