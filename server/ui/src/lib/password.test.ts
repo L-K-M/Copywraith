@@ -18,7 +18,6 @@ describe('bearerPasswordProblem', () => {
 });
 
 it('explains the ASCII rule in letters people recognise', () => {
-	expect(bearerPasswordProblem('Grüezi-2026')).toContain(
-		'A to Z, digits, punctuation and spaces; no accents or umlauts'
-	);
+	expect(bearerPasswordProblem('Grüezi-2026')).toContain('the letters a to z and A to Z');
+	expect(bearerPasswordProblem('Grüezi-2026')).toContain('Accents and umlauts are not possible');
 });
