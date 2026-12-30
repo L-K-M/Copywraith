@@ -83,19 +83,40 @@ function buildHeaders(extra: Record<string, string> = {}): Record<string, string
 // ---------------------------------------------------------------------------
 
 export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
-	let lastError: Error | null = null;
+	type StatusError = Error & { status?: number };
+	let lastError: StatusError | null = null;
 	for (const base of candidateApiBases()) {
+		let resp: Response;
 		try {
-			const resp = await fetch(`${base}/auth/status`, { cache: 'no-store' });
-			if (!resp.ok) {
-				lastError = new Error(`HTTP ${resp.status} from ${base}/auth/status`);
-				continue;
-			}
-			API_BASE = normalizeBase(base);
-			return resp.json();
+			resp = await fetch(`${base}/auth/status`, { cache: 'no-store' });
 		} catch (e: any) {
 			const reason = e?.message ? `: ${e.message}` : '';
 			lastError = new Error(`Request failed for ${base}/auth/status${reason}`);
+			continue;
+		}
+
+		if (!resp.ok) {
+			const error: StatusError = new Error(`HTTP ${resp.status} from ${base}/auth/status`);
+			error.status = resp.status;
+			lastError = error;
+			continue;
+		}
+
+		try {
+			const data = await resp.json();
+			if (
+				!data ||
+				typeof data.initialized !== 'boolean' ||
+				typeof data.unlocked !== 'boolean'
+			) {
+				throw new Error('unexpected response shape');
+			}
+			API_BASE = normalizeBase(base);
+			return data as AuthStatusResponse;
+		} catch (_) {
+			lastError = new Error(
+				`The server answered with an unexpected response from ${base}/auth/status.`
+			);
 		}
 	}
 
@@ -129,17 +150,28 @@ export async function unlockServer(password: string): Promise<void> {
 	setSessionPassword(password);
 }
 
-export async function lockServer(): Promise<void> {
+export function lockServer(): Promise<void> {
 	// Capture the header before clearing the local session: a failed request must
 	// never leave the password in this browser. Even when the server cannot be
 	// reached, reloading the page has to show the unlock screen again.
 	const headers = buildHeaders();
 	clearSession();
-	const resp = await fetch(apiUrl('/auth/lock'), {
-		method: 'POST',
-		headers
+	// Let the caller paint the unlock screen before the request leaves the
+	// browser; the header is already captured above.
+	return new Promise((resolve, reject) => {
+		setTimeout(() => {
+			fetch(apiUrl('/auth/lock'), {
+				method: 'POST',
+				headers
+			}).then(
+				(resp) => {
+					if (!resp.ok && resp.status !== 401) reject(new Error(`HTTP ${resp.status}`));
+					else resolve();
+				},
+				reject
+			);
+		}, 0);
 	});
-	if (!resp.ok && resp.status !== 401) throw new Error(`HTTP ${resp.status}`);
 }
 
 export async function changePassword(oldPassword: string, newPassword: string): Promise<void> {

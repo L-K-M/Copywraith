@@ -180,3 +180,20 @@ it('clears the session when changing a password with an expired session', async 
 	await expect(api.changePassword(PASSWORD, 'replacement password')).rejects.toThrow(new Error('Unauthorized'));
 	expect(api.getSessionPassword()).toBeNull();
 });
+
+it('keeps the HTTP status when the auth status endpoint fails', async () => {
+	fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'Internal server error' }), { status: HTTP.ERROR }));
+	await expect(api.fetchAuthStatus()).rejects.toMatchObject({ status: HTTP.ERROR });
+});
+
+it('skips a 200 response that is not an auth status object', async () => {
+	vi.stubGlobal('window', { location: { pathname: '/clipboard/index.html' } });
+	fetchMock
+		.mockResolvedValueOnce(new Response('<html>catch-all</html>', { status: HTTP.OK }))
+		.mockResolvedValueOnce(Response.json({ initialized: true, unlocked: false }));
+	await expect(api.fetchAuthStatus()).resolves.toEqual({ initialized: true, unlocked: false });
+	expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+		'/api/auth/status',
+		'/clipboard/api/auth/status'
+	]);
+});

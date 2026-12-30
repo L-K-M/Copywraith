@@ -23,6 +23,11 @@
 	type AppScreen = 'loading' | 'unreachable' | 'setup' | 'unlock' | 'main';
 	let screen: AppScreen = $state('loading');
 	let authError = $state('');
+	let authErrorField: 'password' | 'confirm' | null = $state(null);
+	let authLoadTitle = $state("Can't Reach Server");
+	let authLoadDetail = $state(
+		'Copywraith could not reach the server. Check that it is running and that this device is connected to it.'
+	);
 
 	// Password form state
 	let passwordInput = $state('');
@@ -34,10 +39,13 @@
 
 	// Password change dialog
 	let showChangePassword = $state(false);
+	let currentPassword = $state('');
 	let newPassword = $state('');
 	let confirmNewPassword = $state('');
 	let passwordChangeError = $state('');
+	let passwordChangeErrorField: 'current' | 'new' | 'confirm' | null = $state(null);
 	let passwordChangeBusy = $state(false);
+	let currentPasswordField: HTMLInputElement | undefined = $state();
 	let newPasswordField: HTMLInputElement | undefined = $state();
 	let confirmNewPasswordField: HTMLInputElement | undefined = $state();
 	let statusMessage = $state('');
@@ -89,6 +97,7 @@
 	async function checkAuthStatus() {
 		screen = 'loading';
 		authError = '';
+		authErrorField = null;
 		showPassword = false;
 		try {
 			const status: AuthStatusResponse = await api.fetchAuthStatus();
@@ -103,7 +112,19 @@
 				screen = 'main';
 				await loadEntries();
 			}
-		} catch (_) {
+		} catch (e: any) {
+			const status = typeof e?.status === 'number' ? e.status : null;
+			if (status !== null) {
+				authLoadTitle = 'Server Error';
+				authLoadDetail = `The server answered with an error (HTTP ${status}).`;
+			} else if (typeof e?.message === 'string' && e.message.includes('unexpected response')) {
+				authLoadTitle = 'Server Error';
+				authLoadDetail = 'The server answered, but not like a Copywraith server. Check the address.';
+			} else {
+				authLoadTitle = "Can't Reach Server";
+				authLoadDetail =
+					'Copywraith could not reach the server. Check that it is running and that this device is connected to it.';
+			}
 			screen = 'unreachable';
 		}
 	}
@@ -112,6 +133,7 @@
 		passwordInput = '';
 		passwordConfirm = '';
 		showPassword = false;
+		authErrorField = null;
 	}
 
 	function enterUnlock(message = '') {
@@ -119,7 +141,12 @@
 		clearDialogState();
 		screen = 'unlock';
 		authError = message;
+		authErrorField = null;
 		resetAuthForm();
+		entries = [];
+		totalEntries = 0;
+		hasMore = false;
+		currentOffset = 0;
 		isLoading = false;
 	}
 
@@ -129,7 +156,12 @@
 		detailEntry = null;
 		pendingDeleteId = null;
 		showChangePassword = false;
+		currentPassword = '';
+		newPassword = '';
+		confirmNewPassword = '';
 		passwordChangeError = '';
+		passwordChangeErrorField = null;
+		showPassword = false;
 		statusMessage = '';
 	}
 
@@ -138,22 +170,27 @@
 		field?.select();
 	}
 
+	function setAuthError(message: string, field: 'password' | 'confirm' | null = null) {
+		authError = message;
+		authErrorField = field;
+	}
+
 	async function handleSetup() {
 		if (isAuthLoading) return;
-		authError = '';
+		setAuthError('');
 		if (passwordInput.length < 8) {
-			authError = 'Password must be at least 8 characters.';
+			setAuthError('Password must be at least 8 characters.', 'password');
 			focusFirstAuthError(passwordField);
 			return;
 		}
 		const problem = bearerPasswordProblem(passwordInput);
 		if (problem) {
-			authError = problem;
+			setAuthError(problem, 'password');
 			focusFirstAuthError(passwordField);
 			return;
 		}
 		if (passwordInput !== passwordConfirm) {
-			authError = 'Passwords do not match.';
+			setAuthError('Passwords do not match.', 'confirm');
 			focusFirstAuthError(confirmField);
 			return;
 		}
@@ -164,7 +201,7 @@
 			screen = 'main';
 			await loadEntries();
 		} catch (e: any) {
-			authError = e.message || 'Setup failed';
+			setAuthError(e.message || 'Setup failed');
 			focusFirstAuthError(passwordField);
 		} finally {
 			isAuthLoading = false;
@@ -173,9 +210,9 @@
 
 	async function handleUnlock() {
 		if (isAuthLoading) return;
-		authError = '';
+		setAuthError('');
 		if (!passwordInput) {
-			authError = 'Please enter your password.';
+			setAuthError('Please enter your password.', 'password');
 			focusFirstAuthError(passwordField);
 			return;
 		}
@@ -188,73 +225,110 @@
 			screen = 'main';
 			await loadEntries();
 		} catch (e: any) {
-			authError = e.message || 'Unlock failed';
+			const message = e.message || 'Unlock failed';
+			const field = message === 'Incorrect password' ? 'password' : null;
+			setAuthError(message, field);
 			focusFirstAuthError(passwordField);
 		} finally {
 			isAuthLoading = false;
 		}
 	}
 
-	async function handleLock() {
-		loadRequestId += 1;
-		let warning = '';
-		try {
-			await api.lockServer();
-		} catch (_) {
-			warning = 'This browser session was locked, but the server did not confirm the lock. Unlock again when the server is reachable.';
-		}
-		enterUnlock(warning);
-		entries = [];
-		totalEntries = 0;
-		hasMore = false;
+	function handleLock() {
+		// Clear the browser state first, then ask the server to forget its key
+		// with the header captured before the session was cleared. A slow or
+		// unreachable server must not keep the clips on screen.
+		const lockRequest = api.lockServer();
+		enterUnlock('');
+		void lockRequest.catch(() => {
+			if (screen === 'unlock') {
+				authError =
+					'This browser session was locked, but the server did not confirm the lock. Unlock again when the server is reachable.';
+			}
+		});
 	}
 
 	function openChangePassword() {
+		currentPassword = '';
 		newPassword = '';
 		confirmNewPassword = '';
 		passwordChangeError = '';
+		passwordChangeErrorField = null;
+		showPassword = false;
 		showChangePassword = true;
 	}
 
 	function closeChangePassword() {
 		if (passwordChangeBusy) return;
 		showChangePassword = false;
+		currentPassword = '';
 		newPassword = '';
 		confirmNewPassword = '';
 		passwordChangeError = '';
+		passwordChangeErrorField = null;
+		showPassword = false;
+	}
+
+	function setPasswordChangeError(
+		message: string,
+		field: 'current' | 'new' | 'confirm' | null = null
+	) {
+		passwordChangeError = message;
+		passwordChangeErrorField = field;
+	}
+
+	function clearPasswordChangeError() {
+		if (passwordChangeError) {
+			passwordChangeError = '';
+			passwordChangeErrorField = null;
+		}
+	}
+
+	function focusPasswordField(field: 'current' | 'new' | 'confirm') {
+		const element =
+			field === 'current'
+				? currentPasswordField
+				: field === 'new'
+					? newPasswordField
+					: confirmNewPasswordField;
+		element?.focus();
+		element?.select();
 	}
 
 	async function handleChangePassword() {
 		if (passwordChangeBusy) return;
-		passwordChangeError = '';
+		setPasswordChangeError('');
+		if (!currentPassword) {
+			setPasswordChangeError('Enter your current password.', 'current');
+			focusPasswordField('current');
+			return;
+		}
 		if (newPassword.length < 8) {
-			passwordChangeError = 'Password must be at least 8 characters.';
-			newPasswordField?.focus();
+			setPasswordChangeError('Password must be at least 8 characters.', 'new');
+			focusPasswordField('new');
 			return;
 		}
 		const problem = bearerPasswordProblem(newPassword);
 		if (problem) {
-			passwordChangeError = problem;
-			newPasswordField?.focus();
+			setPasswordChangeError(problem, 'new');
+			focusPasswordField('new');
 			return;
 		}
 		if (newPassword !== confirmNewPassword) {
-			passwordChangeError = 'Passwords do not match.';
-			confirmNewPasswordField?.focus();
-			return;
-		}
-		const currentPassword = api.getSessionPassword();
-		if (!currentPassword) {
-			showChangePassword = false;
-			enterUnlock('Your session expired. Enter your password to continue.');
+			setPasswordChangeError('Passwords do not match.', 'confirm');
+			focusPasswordField('confirm');
 			return;
 		}
 		passwordChangeBusy = true;
 		try {
 			await api.changePassword(currentPassword, newPassword);
 			showChangePassword = false;
+			currentPassword = '';
 			newPassword = '';
 			confirmNewPassword = '';
+			passwordChangeError = '';
+			passwordChangeErrorField = null;
+			showPassword = false;
 			statusMessage = 'Password changed. Use the new password on your other devices.';
 		} catch (e: any) {
 			if (e.message === 'Unauthorized') {
@@ -262,7 +336,14 @@
 				enterUnlock('Your session expired. Enter your password to continue.');
 				return;
 			}
-			passwordChangeError = `Could not change password: ${e.message || 'unknown error'}`;
+			if (e instanceof TypeError) {
+				setPasswordChangeError(`Could not change password: ${e.message || 'network error'}`);
+				return;
+			}
+			// The server reports a wrong current password or another refusal
+			// here; keep its message next to the current-password field.
+			setPasswordChangeError(e.message || 'Could not change password.', 'current');
+			focusPasswordField('current');
 		} finally {
 			passwordChangeBusy = false;
 		}
@@ -495,43 +576,49 @@
 			{:else if screen === 'unreachable'}
 				<TitleBar title="Copywraith" />
 				<div class="auth-content">
-					<h2 class="auth-heading">Can't Reach Server</h2>
-					<p class="auth-description">
-						Copywraith could not reach the server. Check that it is running and that this
-						device is connected to it.
-					</p>
+					<h2 class="auth-heading">{authLoadTitle}</h2>
+					<p class="auth-description">{authLoadDetail}</p>
 					<div class="auth-actions">
 						<Button onclick={checkAuthStatus}>Try Again</Button>
 					</div>
 				</div>
 			{:else if screen === 'setup'}
 				<TitleBar title="Copywraith Setup" />
+				{#if authError}
+					<div id="auth-error" class="auth-banner">
+						<ErrorBanner
+							message={authError}
+							onclose={() => {
+								authError = '';
+								authErrorField = null;
+							}}
+						/>
+					</div>
+				{/if}
 				<form class="auth-content" onsubmit={(e) => { e.preventDefault(); void handleSetup(); }} novalidate>
 					<h2 class="auth-heading">Create Password</h2>
 					<p class="auth-description">
 						Set a password to protect clipboard data. Entries stored on this server are
 						encrypted with this password.
 					</p>
-					{#if authError}
-						<ErrorBanner message={authError} onclose={() => (authError = '')} />
-					{/if}
 					<div class="auth-field">
 						<label class="auth-label" for="setup-password">Password</label>
 						<!-- svelte-ignore a11y_autofocus -->
 						<input
 							id="setup-password"
 							name="new-password"
-							class={authError ? 's7-input auth-input invalid' : 's7-input auth-input'}
+							class={authErrorField === 'password' && authError ? 's7-input auth-input invalid' : 's7-input auth-input'}
 							type={showPassword ? 'text' : 'password'}
 							bind:value={passwordInput}
 							bind:this={passwordField}
 							autocomplete="new-password"
-							aria-describedby="setup-password-hint"
-							aria-invalid={authError ? 'true' : undefined}
+							aria-describedby={authErrorField === 'password' && authError ? 'setup-password-hint auth-error' : 'setup-password-hint'}
+							aria-invalid={authErrorField === 'password' && authError ? 'true' : undefined}
 							autofocus
 						/>
 						<p id="setup-password-hint" class="auth-hint">
-							At least 8 characters. Letters, digits, punctuation and spaces only.
+							At least 8 characters. A to Z, digits, punctuation and spaces; no accents or
+							umlauts.
 						</p>
 					</div>
 					<div class="auth-field">
@@ -539,12 +626,13 @@
 						<input
 							id="setup-confirm"
 							name="confirm-password"
-							class={authError ? 's7-input auth-input invalid' : 's7-input auth-input'}
+							class={authErrorField === 'confirm' && authError ? 's7-input auth-input invalid' : 's7-input auth-input'}
 							type={showPassword ? 'text' : 'password'}
 							bind:value={passwordConfirm}
 							bind:this={confirmField}
 							autocomplete="new-password"
-							aria-invalid={authError ? 'true' : undefined}
+							aria-describedby={authErrorField === 'confirm' && authError ? 'auth-error' : undefined}
+							aria-invalid={authErrorField === 'confirm' && authError ? 'true' : undefined}
 						/>
 					</div>
 					<Checkbox label="Show password" bind:checked={showPassword} />
@@ -556,26 +644,35 @@
 				</form>
 			{:else}
 				<TitleBar title="Copywraith Unlock" />
+				{#if authError}
+					<div id="auth-error" class="auth-banner">
+						<ErrorBanner
+							message={authError}
+							onclose={() => {
+								authError = '';
+								authErrorField = null;
+							}}
+						/>
+					</div>
+				{/if}
 				<form class="auth-content" onsubmit={(e) => { e.preventDefault(); void handleUnlock(); }} novalidate>
 					<h2 class="auth-heading">Unlock Server</h2>
 					<p class="auth-description">
 						Enter your password to access clipboard history.
 					</p>
-					{#if authError}
-						<ErrorBanner message={authError} onclose={() => (authError = '')} />
-					{/if}
 					<div class="auth-field">
 						<label class="auth-label" for="unlock-password">Password</label>
 						<!-- svelte-ignore a11y_autofocus -->
 						<input
 							id="unlock-password"
 							name="password"
-							class={authError ? 's7-input auth-input invalid' : 's7-input auth-input'}
+							class={authErrorField === 'password' && authError ? 's7-input auth-input invalid' : 's7-input auth-input'}
 							type={showPassword ? 'text' : 'password'}
 							bind:value={passwordInput}
 							bind:this={passwordField}
 							autocomplete="current-password"
-							aria-invalid={authError ? 'true' : undefined}
+							aria-describedby={authErrorField === 'password' && authError ? 'auth-error' : undefined}
+							aria-invalid={authErrorField === 'password' && authError ? 'true' : undefined}
 							autofocus
 						/>
 					</div>
@@ -591,7 +688,7 @@
 	</div>
 {:else}
 	<div class="window s7-root">
-		<TitleBar title="Copywraith Admin" />
+		<TitleBar title="Copywraith Server Admin" />
 
 		<div class="content">
 			{#if errorMessage}
@@ -633,7 +730,6 @@
 				/>
 				<Button onclick={loadEntries}>Refresh</Button>
 				{#if api.getSessionPassword()}
-					<Button onclick={openChangePassword}>Change Password</Button>
 					<Button onclick={handleLock}>Lock</Button>
 				{/if}
 			</div>
@@ -672,7 +768,12 @@
 					</span>
 					<Button onclick={nextPage} disabled={isLoading || !hasMore || totalEntries === 0}>Next &gt;</Button>
 				</div>
-				<span class="footer-version">{statsVersion}</span>
+				<div class="footer-meta">
+					{#if api.getSessionPassword()}
+						<Button onclick={openChangePassword}>Change Password</Button>
+					{/if}
+					<span class="footer-version">{statsVersion}</span>
+				</div>
 			</div>
 		</div>
 	</div>
@@ -697,51 +798,75 @@
 
 	{#if showChangePassword}
 		<MovableDialog title="Change Password" width="min(420px, calc(100vw - 16px))" onclose={closeChangePassword}>
-			<form class="password-form" onsubmit={(e) => { e.preventDefault(); void handleChangePassword(); }} novalidate>
-				<p class="password-intro">
-					Use the new password on every device that syncs with this server. The data itself stays
-					readable; only the key that unlocks it changes.
-				</p>
-				{#if passwordChangeError}
-					<div class="dialog-error" role="alert">{passwordChangeError}</div>
-				{/if}
-				<div class="auth-field">
-					<label class="auth-label" for="change-new-password">New password</label>
-					<!-- svelte-ignore a11y_autofocus -->
-					<input
-						id="change-new-password"
-						name="new-password"
-						class={passwordChangeError ? 's7-input auth-input invalid' : 's7-input auth-input'}
-						type={showPassword ? 'text' : 'password'}
-						bind:value={newPassword}
-						bind:this={newPasswordField}
-						autocomplete="new-password"
-						aria-invalid={passwordChangeError ? 'true' : undefined}
-						autofocus
-					/>
-					<p class="auth-hint">At least 8 characters. Letters, digits, punctuation and spaces only.</p>
-				</div>
-				<div class="auth-field">
-					<label class="auth-label" for="change-confirm-password">Confirm new password</label>
-					<input
-						id="change-confirm-password"
-						name="confirm-password"
-						class={passwordChangeError ? 's7-input auth-input invalid' : 's7-input auth-input'}
-						type={showPassword ? 'text' : 'password'}
-						bind:value={confirmNewPassword}
-						bind:this={confirmNewPasswordField}
-						autocomplete="new-password"
-						aria-invalid={passwordChangeError ? 'true' : undefined}
-					/>
-				</div>
-				<Checkbox label="Show password" bind:checked={showPassword} />
-				<div class="dialog-actions">
-					<Button onclick={closeChangePassword} disabled={passwordChangeBusy}>Cancel</Button>
-					<Button type="submit" variant="primary" disabled={passwordChangeBusy}>
-						{passwordChangeBusy ? 'Changing...' : 'Change Password'}
-					</Button>
-				</div>
-			</form>
+			<div class="s7-root password-dialog">
+				<form class="password-form" onsubmit={(e) => { e.preventDefault(); void handleChangePassword(); }} novalidate>
+					<p class="password-intro">
+						Your clips stay as they are. Every device that syncs with this server needs the new
+						password.
+					</p>
+					{#if passwordChangeError}
+						<div id="change-password-error" class="dialog-error" role="alert">{passwordChangeError}</div>
+					{/if}
+					<div class="auth-field">
+						<label class="auth-label" for="change-current-password">Current password</label>
+						<!-- svelte-ignore a11y_autofocus -->
+						<input
+							id="change-current-password"
+							name="current-password"
+							class={passwordChangeErrorField === 'current' && passwordChangeError ? 's7-input auth-input invalid' : 's7-input auth-input'}
+							type={showPassword ? 'text' : 'password'}
+							bind:value={currentPassword}
+							bind:this={currentPasswordField}
+							autocomplete="current-password"
+							oninput={clearPasswordChangeError}
+							aria-describedby={passwordChangeErrorField === 'current' && passwordChangeError ? 'change-password-error' : undefined}
+							aria-invalid={passwordChangeErrorField === 'current' && passwordChangeError ? 'true' : undefined}
+							autofocus
+						/>
+					</div>
+					<div class="auth-field">
+						<label class="auth-label" for="change-new-password">New password</label>
+						<input
+							id="change-new-password"
+							name="new-password"
+							class={passwordChangeErrorField === 'new' && passwordChangeError ? 's7-input auth-input invalid' : 's7-input auth-input'}
+							type={showPassword ? 'text' : 'password'}
+							bind:value={newPassword}
+							bind:this={newPasswordField}
+							autocomplete="new-password"
+							oninput={clearPasswordChangeError}
+							aria-describedby={passwordChangeErrorField === 'new' && passwordChangeError ? 'change-new-password-hint change-password-error' : 'change-new-password-hint'}
+							aria-invalid={passwordChangeErrorField === 'new' && passwordChangeError ? 'true' : undefined}
+						/>
+						<p id="change-new-password-hint" class="auth-hint">
+							At least 8 characters. A to Z, digits, punctuation and spaces; no accents or
+							umlauts.
+						</p>
+					</div>
+					<div class="auth-field">
+						<label class="auth-label" for="change-confirm-password">Confirm new password</label>
+						<input
+							id="change-confirm-password"
+							name="confirm-password"
+							class={passwordChangeErrorField === 'confirm' && passwordChangeError ? 's7-input auth-input invalid' : 's7-input auth-input'}
+							type={showPassword ? 'text' : 'password'}
+							bind:value={confirmNewPassword}
+							bind:this={confirmNewPasswordField}
+							autocomplete="new-password"
+							oninput={clearPasswordChangeError}
+							aria-describedby={passwordChangeErrorField === 'confirm' && passwordChangeError ? 'change-password-error' : undefined}
+							aria-invalid={passwordChangeErrorField === 'confirm' && passwordChangeError ? 'true' : undefined}
+						/>
+					</div>
+					<Checkbox label="Show password" bind:checked={showPassword} />
+					<div class="dialog-actions">
+						<Button onclick={closeChangePassword} disabled={passwordChangeBusy}>Cancel</Button>
+						<Button type="submit" variant="primary" disabled={passwordChangeBusy}>
+							{passwordChangeBusy ? 'Changing...' : 'Change Password'}
+						</Button>
+					</div>
+				</form>
+			</div>
 		</MovableDialog>
 	{/if}
 {/if}
@@ -793,7 +918,13 @@
 	}
 
 	.auth-input.invalid {
-		box-shadow: inset 2px 2px 0 rgba(0, 0, 0, 0.12);
+		border: 2px solid #000;
+		padding: 3px 5px;
+	}
+
+	.auth-input:focus {
+		outline: 1px dotted #000;
+		outline-offset: -4px;
 	}
 
 	.auth-hint {
@@ -803,8 +934,16 @@
 		color: #444;
 	}
 
-	.auth-content :global(.error-banner) {
-		margin: 0 0 14px;
+	.auth-banner {
+		padding: 16px 28px 0;
+	}
+
+	.auth-banner :global(.error-banner) {
+		margin: 0;
+	}
+
+	.auth-banner + .auth-content {
+		padding-top: 16px;
 	}
 
 	.auth-actions {
@@ -880,6 +1019,10 @@
 	.status-dismiss:focus-visible {
 		outline: 1px dotted #000;
 		outline-offset: 2px;
+	}
+
+	.password-dialog {
+		width: 100%;
 	}
 
 	.password-form {
@@ -959,9 +1102,23 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
+		flex-wrap: wrap;
+		gap: 6px 12px;
 		padding: 10px 12px;
 		border-top: 1px solid #000;
+	}
+
+	.footer-meta {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-left: auto;
+	}
+
+	.footer-meta :global(.sys7-btn) {
+		padding: 4px 10px 3px;
 	}
 
 	.pagination {
