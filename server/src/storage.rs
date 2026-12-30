@@ -1543,7 +1543,7 @@ mod file_clip_tests {
     fn file_clip_sensitivity_comes_from_decrypted_names() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path()).unwrap();
-        let paths = ["/tmp/4111 1111 1111 1111 receipt.pdf", "/tmp/Prüfung.docx"];
+        let paths = ["/tmp/AKIAIOSFODNN7EXAMPLE.txt", "/tmp/Prüfung.docx"];
         let id = add_file(&storage, &paths);
         Connection::open(dir.path().join("copywraith.db"))
             .unwrap()
@@ -1558,7 +1558,7 @@ mod file_clip_tests {
         assert_eq!(
             single.flavors.file_list,
             Some(vec![
-                "/tmp/4111 1111 1111 1111 receipt.pdf".to_string(),
+                "/tmp/AKIAIOSFODNN7EXAMPLE.txt".to_string(),
                 "/tmp/Prüfung.docx".to_string()
             ])
         );
