@@ -93,9 +93,6 @@ const FUZZY_SEARCH_MIN_CHARS: usize = 6;
 /// Cap the number of generated LIKE branches for a pasted paragraph.
 const FUZZY_SEARCH_MAX_CHARS: usize = 40;
 
-/// Build LIKE patterns for the query with one edit (an extra character, a
-/// wrong character, a missing character or two adjacent characters swapped).
-/// Wildcards are escaped except for the single `_` introduced by an edit.
 fn escaped_like_literal(chars: &[char]) -> String {
     chars
         .iter()
@@ -124,6 +121,9 @@ fn fuzzy_prefilter_patterns(query: &str) -> Vec<String> {
     patterns.into_iter().collect()
 }
 
+/// Build LIKE patterns for the query with one edit (an extra character, a
+/// wrong character, a missing character or two adjacent characters swapped).
+/// Wildcards are escaped except for the single `_` introduced by an edit.
 fn fuzzy_like_patterns(query: &str) -> Vec<String> {
     let chars: Vec<char> = query.chars().collect();
     if chars.len() < FUZZY_SEARCH_MIN_CHARS || chars.len() > FUZZY_SEARCH_MAX_CHARS {
