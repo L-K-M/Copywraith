@@ -103,47 +103,53 @@
 		</div>
 	</td>
 	<td class="col-content">
-		<button
-			type="button"
-			class="preview"
-			title="View entry"
-			aria-label={`View entry: ${entrySummary}`}
-			onclick={() => onview(entry.id)}
-		>
-			{#if entry.content_type === 'image' && image.objectUrl}
-				<img class="img-preview" src={image.objectUrl} alt="Clipboard preview" />
-			{:else if entry.content_type === 'image'}
-				<span>{image.failed ? '[Image unavailable]' : '[Image]'}</span>
-			{:else}
-				<span class={entry.sensitive ? 'sensitive-content' : undefined}>{preview}</span>
-			{/if}
-		</button>
+		{#if entry.unreadable}
+			<span class="unreadable-content">This entry can't be decrypted.</span>
+		{:else}
+			<button
+				type="button"
+				class="preview"
+				title="View entry"
+				aria-label={`View entry: ${entrySummary}`}
+				onclick={() => onview(entry.id)}
+			>
+				{#if entry.content_type === 'image' && image.objectUrl}
+					<img class="img-preview" src={image.objectUrl} alt="Clipboard preview" />
+				{:else if entry.content_type === 'image'}
+					<span>{image.failed ? '[Image unavailable]' : '[Image]'}</span>
+				{:else}
+					<span class={entry.sensitive ? 'sensitive-content' : undefined}>{preview}</span>
+				{/if}
+			</button>
+		{/if}
 	</td>
 	<td class="col-date" title={formatDate(entry.updated_at)}>{formatDate(entry.updated_at)}</td>
 	<td class="col-actions">
 		<div class="action-group">
-			<BalloonHelp message="View entry" delay={350} position="bottom">
-				<button
-					type="button"
-					class="action-btn"
-					onclick={() => onview(entry.id)}
-					title="View"
-					aria-label={`View entry: ${entrySummary}`}
-				>
-					<EditIcon size={16} alt="" />
-				</button>
-			</BalloonHelp>
-			<BalloonHelp message="Download entry" delay={350} position="bottom">
-				<button
-					type="button"
-					class="action-btn"
-					onclick={() => ondownload(entry.id)}
-					title="Download"
-					aria-label={`Download entry: ${entrySummary}`}
-				>
-					<DownloadIcon size={16} alt="" />
-				</button>
-			</BalloonHelp>
+			{#if !entry.unreadable}
+				<BalloonHelp message="View entry" delay={350} position="bottom">
+					<button
+						type="button"
+						class="action-btn"
+						onclick={() => onview(entry.id)}
+						title="View"
+						aria-label={`View entry: ${entrySummary}`}
+					>
+						<EditIcon size={16} alt="" />
+					</button>
+				</BalloonHelp>
+				<BalloonHelp message="Download entry" delay={350} position="bottom">
+					<button
+						type="button"
+						class="action-btn"
+						onclick={() => ondownload(entry.id)}
+						title="Download"
+						aria-label={`Download entry: ${entrySummary}`}
+					>
+						<DownloadIcon size={16} alt="" />
+					</button>
+				</BalloonHelp>
+			{/if}
 			<BalloonHelp message="Delete entry" delay={350} position="bottom">
 				<button
 					type="button"
@@ -246,7 +252,8 @@
 		image-rendering: auto;
 	}
 
-	.sensitive-content {
+	.sensitive-content,
+	.unreadable-content {
 		font-style: italic;
 		color: #555;
 	}
