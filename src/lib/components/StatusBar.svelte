@@ -10,11 +10,13 @@
 	let {
 		progressVisible = false,
 		progressValue = 0,
-		progressTone = 'normal'
+		progressTone = 'normal',
+		progressLabel = ''
 	}: {
 		progressVisible?: boolean;
 		progressValue?: number;
 		progressTone?: 'normal' | 'success' | 'error';
+		progressLabel?: string;
 	} = $props();
 
 	let entryCount = $derived($entries.length);
@@ -195,14 +197,35 @@
 </script>
 
 <div class="status-bar" class:mobile={$isMobile}>
-	<span class="status-text">
-		{entryCount} item{entryCount !== 1 ? 's' : ''}{starredLabel}
-	</span>
 	{#if $isMobile && progressVisible}
-		<div class="mobile-sync-progress" class:success={progressTone === 'success'} class:error={progressTone === 'error'}>
-			<ProgressBar value={progressValue} max={100} height={8} ariaLabel="Mobile sync progress" />
+		<!--
+			A phone has no room in the status row for the stage name, so the
+			current stage and percent sit in their own strip above it. The live
+			region tells TalkBack what the bar is doing, not just its value.
+		-->
+		<div
+			class="mobile-progress-strip"
+			class:success={progressTone === 'success'}
+			class:error={progressTone === 'error'}
+			role="status"
+			aria-live="polite"
+		>
+			<div class="mobile-progress-heading">
+				<span class="mobile-progress-label">{progressLabel || 'Updating clipboard history...'}</span>
+				<span class="mobile-progress-percent" aria-hidden="true">{Math.round(progressValue)}%</span>
+			</div>
+			<ProgressBar
+				value={progressValue}
+				max={100}
+				height={8}
+				ariaLabel={progressLabel || 'Mobile sync progress'}
+			/>
 		</div>
-	{:else}
+	{/if}
+	<div class="status-row">
+		<span class="status-text">
+			{entryCount} item{entryCount !== 1 ? 's' : ''}{starredLabel}
+		</span>
 		<span class="status-hint" title={$isMobile ? undefined : shortcutHelp}>
 			{#if $isMobile}
 				Tap to copy
@@ -210,27 +233,27 @@
 				{shortcutHint}
 			{/if}
 		</span>
-	{/if}
-	<div class="sync-status-wrap">
-		{#if !$isMobile}
-			<CapturePauseControl />
-		{/if}
-		<button
-			type="button"
-			class="status-endpoint"
-			class:online={$syncEndpointStatus.state === 'online'}
-			class:disabled={$syncEndpointStatus.state === 'disabled'}
-			class:unreachable={$syncEndpointStatus.state === 'unreachable' ||
-				$syncEndpointStatus.state === 'error'}
-			class:unauthorized={$syncEndpointStatus.state === 'unauthorized'}
-			class:checking={$syncEndpointStatus.state === 'checking'}
-			title={endpointTooltip}
-			aria-expanded={showSyncDetails}
-			onclick={toggleSyncDetails}
-		>
-			{endpointText}
-		</button>
+		<div class="sync-status-wrap">
+			{#if !$isMobile}
+				<CapturePauseControl />
+			{/if}
+			<button
+				type="button"
+				class="status-endpoint"
+				class:online={$syncEndpointStatus.state === 'online'}
+				class:disabled={$syncEndpointStatus.state === 'disabled'}
+				class:unreachable={$syncEndpointStatus.state === 'unreachable' ||
+					$syncEndpointStatus.state === 'error'}
+				class:unauthorized={$syncEndpointStatus.state === 'unauthorized'}
+				class:checking={$syncEndpointStatus.state === 'checking'}
+				title={endpointTooltip}
+				aria-expanded={showSyncDetails}
+				onclick={toggleSyncDetails}
+			>
+				{endpointText}
+			</button>
 
+		</div>
 	</div>
 </div>
 
@@ -280,16 +303,21 @@
 <style>
 	.status-bar {
 		position: relative;
-		display: grid;
-		grid-template-columns: auto minmax(48px, 1fr) auto;
-		align-items: center;
-		gap: 8px;
-		padding: 4px 8px;
+		display: flex;
+		flex-direction: column;
 		border-top: 1px solid #000;
 		background: #eee;
 		font-size: 13px;
 		user-select: none;
 		flex-shrink: 0;
+	}
+
+	.status-row {
+		display: grid;
+		grid-template-columns: auto minmax(48px, 1fr) auto;
+		align-items: center;
+		gap: 8px;
+		padding: 4px 8px;
 	}
 
 	.status-text {
@@ -398,17 +426,42 @@
 		min-width: 0;
 	}
 
-	.mobile-sync-progress {
-		justify-self: stretch;
-		min-width: 64px;
+	.mobile-progress-strip {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 6px 8px 5px;
+		border-bottom: 1px solid #000;
 	}
 
-	.mobile-sync-progress.success {
-		filter: hue-rotate(80deg) saturate(1.2);
+	.mobile-progress-heading {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 8px;
+		font-size: 16px;
+		line-height: 20px;
 	}
 
-	.mobile-sync-progress.error {
-		filter: hue-rotate(170deg) saturate(1.2);
+	.mobile-progress-label {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-weight: bold;
+	}
+
+	.mobile-progress-percent {
+		flex-shrink: 0;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.mobile-progress-strip.success .mobile-progress-label {
+		color: #1d5c24;
+	}
+
+	.mobile-progress-strip.error .mobile-progress-label {
+		color: #a01717;
 	}
 
 	/*
@@ -421,7 +474,7 @@
 	 * The middle track keeps room for the sync progress bar, and the endpoint
 	 * button shrinks to its own track (ellipsizing) instead of painting over it.
 	 */
-	.status-bar.mobile {
+	.status-bar.mobile .status-row {
 		grid-template-columns: auto minmax(64px, 1fr) auto;
 		padding-bottom: calc(4px + var(--safe-area-bottom, 0px));
 	}
