@@ -10,6 +10,8 @@
 		ConfirmDialog
 	} from '@lkmc/system7-ui';
 	import * as api from './lib/api';
+	import { blobCache } from './lib/blobCache';
+	import { buildDownloadPlan } from './lib/download';
 	import { bearerPasswordProblem } from './lib/password';
 	import type { EntryResponse, AuthStatusResponse } from './lib/types';
 	import EntryRow from './lib/EntryRow.svelte';
@@ -237,19 +239,6 @@
 		}
 	}
 
-	async function handleDownloadById(id: string) {
-		try {
-			const entry = await api.fetchEntry(id);
-			await triggerDownload(entry);
-		} catch (e: any) {
-			if (e.message === 'Unauthorized') {
-				screen = 'unlock';
-				return;
-			}
-			errorMessage = `Failed to download entry: ${e.message}`;
-		}
-	}
-
 	async function handleDownloadEntry(entry: EntryResponse) {
 		try {
 			await triggerDownload(entry);
@@ -262,55 +251,17 @@
 		}
 	}
 
-	function extensionFromMime(mimeType: string): string {
-		switch (mimeType.toLowerCase()) {
-			case 'image/png':
-				return 'png';
-			case 'image/jpeg':
-				return 'jpg';
-			case 'image/gif':
-				return 'gif';
-			case 'image/webp':
-				return 'webp';
-			case 'image/bmp':
-				return 'bmp';
-			default:
-				return 'png';
-		}
-	}
-
 	async function triggerDownload(entry: EntryResponse) {
-		if (entry.content_type === 'image' && entry.blob_url) {
-			const blob = await api.fetchBlob(entry.blob_url);
-			const objectUrl = URL.createObjectURL(blob);
-			const extension = extensionFromMime(blob.type || 'image/png');
-			const a = document.createElement('a');
-			a.href = objectUrl;
-			a.download = `clipboard-${entry.id.substring(0, 8)}.${extension}`;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(objectUrl);
-		} else {
-			const html = entry.flavors?.text_html ?? (entry.content_type === 'html' ? entry.text_content : null);
-			const rtf = entry.flavors?.text_rtf ?? (entry.content_type === 'rtf' ? entry.text_content : null);
-			const plain = entry.flavors?.text_plain ?? entry.text_content;
-
-			const payload = html || rtf || plain;
-			if (!payload) return;
-
-			const ext = html ? 'html' : rtf ? 'rtf' : 'txt';
-			const mime = html ? 'text/html' : rtf ? 'application/rtf' : 'text/plain';
-			const blob = new Blob([payload], { type: mime });
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = `clipboard-${entry.id.substring(0, 8)}.${ext}`;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(url);
-		}
+		const plan = await buildDownloadPlan(entry, (blobUrl) => blobCache.getBlob(blobUrl));
+		const url = URL.createObjectURL(plan.blob);
+		const a = document.createElement('a');
+		a.href = url;
+		a.download = plan.filename;
+		document.body.appendChild(a);
+		a.click();
+		document.body.removeChild(a);
+		// Give the browser a moment to start the download before releasing the URL.
+		setTimeout(() => URL.revokeObjectURL(url), 1000);
 	}
 
 	function handleAskDelete(id: string) {
@@ -481,7 +432,7 @@
 							{entry}
 							onstar={handleToggleStar}
 							onview={handleView}
-							ondownload={handleDownloadById}
+							ondownload={handleDownloadEntry}
 							ondelete={handleAskDelete}
 						/>
 					{/each}

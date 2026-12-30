@@ -10,6 +10,7 @@
 		TextFileIcon,
 		TrashIcon
 	} from '@lkmc/system7-ui';
+	import { canDownloadEntry } from './download';
 	import { createEntryImage } from './entryImage.svelte';
 	import { htmlToPlainText, rtfToPlainText } from './text';
 	import type { EntryResponse } from './types';
@@ -24,12 +25,42 @@
 		entry: EntryResponse;
 		onstar: (id: string, starred: boolean) => void;
 		onview: (id: string) => void;
-		ondownload: (id: string) => void;
+		ondownload: (entry: EntryResponse) => void;
 		ondelete: (id: string) => void;
 	} = $props();
 
-	const image = createEntryImage(() =>
-		entry.content_type === 'image' ? (entry.blob_url ?? null) : null
+	let rowElement: HTMLTableRowElement | null = $state(null);
+	let imageVisible = $state(false);
+
+	$effect(() => {
+		if (!rowElement || imageVisible || entry.content_type !== 'image') return;
+		if (typeof IntersectionObserver === 'undefined') {
+			imageVisible = true;
+			return;
+		}
+		const observer = new IntersectionObserver(
+			(observed) => {
+				if (observed.some((item) => item.isIntersecting)) {
+					imageVisible = true;
+					observer.disconnect();
+				}
+			},
+			{ rootMargin: '200px' }
+		);
+		observer.observe(rowElement);
+		return () => observer.disconnect();
+	});
+
+	const image = createEntryImage(
+		() => (entry.content_type === 'image' ? (entry.blob_url ?? null) : null),
+		() => imageVisible
+	);
+
+	let downloadable = $derived(canDownloadEntry(entry));
+	let downloadLabel = $derived(
+		downloadable
+			? `Download ${entry.content_type} entry from ${formatDate(entry.updated_at)}`
+			: 'Sensitive text is masked and cannot be downloaded'
 	);
 
 	function formatDate(iso: string | null): string {
@@ -71,7 +102,7 @@
 	}
 </script>
 
-<tr>
+<tr bind:this={rowElement}>
 	<td class="col-star">
 		<button
 			class="star-btn"
@@ -124,13 +155,14 @@
 					<EditIcon size={16} alt="" />
 				</button>
 			</BalloonHelp>
-			<BalloonHelp message="Download entry" delay={350} position="bottom">
+			<BalloonHelp message={downloadLabel} delay={350} position="bottom">
 				<button
 					type="button"
 					class="action-btn"
-					onclick={() => ondownload(entry.id)}
-					title="Download"
-					aria-label="Download"
+					disabled={!downloadable}
+					onclick={() => ondownload(entry)}
+					title={downloadable ? 'Download' : 'Sensitive text is masked'}
+					aria-label={downloadLabel}
 				>
 					<DownloadIcon size={16} alt="" />
 				</button>
@@ -276,5 +308,14 @@
 
 	.action-btn:active {
 		background: rgba(0, 0, 0, 0.16);
+	}
+
+	.action-btn:disabled {
+		opacity: 0.3;
+		cursor: default;
+	}
+
+	.action-btn:disabled:hover {
+		background: transparent;
 	}
 </style>
