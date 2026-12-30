@@ -623,7 +623,7 @@
 					</div>
 				{/if}
 				{#if storageUsage.orphan_blobs > 0}
-					<div class="storage-warning">
+					<div>
 						Leftover files without a clip: {formatCount(storageUsage.orphan_blobs)} ({formatBytes(storageUsage.orphan_blob_bytes)}).
 					</div>
 				{/if}
