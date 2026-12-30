@@ -1126,6 +1126,7 @@ impl LocalStorage {
     ) -> anyhow::Result<()> {
         let mut db = self.db.lock().unwrap();
         let has_local_only = has_entries_column(&db, "local_only");
+        let has_deleted_at = has_entries_column(&db, "deleted_at");
         let tx = db.transaction()?;
         for record in batch {
             let content_type: ContentType = record.content_type.parse().map_err(|error| {
@@ -1148,8 +1149,20 @@ impl LocalStorage {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if existing.is_some() {
-                *skipped += 1;
+            if let Some(id) = existing {
+                // A clip resting in the graveyard is missing from the history,
+                // so a backup brings it back.
+                let revived = has_deleted_at
+                    && tx.execute(
+                        "UPDATE entries SET deleted_at = NULL
+                         WHERE id = ?1 AND deleted_at IS NOT NULL",
+                        params![id],
+                    )? > 0;
+                if revived {
+                    *imported += 1;
+                } else {
+                    *skipped += 1;
+                }
                 continue;
             }
             let sensitive = record.sensitive || flavors.contains_sensitive_data();
@@ -2226,6 +2239,38 @@ mod tests {
         );
         assert!(!stored.starred);
         assert!(!stored.sensitive);
+    }
+
+    #[test]
+    fn import_brings_back_a_clip_that_rests_in_the_graveyard() {
+        let (_dir, storage) = temp_storage();
+        ensure_entries_column(&storage.db.lock().unwrap(), "deleted_at", "TEXT").unwrap();
+        let deleted = insert_text_entry(&storage, "deleted by accident");
+        insert_text_entry(&storage, "still in the history");
+        let (_export_dir, path, _) = export_file(&storage, true);
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET deleted_at = '2026-06-01T12:00:00+00:00' WHERE id = ?1",
+                params![deleted.id],
+            )
+            .unwrap();
+
+        let result = storage.import_history_file(&path).unwrap();
+        assert_eq!((result.imported, result.skipped), (1, 1));
+        let resting: i64 = storage
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE deleted_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(resting, 0);
     }
 
     #[test]
