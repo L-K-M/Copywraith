@@ -284,12 +284,12 @@ fn ensure_entries_fts_schema(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Encrypt text that came from a client. It is always plaintext, whatever it
+/// looks like.
 fn encrypt_optional_text(dek: &[u8; 32], value: Option<String>) -> anyhow::Result<Option<String>> {
-    match value {
-        Some(text) if crypto::is_encrypted_text(&text) => Ok(Some(text)),
-        Some(text) => Ok(Some(crypto::encrypt_text(dek, &text)?)),
-        None => Ok(None),
-    }
+    value
+        .map(|text| crypto::encrypt_text(dek, &text))
+        .transpose()
 }
 
 fn decrypt_optional_text(dek: &[u8; 32], value: Option<String>) -> anyhow::Result<Option<String>> {
@@ -1080,5 +1080,88 @@ mod migration_tests {
         let old = reopened.get_entry(&legacy.id, None).unwrap().unwrap();
         assert_eq!(old.id, legacy.id);
         assert!(!old.sensitive);
+    }
+}
+
+#[cfg(test)]
+mod encryption_tests {
+    use super::*;
+
+    const DEK: [u8; 32] = [7; 32];
+
+    fn storage() -> (tempfile::TempDir, Storage) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        (dir, storage)
+    }
+
+    fn add(storage: &Storage, text: &str, dek: Option<&[u8; 32]>) -> String {
+        let flavors = ClipboardFlavors {
+            text_plain: Some(text.into()),
+            ..Default::default()
+        };
+        let hash = hash_bytes(text.as_bytes());
+        let (entry, _) = storage
+            .create_entry(ContentType::Text, &flavors, None, None, None, &hash, dek)
+            .unwrap();
+        entry.id
+    }
+
+    fn texts(storage: &Storage, search: Option<&str>) -> Vec<String> {
+        let (entries, _) = storage
+            .list_entries(50, 0, None, None, None, false, search, Some(&DEK))
+            .unwrap();
+        let mut texts: Vec<String> = entries
+            .iter()
+            .filter_map(ClipboardEntry::best_plain_text)
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    fn stored_text(storage: &Storage, id: &str) -> String {
+        let db = storage.db.lock().unwrap();
+        db.query_row(
+            "SELECT text_plain FROM entries WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn copied_text_that_looks_encrypted_is_encrypted_like_any_other() {
+        let (_dir, storage) = storage();
+        // A copied database value, or a line from the documentation.
+        let from_elsewhere = crypto::encrypt_text(&[9; 32], "not ours").unwrap();
+        let copied = ["ENC:1:hello", from_elsewhere.as_str(), "plain"];
+
+        for text in copied {
+            let id = add(&storage, text, Some(&DEK));
+            assert_ne!(stored_text(&storage, &id), text, "stored readable");
+        }
+
+        assert_eq!(texts(&storage, None).len(), copied.len());
+        assert_eq!(texts(&storage, Some("enc:1:hello")), ["ENC:1:hello"]);
+    }
+
+    #[test]
+    fn setting_a_password_encrypts_text_that_looks_encrypted() {
+        let (_dir, storage) = storage();
+        let id = add(&storage, "ENC:1:hello", None);
+
+        storage.encrypt_all_entries(&DEK).unwrap();
+
+        assert_ne!(stored_text(&storage, &id), "ENC:1:hello");
+        assert_eq!(texts(&storage, None), ["ENC:1:hello"]);
+    }
+
+    #[test]
+    fn a_row_already_stored_readable_does_not_block_the_list() {
+        let (_dir, storage) = storage();
+        add(&storage, "ENC:1:hello", None);
+        add(&storage, "plain", Some(&DEK));
+
+        assert_eq!(texts(&storage, None), ["ENC:1:hello", "plain"]);
     }
 }
