@@ -63,7 +63,7 @@
 		{ key: 'star', label: '', width: '30px' },
 		{ key: 'type', label: 'Type', width: '56px' },
 		{ key: 'content', label: 'Content' },
-		{ key: 'updated', label: 'Last used', width: '190px' },
+		{ key: 'updated', label: 'Last changed', width: '190px' },
 		{ key: 'actions', label: 'Actions', width: '132px' }
 	];
 

@@ -38,7 +38,7 @@
 			<span>Type: <strong>{entry.content_type}</strong></span>
 			<span>Starred: {entry.starred ? 'Yes' : 'No'}</span>
 			<span>Created: {formatDate(entry.created_at)}</span>
-			<span>Updated: {formatDate(entry.updated_at)}</span>
+			<span>Last changed: {formatDate(entry.updated_at)}</span>
 		</div>
 
 		{#if entry.source_app}
