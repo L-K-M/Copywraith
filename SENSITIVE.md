@@ -80,15 +80,28 @@ boundary. There is no MCP or agent API in Copywraith.
 `sensitive.rs` combines specific high-signal patterns with a couple of
 entropy/heuristic checks. Categories include:
 
-- **Cloud / provider keys**: AWS access keys, OpenAI-style keys, and other
-  prefixed tokens.
+- **Cloud / provider keys**: AWS access keys, OpenAI-style keys, Anthropic,
+  Google, Hugging Face, GitHub, GitLab, Slack, Stripe, SendGrid and other
+  prefixed tokens (including Slack webhook URLs and AWS secret access keys in
+  assignments).
 - **JWTs**: three base64url segments separated by dots.
 - **Private keys**: PEM `-----BEGIN ... PRIVATE KEY-----` blocks.
 - **Credit-card numbers**: digit sequences that pass a Luhn check.
 - **US SSNs**: with area/group/serial validity rules to reduce false positives.
-- **Assignments**: `password=…`, `secret=…`, `token=…`, `api_key=…`, etc.
+- **Assignments**: `password=…`, `secret=…`, `token=…`, `api_key=…`, etc.,
+  in English, German, French, Spanish, Portuguese, Italian, Dutch, Russian,
+  Chinese, Japanese and Korean; quoted values may contain spaces. Code
+  expressions, masks and placeholder words (`required`, `omitted`, `null`,
+  `$PASSWORD`, `********`, type signatures) are not treated as secrets.
+- **Credential headers and URLs**: long `Authorization: Bearer` tokens, base64
+  `Basic user:password` headers and `scheme://user:password@host` URLs.
+- **Wallet recovery phrases**: labelled seed/recovery phrases in the languages
+  above, and bare 12/15/18/21/24-word lowercase alphabetic phrases with the
+  expected word shape. The full BIP39 word lists are not bundled; a normal
+  12-word lowercase sentence can still be masked (accepted by the design bias).
 - **Standalone secrets**: a single high-entropy token, or a token mixing
-  letters/digits/symbols, that looks generated rather than prose.
+  letters/digits/symbols, that looks generated rather than prose. Base64 that
+  decodes to readable prose with spaces is left alone.
 
 The unit tests at the bottom of `sensitive.rs` document both the positive cases
 and the negatives that must *not* trip (normal numbers, short text, common
@@ -102,10 +115,12 @@ some high-entropy non-secrets (long IDs, hashes) may be masked.
 
 ## Known gaps / future work
 
-- Assignment patterns stop at the first whitespace, so quoted values containing
-  spaces (`password = "two words"`) are only partially matched.
+- Quoted assignment values are matched whole, but an unquoted value still ends
+  at the first whitespace or non-word syntax.
 - The JWT and generic-secret patterns are structural, not semantic, so they can
   match innocent base64-looking data.
+- Recovery phrase detection is shape-based rather than validated against BIP39
+  word lists; 13-word typos and phrases with punctuation are not matched.
 - Entropy thresholds are heuristic; tuning them changes the false-positive rate.
 - There is no per-entry override yet (e.g. "treat this as not sensitive").
 </content>
