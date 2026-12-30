@@ -2,7 +2,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use copywraith_core::api_types::{CreateEntryRequest, EntryResponse, ListEntriesResponse};
+use copywraith_core::api_types::{
+    CreateEntryRequest, CreateEntryResponse, EntryResponse, ListEntriesResponse,
+};
 use copywraith_core::content::{bytes_to_base64, hash_bytes};
 use copywraith_core::models::{ClipboardEntry, ClipboardFlavors, ContentType};
 use serde::Serialize;
@@ -721,25 +723,44 @@ impl SyncClient {
             match request.send().await {
                 Ok(response) => {
                     connected = true;
-                    if response.status().is_success() {
-                        self.note_responding_endpoint(endpoint);
-                        return PushOutcome::Synced;
+                    let status = response.status();
+                    if status.is_success() {
+                        // A success status alone is not proof that the entry
+                        // reached a Copywraith server: a captive portal or an
+                        // unrelated service can answer 2xx with an HTML page.
+                        // Only acknowledge the row after reading a valid
+                        // created-entry reply.
+                        match response.json::<CreateEntryResponse>().await {
+                            Ok(_) => {
+                                self.note_responding_endpoint(endpoint);
+                                return PushOutcome::Synced;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "Server {} returned {status} with an unreadable reply when syncing entry {}: {}",
+                                    endpoint.url,
+                                    entry_id,
+                                    e
+                                );
+                                rejection = Some(Rejection::UnreadableResponse.outrank(rejection));
+                            }
+                        }
+                    } else {
+                        rejection = Some(Rejection::from_status(status).outrank(rejection));
                     }
-
-                    rejection = Some(Rejection::from_status(response.status()).outrank(rejection));
 
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Server {} returned {} when syncing entry {}; trying fallback",
                             endpoint.url,
-                            response.status(),
+                            status,
                             entry_id
                         );
                     } else {
                         log::warn!(
                             "Server {} returned {} when syncing entry {}",
                             endpoint.url,
-                            response.status(),
+                            status,
                             entry_id
                         );
                     }
@@ -1458,9 +1479,21 @@ mod tests {
         assert_eq!(storage.get_unsynced_entries().unwrap().len(), 3);
     }
 
+    const CREATED_ENTRY_REPLY: &str = r#"{
+        "entry": {
+            "id": "01JQZ0R0000000000000000001",
+            "content_type": "text",
+            "text_content": "accepted",
+            "starred": false,
+            "created_at": "2026-09-01T00:00:00Z",
+            "updated_at": "2026-09-01T00:00:00Z"
+        },
+        "created": true
+    }"#;
+
     #[tokio::test]
     async fn a_successful_push_marks_the_entry_synced() {
-        let (url, requests) = fake_server("201 Created", "{}").await;
+        let (url, requests) = fake_server("201 Created", CREATED_ENTRY_REPLY).await;
         let (_dir, storage) = storage_with_servers(&url, "");
         queue_text(&storage, "accepted");
 
@@ -1469,6 +1502,42 @@ mod tests {
             .await;
 
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_push_answer_that_is_not_a_copywraith_reply_keeps_the_entry_queued() {
+        let (url, requests) = fake_server("200 OK", "<html>captive portal</html>").await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        queue_text(&storage, "still waiting to sync");
+
+        SyncClient::new(&storage)
+            .sync_unsynced_entries(&storage)
+            .await;
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let unsynced = storage.get_unsynced_entries().unwrap();
+        assert_eq!(
+            unsynced.len(),
+            1,
+            "an unreadable 2xx must not acknowledge the push"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_push_reply_tries_the_fallback_endpoint() {
+        let (primary, primary_requests) =
+            fake_server("200 OK", "<html>captive portal</html>").await;
+        let (fallback, fallback_requests) = fake_server("201 Created", CREATED_ENTRY_REPLY).await;
+        let (_dir, storage) = storage_with_servers(&primary, &fallback);
+        queue_text(&storage, "accepted by fallback");
+
+        SyncClient::new(&storage)
+            .sync_unsynced_entries(&storage)
+            .await;
+
+        assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_requests.load(Ordering::SeqCst), 1);
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
     }
 
