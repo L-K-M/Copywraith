@@ -6,6 +6,7 @@ import type { ClipboardEntry } from '#lib/types.ts';
 
 export const entries = writable<ClipboardEntry[]>([]);
 export const isLoading = writable(false);
+export const loadError = writable(false);
 export const isLoadingMore = writable(false);
 export const hasMoreEntries = writable(false);
 export const filterText = writable('');
@@ -48,6 +49,7 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let loadRequestId = 0;
 let lastLoadErrorAt = 0;
 let nextOffset = 0;
+let loadedQuery: { filter: string; starred: boolean } | null = null;
 
 async function getEntriesWithTimeout(options: {
 	limit: number;
@@ -117,13 +119,15 @@ export async function loadEntries(options?: { forceSelectFirst?: boolean }) {
 	const requestId = ++loadRequestId;
 	isLoading.set(true);
 	isLoadingMore.set(false);
-	hasMoreEntries.set(false);
+	loadError.set(false);
+	const filter = get(filterText);
+	const starred = get(starredOnly);
 
 	try {
-		const filter = get(filterText);
-		const starred = get(starredOnly);
+		// Fetch one extra row so an exact page multiple does not look like it
+		// has another page behind it.
 		const result = await getEntriesWithTimeout({
-			limit: PAGE_SIZE,
+			limit: PAGE_SIZE + 1,
 			offset: 0,
 			starred_only: starred,
 			search: filter || undefined
@@ -133,17 +137,39 @@ export async function loadEntries(options?: { forceSelectFirst?: boolean }) {
 			return;
 		}
 
-		nextOffset = result.length;
-		entries.set(result);
-		hasMoreEntries.set(result.length === PAGE_SIZE);
-		syncSelection(result, options?.forceSelectFirst ?? false);
+		const page = result.slice(0, PAGE_SIZE);
+		nextOffset = page.length;
+		entries.set(page);
+		hasMoreEntries.set(result.length > PAGE_SIZE);
+		syncSelection(page, options?.forceSelectFirst ?? false);
+		loadedQuery = { filter, starred };
 	} catch (e) {
+		if (requestId !== loadRequestId) return;
 		console.error('Failed to load entries:', e);
-		const now = Date.now();
-		if (now - lastLoadErrorAt > ERROR_NOTIFY_DEBOUNCE_MS) {
-			lastLoadErrorAt = now;
-			notify('error', 'Failed to load clipboard entries');
+
+		// A failed background refresh for the same query must not wipe a list
+		// the person can still use; a new query or an empty list gets the
+		// persistent error state.
+		const currentEntries = get(entries);
+		const sameQuery =
+			loadedQuery !== null &&
+			loadedQuery.filter === filter &&
+			loadedQuery.starred === starred;
+		if (sameQuery && currentEntries.length > 0) {
+			syncSelection(currentEntries);
+			const now = Date.now();
+			if (now - lastLoadErrorAt > ERROR_NOTIFY_DEBOUNCE_MS) {
+				lastLoadErrorAt = now;
+				notify('error', 'Failed to load clipboard entries');
+			}
+			return;
 		}
+
+		loadError.set(true);
+		entries.set([]);
+		hasMoreEntries.set(false);
+		nextOffset = 0;
+		selectedEntryId.set(null);
 	} finally {
 		if (requestId === loadRequestId) {
 			isLoading.set(false);
@@ -164,7 +190,7 @@ export async function loadMoreEntries() {
 		const filter = get(filterText);
 		const starred = get(starredOnly);
 		const result = await getEntriesWithTimeout({
-			limit: PAGE_SIZE,
+			limit: PAGE_SIZE + 1,
 			offset,
 			starred_only: starred,
 			search: filter || undefined
@@ -174,17 +200,19 @@ export async function loadMoreEntries() {
 			return;
 		}
 
-		nextOffset += result.length;
-		hasMoreEntries.set(result.length === PAGE_SIZE);
+		const page = result.slice(0, PAGE_SIZE);
+		nextOffset += page.length;
+		hasMoreEntries.set(result.length > PAGE_SIZE);
 
 		entries.update((list) => {
 			const existingIds = new Set(list.map((entry) => entry.id));
-			const appended = result.filter((entry) => !existingIds.has(entry.id));
+			const appended = page.filter((entry) => !existingIds.has(entry.id));
 			const updated = [...list, ...appended];
 			syncSelection(updated);
 			return updated;
 		});
 	} catch (e) {
+		if (requestId !== loadRequestId) return;
 		console.error('Failed to load more entries:', e);
 		const now = Date.now();
 		if (now - lastLoadErrorAt > ERROR_NOTIFY_DEBOUNCE_MS) {
@@ -198,18 +226,22 @@ export async function loadMoreEntries() {
 	}
 }
 
-/** Start a fresh popup session: clear any pending search and set starred mode. */
-export function resetSearchForPopup(starred: boolean) {
+function cancelDebounce() {
 	if (debounceTimer) {
 		clearTimeout(debounceTimer);
 		debounceTimer = null;
 	}
+}
+
+/** Start a fresh popup session: clear any pending search and set starred mode. */
+export function resetSearchForPopup(starred: boolean) {
+	cancelDebounce();
 	filterText.set('');
 	starredOnly.set(starred);
 }
 
 export function debouncedLoad() {
-	if (debounceTimer) clearTimeout(debounceTimer);
+	cancelDebounce();
 	// Invalidate the visible selection and any in-flight response as soon as
 	// the query changes. Otherwise Enter can act on the previous result set
 	// during the debounce window.
@@ -218,9 +250,26 @@ export function debouncedLoad() {
 	isLoading.set(true);
 	isLoadingMore.set(false);
 	hasMoreEntries.set(false);
+	loadError.set(false);
 	debounceTimer = setTimeout(() => {
+		debounceTimer = null;
 		loadEntries();
 	}, 150);
+}
+
+/** Clear only the text filter (used by the empty-results action). */
+export function clearFilter() {
+	cancelDebounce();
+	filterText.set('');
+	loadEntries();
+}
+
+/** Show the whole history again (used by the starred-only empty state). */
+export function showAllEntries() {
+	cancelDebounce();
+	filterText.set('');
+	starredOnly.set(false);
+	loadEntries();
 }
 
 export function selectEntry(id: string) {

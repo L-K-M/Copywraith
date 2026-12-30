@@ -1,15 +1,26 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { listen } from '@tauri-apps/api/event';
 	import type { ClipboardEntry } from '#lib/types.ts';
+	import { TauriService } from '#lib/tauri.ts';
+	import { now } from '#lib/util/clock.ts';
+	import { isPausedAt, NOT_PAUSED, type CapturePauseStatus } from '#lib/util/capturePause.ts';
 	import {
 		entries,
 		isLoading,
 		isLoadingMore,
 		loadMoreEntries,
 		selectedEntryId,
-		selectEntry
+		selectEntry,
+		loadError,
+		filterText,
+		starredOnly,
+		loadEntries,
+		clearFilter,
+		showAllEntries
 	} from '#lib/util/clipboardStore.ts';
-	import { DataTable } from '@lkmc/system7-ui';
+	import { emptyListState, type ListActionKind } from '#lib/util/listState.ts';
+	import { Button, DataTable } from '@lkmc/system7-ui';
 	import EntryRow from './EntryRow.svelte';
 
 	import { QUICK_PASTE_SLOTS } from '#lib/util/keyboard.ts';
@@ -52,6 +63,20 @@
 	];
 
 	let columns = $derived($isMobile ? mobileColumns : desktopColumns);
+	let loadingPlaceholder = $derived($isLoading && (!$isMobile || $entries.length === 0));
+	let captureStatus: CapturePauseStatus = $state(NOT_PAUSED);
+	let capturePaused = $derived(isPausedAt(captureStatus, $now));
+	let listState = $derived(
+		emptyListState({
+			loading: loadingPlaceholder,
+			error: $loadError,
+			count: $entries.length,
+			filter: $filterText,
+			starredOnly: $starredOnly,
+			mobile: $isMobile,
+			capturePaused
+		})
+	);
 
 	const BOTTOM_LOAD_THRESHOLD_PX = 48;
 	let entryListElement: HTMLDivElement | null = null;
@@ -59,6 +84,8 @@
 
 	onMount(() => {
 		let observer: MutationObserver | undefined;
+		let disposed = false;
+		let unlistenPause: (() => void) | undefined;
 
 		void tick().then(attachScrollListener);
 
@@ -67,11 +94,40 @@
 			observer.observe(entryListElement, { childList: true, subtree: true });
 		}
 
+		TauriService.getCapturePause()
+			.then((current) => {
+				if (!disposed) captureStatus = current;
+			})
+			.catch((e) => console.error('Failed to read capture pause:', e));
+
+		void listen<CapturePauseStatus>('capture-pause-changed', (event) => {
+			if (!disposed) captureStatus = event.payload;
+		})
+			.then((stop) => {
+				if (disposed) stop();
+				else unlistenPause = stop;
+			})
+			.catch((e) => console.error('Failed to watch capture pause:', e));
+
 		return () => {
+			disposed = true;
 			observer?.disconnect();
+			unlistenPause?.();
 			scrollElement?.removeEventListener('scroll', handleScroll);
 		};
 	});
+
+	function runListAction(action: ListActionKind) {
+		if (action === 'retry') {
+			void loadEntries();
+			return;
+		}
+		if (action === 'clear-filter') {
+			clearFilter();
+			return;
+		}
+		showAllEntries();
+	}
 
 	function attachScrollListener() {
 		const nextScrollElement =
@@ -110,21 +166,42 @@
 	<DataTable
 		{columns}
 		bodyClass="entry-list-scroll-body"
-		loading={$isLoading && (!$isMobile || $entries.length === 0)}
+		loading={loadingPlaceholder}
 		loadingText="Loading clipboard..."
-		empty={$entries.length === 0 && !$isLoading}
-		emptyText="No clipboard entries"
 	>
-		{#each $entries as entry, index (entry.id)}
-			<EntryRow
-				{entry}
-				isFirst={index === 0}
-				selected={$selectedEntryId === entry.id}
-				quickKey={quickKeysVisible && index < QUICK_PASTE_SLOTS ? index + 1 : null}
-				onselect={selectEntry}
-				{onpreview}
-			/>
-		{/each}
+		{#if $entries.length > 0}
+			{#each $entries as entry, index (entry.id)}
+				<EntryRow
+					{entry}
+					isFirst={index === 0}
+					selected={$selectedEntryId === entry.id}
+					quickKey={quickKeysVisible && index < QUICK_PASTE_SLOTS ? index + 1 : null}
+					onselect={selectEntry}
+					{onpreview}
+				/>
+			{/each}
+		{:else if listState}
+			<tr class="empty-state-row">
+				<td colspan={columns.length} class="empty-state-cell">
+					<div
+						class="empty-state"
+						role={listState.kind === 'error' ? 'alert' : undefined}
+					>
+						<div class="empty-title">{listState.title}</div>
+						{#if listState.body}
+							<div class="empty-body">{listState.body}</div>
+						{/if}
+						{#if listState.actions.length > 0}
+							<div class="empty-actions">
+								{#each listState.actions as action (action.action)}
+									<Button onclick={() => runListAction(action.action)}>{action.label}</Button>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				</td>
+			</tr>
+		{/if}
 
 		{#if $isLoadingMore}
 			<tr class="load-more-row">
@@ -193,5 +270,58 @@
 		font-size: 12px;
 		font-style: italic;
 		color: #666;
+	}
+
+	.entry-list :global(.empty-state-cell) {
+		padding: 0 !important;
+		white-space: normal !important;
+		overflow: visible !important;
+		text-overflow: clip !important;
+		border-bottom: none;
+	}
+
+	.empty-state {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		padding: 28px 18px;
+		text-align: center;
+	}
+
+	.empty-title {
+		font-size: 13px;
+		font-weight: bold;
+		line-height: 1.3;
+		max-width: 100%;
+		overflow-wrap: anywhere;
+	}
+
+	.empty-body {
+		font-size: 11px;
+		line-height: 1.4;
+		color: #444;
+		max-width: 340px;
+	}
+
+	.empty-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 8px;
+		margin-top: 4px;
+	}
+
+	.entry-list.mobile .empty-title {
+		font-size: 16px;
+	}
+
+	.entry-list.mobile .empty-body {
+		font-size: 16px;
+		line-height: 20px;
+	}
+
+	.entry-list.mobile .empty-actions :global(.sys7-btn) {
+		min-height: 44px;
 	}
 </style>
