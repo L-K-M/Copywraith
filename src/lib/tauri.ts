@@ -100,8 +100,14 @@ export class TauriService {
 		await invoke('update_settings', { settings });
 	}
 
-	static async previewRetention(limits: RetentionLimits): Promise<RetentionSummary> {
-		return await invoke('preview_retention', { limits });
+	static async previewRetention(
+		limits: RetentionLimits,
+		serverConfigured?: boolean
+	): Promise<RetentionSummary> {
+		return await invoke('preview_retention', {
+			limits,
+			serverConfigured: serverConfigured ?? null
+		});
 	}
 
 	static async applyRetention(limits: RetentionLimits): Promise<RetentionSummary> {

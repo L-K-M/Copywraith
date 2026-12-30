@@ -42,6 +42,7 @@ export interface RetentionSummary {
 	kept_unstarred_entries: number;
 	kept_unstarred_bytes: number;
 	kept_starred_entries: number;
+	kept_unsynced_entries: number;
 }
 
 /** One command a user can bind by hand when the app cannot bind it itself. */

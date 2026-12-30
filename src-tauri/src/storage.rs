@@ -16,8 +16,9 @@ const ENTRY_SELECT_COLUMNS: &str =
 const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Payload bytes held by one row: text flavors (or legacy text_content) plus
-/// the blob size. Kept as one SQL expression so preview and apply agree.
-const ENTRY_BYTES_SQL: &str = "COALESCE(blob_size, 0) + CASE WHEN text_plain IS NOT NULL OR text_html IS NOT NULL OR text_rtf IS NOT NULL THEN COALESCE(length(CAST(text_plain AS BLOB)), 0) + COALESCE(length(CAST(text_html AS BLOB)), 0) + COALESCE(length(CAST(text_rtf AS BLOB)), 0) ELSE COALESCE(length(CAST(text_content AS BLOB)), 0) END";
+/// the blob size. Kept as one SQL expression so preview and apply agree, and
+/// using `octet_length` so SQLite does not have to read text to measure it.
+const ENTRY_BYTES_SQL: &str = "COALESCE(blob_size, 0) + CASE WHEN text_plain IS NOT NULL OR text_html IS NOT NULL OR text_rtf IS NOT NULL THEN COALESCE(octet_length(text_plain), 0) + COALESCE(octet_length(text_html), 0) + COALESCE(octet_length(text_rtf), 0) ELSE COALESCE(octet_length(text_content), 0) END";
 
 struct RetentionCandidate {
     id: String,
@@ -614,24 +615,50 @@ impl LocalStorage {
         db: &Connection,
         now: chrono::DateTime<Utc>,
         limits: &RetentionLimits,
+        compute_bytes: bool,
+        server_configured_override: Option<bool>,
     ) -> anyhow::Result<(Vec<RetentionCandidate>, RetentionSummary)> {
-        let kept_starred: i64 = db.query_row(
-            "SELECT COUNT(*) FROM entries WHERE starred = 1",
-            [],
-            |row| row.get(0),
-        )?;
+        // On a database that also has the graveyard column (#293), graveyard
+        // rows are not active history: they are neither counted nor removed by
+        // retention limits, and their own 24 h purge handles them.
+        let active_filter = if has_entries_column(db, "deleted_at") {
+            " AND deleted_at IS NULL"
+        } else {
+            ""
+        };
+        let kept_starred_sql = format!(
+            "SELECT COUNT(*) FROM entries WHERE starred = 1{}",
+            active_filter
+        );
+        let kept_starred: i64 = db.query_row(&kept_starred_sql, [], |row| row.get(0))?;
         let mut summary = RetentionSummary {
             kept_starred_entries: kept_starred as u32,
             ..Default::default()
         };
 
+        let server_configured = match server_configured_override {
+            Some(value) => value,
+            None => {
+                db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM settings
+                         WHERE key IN ('server_url_primary', 'server_url_fallback', 'server_url')
+                           AND TRIM(value) <> ''
+                     )",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )? != 0
+            }
+        };
+
         let cutoff = (limits.max_age_days > 0)
             .then(|| now - chrono::Duration::days(limits.max_age_days as i64));
+        let bytes_expr = if compute_bytes { ENTRY_BYTES_SQL } else { "0" };
         let sql = format!(
-            "SELECT id, updated_at, blob_hash, {}
-             FROM entries WHERE starred = 0
+            "SELECT id, updated_at, blob_hash, synced, {}
+             FROM entries WHERE starred = 0{}
              ORDER BY updated_at DESC, id DESC",
-            ENTRY_BYTES_SQL
+            bytes_expr, active_filter
         );
         let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -639,7 +666,8 @@ impl LocalStorage {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
-                row.get::<_, i64>(3)?,
+                row.get::<_, i32>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
 
@@ -647,10 +675,22 @@ impl LocalStorage {
         let mut removed_bytes = 0u64;
         let mut kept_entries = 0u32;
         let mut kept_bytes = 0u64;
-        let mut over_budget = false;
+        // Bytes that count against the size budget; an oversized newest clip is
+        // kept without eating the budget for the smaller clips behind it.
+        let mut budget_bytes = 0u64;
+        let mut kept_unsynced = 0u32;
+        let mut newest_pending = true;
 
         for row in rows {
-            let (id, updated_text, blob_hash, raw_bytes) = row?;
+            let (id, updated_text, blob_hash, synced, raw_bytes) = row?;
+            if server_configured && synced == 0 {
+                // A clip that has not reached the server may exist only here.
+                kept_unsynced += 1;
+                continue;
+            }
+            let is_newest = newest_pending;
+            newest_pending = false;
+
             let bytes = raw_bytes.max(0) as u64;
             let updated_at = chrono::DateTime::parse_from_rfc3339(&updated_text)
                 .ok()
@@ -658,13 +698,12 @@ impl LocalStorage {
             let too_old = cutoff
                 .is_some_and(|cutoff| updated_at.is_some_and(|updated_at| updated_at < cutoff));
             let exceeds_count = limits.max_entries > 0 && kept_entries >= limits.max_entries;
-            let exceeds_bytes =
-                limits.max_bytes > 0 && kept_bytes.saturating_add(bytes) > limits.max_bytes;
+            let oversized = limits.max_bytes > 0 && bytes > limits.max_bytes;
+            let exceeds_bytes = !is_newest
+                && limits.max_bytes > 0
+                && (oversized || budget_bytes.saturating_add(bytes) > limits.max_bytes);
 
-            if too_old || over_budget || exceeds_count || exceeds_bytes {
-                if over_budget || exceeds_count || exceeds_bytes {
-                    over_budget = true;
-                }
+            if too_old || (!is_newest && (exceeds_count || exceeds_bytes)) {
                 removed_bytes = removed_bytes.saturating_add(bytes);
                 removed.push(RetentionCandidate { id, blob_hash });
                 continue;
@@ -672,12 +711,16 @@ impl LocalStorage {
 
             kept_entries += 1;
             kept_bytes = kept_bytes.saturating_add(bytes);
+            if limits.max_bytes > 0 && bytes <= limits.max_bytes {
+                budget_bytes = budget_bytes.saturating_add(bytes);
+            }
         }
 
         summary.removed_entries = removed.len() as u32;
         summary.removed_bytes = removed_bytes;
         summary.kept_unstarred_entries = kept_entries;
         summary.kept_unstarred_bytes = kept_bytes;
+        summary.kept_unsynced_entries = kept_unsynced;
         Ok((removed, summary))
     }
 
@@ -687,8 +730,17 @@ impl LocalStorage {
         now: chrono::DateTime<Utc>,
         limits: &RetentionLimits,
     ) -> anyhow::Result<RetentionSummary> {
+        self.preview_retention_with_server_state_at(now, limits, None)
+    }
+
+    pub fn preview_retention_with_server_state_at(
+        &self,
+        now: chrono::DateTime<Utc>,
+        limits: &RetentionLimits,
+        server_configured: Option<bool>,
+    ) -> anyhow::Result<RetentionSummary> {
         let db = self.db.lock().unwrap();
-        let (_, summary) = self.plan_retention(&db, now, limits)?;
+        let (_, summary) = self.plan_retention(&db, now, limits, true, server_configured)?;
         Ok(summary)
     }
 
@@ -699,18 +751,30 @@ impl LocalStorage {
         now: chrono::DateTime<Utc>,
         limits: &RetentionLimits,
     ) -> anyhow::Result<RetentionSummary> {
+        self.apply_retention_inner(now, limits, true)
+    }
+
+    fn apply_retention_inner(
+        &self,
+        now: chrono::DateTime<Utc>,
+        limits: &RetentionLimits,
+        compute_bytes: bool,
+    ) -> anyhow::Result<RetentionSummary> {
         let mut db = self.db.lock().unwrap();
-        let (removed, summary) = self.plan_retention(&db, now, limits)?;
+        let (removed, summary) = self.plan_retention(&db, now, limits, compute_bytes, None)?;
         if removed.is_empty() {
             return Ok(summary);
         }
 
+        // Keep graveyard rows out of a limit's delete on merged databases.
+        let delete_sql = if has_entries_column(&db, "deleted_at") {
+            "DELETE FROM entries WHERE id = ?1 AND starred = 0 AND deleted_at IS NULL"
+        } else {
+            "DELETE FROM entries WHERE id = ?1 AND starred = 0"
+        };
         let tx = db.transaction()?;
         for item in &removed {
-            tx.execute(
-                "DELETE FROM entries WHERE id = ?1 AND starred = 0",
-                params![item.id],
-            )?;
+            tx.execute(delete_sql, params![item.id])?;
         }
         tx.commit()?;
 
@@ -732,7 +796,9 @@ impl LocalStorage {
         if limits.is_disabled() {
             return Ok(None);
         }
-        self.apply_retention_at(now, &limits).map(Some)
+        // Automatic sweeps without a size limit do not need payload sizes.
+        self.apply_retention_inner(now, &limits, limits.max_bytes > 0)
+            .map(Some)
     }
 
     /// Sweep at most once every five minutes after a capture when limits exist.
@@ -1722,5 +1788,148 @@ mod tests {
         assert!(storage.get_entry(&second.id).unwrap().is_some());
         assert!(storage.get_entry(&third.id).unwrap().is_some());
         assert_eq!(storage.get_entries(10, 0, false, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_oversized_clip_does_not_take_other_clips_with_it() {
+        let now = ts("2026-06-01T12:00:00Z");
+        let limits = RetentionLimits {
+            max_age_days: 0,
+            max_entries: 0,
+            max_bytes: 200,
+        };
+
+        // Newest clip alone is larger than the budget: it stays, and the older
+        // small clips that fit the budget stay too.
+        let (_dir, storage) = temp_storage();
+        let mut smalls = Vec::new();
+        for index in 0..5 {
+            let entry = insert_text(&storage, &format!("small{index}"));
+            set_updated_at(
+                &storage,
+                &entry.id,
+                now - chrono::Duration::hours(10 - index),
+            );
+            smalls.push(entry.id);
+        }
+        let huge = insert_text(&storage, &"x".repeat(300));
+        set_updated_at(&storage, &huge.id, now);
+        let preview = storage.preview_retention_at(now, &limits).unwrap();
+        assert_eq!(preview.removed_entries, 0);
+        assert_eq!(preview.kept_unstarred_entries, 6);
+        storage.apply_retention_at(now, &limits).unwrap();
+        assert!(storage.get_entry(&huge.id).unwrap().is_some());
+        for id in smalls {
+            assert!(storage.get_entry(&id).unwrap().is_some());
+        }
+
+        // A large clip in the middle is removed; the small clips before and
+        // after it stay.
+        let (_dir, storage) = temp_storage();
+        let oldest = insert_text(&storage, "old small");
+        set_updated_at(&storage, &oldest.id, now - chrono::Duration::hours(3));
+        let middle = insert_text(&storage, &"m".repeat(300));
+        set_updated_at(&storage, &middle.id, now - chrono::Duration::hours(2));
+        let newest = insert_text(&storage, "new small");
+        set_updated_at(&storage, &newest.id, now - chrono::Duration::hours(1));
+        let preview = storage.preview_retention_at(now, &limits).unwrap();
+        assert_eq!(preview.removed_entries, 1);
+        assert_eq!(preview.kept_unstarred_entries, 2);
+        storage.apply_retention_at(now, &limits).unwrap();
+        assert!(storage.get_entry(&oldest.id).unwrap().is_some());
+        assert!(storage.get_entry(&middle.id).unwrap().is_none());
+        assert!(storage.get_entry(&newest.id).unwrap().is_some());
+
+        // Every clip is larger than the budget: keep only the newest one.
+        let (_dir, storage) = temp_storage();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let entry = insert_text(&storage, &format!("{}{index}", "z".repeat(300)));
+            set_updated_at(
+                &storage,
+                &entry.id,
+                now - chrono::Duration::hours(5 - index),
+            );
+            ids.push(entry.id);
+        }
+        let preview = storage.preview_retention_at(now, &limits).unwrap();
+        assert_eq!(preview.removed_entries, 2);
+        assert_eq!(preview.kept_unstarred_entries, 1);
+        storage.apply_retention_at(now, &limits).unwrap();
+        assert!(storage.get_entry(&ids[0]).unwrap().is_none());
+        assert!(storage.get_entry(&ids[1]).unwrap().is_none());
+        assert!(storage.get_entry(&ids[2]).unwrap().is_some());
+    }
+
+    #[test]
+    fn unsynced_clips_are_kept_only_when_a_server_is_configured() {
+        let now = ts("2026-06-01T12:00:00Z");
+        let limits = RetentionLimits {
+            max_age_days: 30,
+            max_entries: 0,
+            max_bytes: 0,
+        };
+        let (_dir, storage) = temp_storage();
+        storage
+            .save_settings(&Settings {
+                server_url_primary: "http://192.0.2.10:3742".to_string(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let unsynced = insert_text(&storage, "only here so far");
+        let synced = insert_text(&storage, "already on the server");
+        let unsynced_old = insert_text(&storage, "waiting for a retry");
+        {
+            let db = storage.db.lock().unwrap();
+            db.execute(
+                "UPDATE entries SET synced = 0, updated_at = ?1 WHERE id = ?2",
+                params![(now - chrono::Duration::days(40)).to_rfc3339(), unsynced.id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE entries SET synced = 1, updated_at = ?1 WHERE id = ?2",
+                params![(now - chrono::Duration::days(40)).to_rfc3339(), synced.id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE entries SET synced = 0, updated_at = ?1 WHERE id = ?2",
+                params![
+                    (now - chrono::Duration::days(40)).to_rfc3339(),
+                    unsynced_old.id
+                ],
+            )
+            .unwrap();
+        }
+
+        let preview = storage.preview_retention_at(now, &limits).unwrap();
+        assert_eq!(preview.removed_entries, 1);
+        assert_eq!(preview.kept_unsynced_entries, 2);
+        assert_eq!(preview.kept_unstarred_entries, 0);
+
+        // The preview can be told about a server typed into Settings before it
+        // is saved.
+        let without_server = storage
+            .preview_retention_with_server_state_at(now, &limits, Some(false))
+            .unwrap();
+        assert_eq!(without_server.removed_entries, 3);
+        assert_eq!(without_server.kept_unsynced_entries, 0);
+
+        storage.apply_retention_at(now, &limits).unwrap();
+        assert!(storage.get_entry(&unsynced.id).unwrap().is_some());
+        assert!(storage.get_entry(&unsynced_old.id).unwrap().is_some());
+        assert!(storage.get_entry(&synced.id).unwrap().is_none());
+
+        // Without a configured server the limits apply to every unstarred row.
+        let (_dir, local) = temp_storage();
+        let first = insert_text(&local, "first offline clip");
+        let second = insert_text(&local, "second offline clip");
+        set_updated_at(&local, &first.id, now - chrono::Duration::days(40));
+        set_updated_at(&local, &second.id, now - chrono::Duration::days(40));
+        let preview = local.preview_retention_at(now, &limits).unwrap();
+        assert_eq!(preview.removed_entries, 2);
+        assert_eq!(preview.kept_unsynced_entries, 0);
+        local.apply_retention_at(now, &limits).unwrap();
+        assert!(local.get_entry(&first.id).unwrap().is_none());
+        assert!(local.get_entry(&second.id).unwrap().is_none());
     }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, MovableDialog } from '@lkmc/system7-ui';
+	import { Button, ConfirmDialog, MovableDialog } from '@lkmc/system7-ui';
 	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
 	import { TauriService } from '#lib/tauri.ts';
 	import { isMobile } from '#lib/util/platform.ts';
@@ -39,6 +39,14 @@
 	let retentionError = $state('');
 	let retentionBusy = $state(false);
 	let retentionSummaryEl = $state<HTMLDivElement | undefined>();
+	type PendingRetention = { kind: 'save' | 'cleanup'; limits: RetentionLimits; count: number };
+	let pendingRetention = $state<PendingRetention | null>(null);
+	let pendingRetentionMessage = $derived.by(() => {
+		const pending = pendingRetention;
+		if (!pending) return '';
+		const count = pending.count.toLocaleString('en-US');
+		return `Remove ${count} clip${pending.count === 1 ? '' : 's'} from this device?`;
+	});
 
 	onMount(() => {
 		void loadSettings();
@@ -77,6 +85,34 @@
 
 	async function handleSave() {
 		if (isLoadingSettings || isSaving || loadError) return;
+		if (!validateSettingsFields()) return;
+		const limits = currentRetentionLimits();
+		const limitsDisabled =
+			limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0;
+		if (!limitsDisabled) {
+			isSaving = true;
+			try {
+				const preview = await TauriService.previewRetention(limits, serverConfiguredFromFields());
+				if (preview.removed_entries > 0) {
+					pendingRetention = {
+						kind: 'save',
+						limits,
+						count: preview.removed_entries
+					};
+					return;
+				}
+			} catch (e) {
+				console.error('Failed to preview retention before saving:', e);
+				notify('error', `Could not check what saving would remove: ${e}`);
+				return;
+			} finally {
+				isSaving = false;
+			}
+		}
+		await performSave(limits, false);
+	}
+
+	function validateSettingsFields(): boolean {
 		// Validate URLs before saving so misconfiguration surfaces here instead of
 		// silently failing later at sync time.
 		primaryUrlError = validateServerUrl(primaryServerUrl) ?? '';
@@ -89,22 +125,47 @@
 				: (bearerPasswordProblem(apiKey) ?? '');
 		if (primaryUrlError || fallbackUrlError || apiKeyError) {
 			notify('error', 'Please fix the highlighted fields before saving.');
-			return;
+			return false;
 		}
+		return true;
+	}
+
+	function serverConfiguredFromFields(): boolean {
+		return Boolean(
+			normalizeServerUrl(primaryServerUrl) || normalizeServerUrl(fallbackServerUrl)
+		);
+	}
+
+	function buildSettings(limits: RetentionLimits) {
+		return {
+			server_url_primary: normalizeServerUrl(primaryServerUrl),
+			server_url_fallback: normalizeServerUrl(fallbackServerUrl),
+			api_key: apiKey,
+			shortcut_toggle_popup: shortcutTogglePopup,
+			shortcut_starred_popup: shortcutStarredPopup,
+			shortcut_paste_plaintext: shortcutPastePlaintext,
+			shizuku_clipboard_enabled: shizukuClipboardEnabled,
+			retention_max_age_days: limits.max_age_days,
+			retention_max_entries: limits.max_entries,
+			retention_max_bytes: limits.max_bytes
+		};
+	}
+
+	async function performSave(limits: RetentionLimits, applyLimits: boolean) {
 		isSaving = true;
 		try {
-			await TauriService.updateSettings({
-				server_url_primary: normalizeServerUrl(primaryServerUrl),
-				server_url_fallback: normalizeServerUrl(fallbackServerUrl),
-				api_key: apiKey,
-				shortcut_toggle_popup: shortcutTogglePopup,
-				shortcut_starred_popup: shortcutStarredPopup,
-				shortcut_paste_plaintext: shortcutPastePlaintext,
-				shizuku_clipboard_enabled: shizukuClipboardEnabled,
-				retention_max_age_days: currentRetentionLimits().max_age_days,
-				retention_max_entries: currentRetentionLimits().max_entries,
-				retention_max_bytes: currentRetentionLimits().max_bytes
-			});
+			await TauriService.updateSettings(buildSettings(limits));
+			if (applyLimits) {
+				try {
+					await TauriService.applyRetention(limits);
+				} catch (e) {
+					console.error('Failed to apply retention after saving:', e);
+					notify('error', `Settings saved, but cleanup failed: ${e}`);
+					await loadEntries();
+					onclose();
+					return;
+				}
+			}
 			if (!$isMobile) {
 				await TauriService.reregisterShortcuts();
 				await refreshShortcutStatus();
@@ -129,6 +190,21 @@
 		} finally {
 			isSaving = false;
 		}
+	}
+
+	async function handleConfirmRetention() {
+		const pending = pendingRetention;
+		pendingRetention = null;
+		if (!pending) return;
+		if (pending.kind === 'save') {
+			await performSave(pending.limits, true);
+		} else {
+			await performCleanup(pending.limits);
+		}
+	}
+
+	function handleCancelRetention() {
+		pendingRetention = null;
 	}
 
 	async function refreshShortcutStatus() {
@@ -252,7 +328,11 @@
 			summary.removed_entries === 0
 				? 'Nothing would be removed right now.'
 				: `Would remove ${summary.removed_entries} unstarred clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
-		return `${removed} ${summary.kept_starred_entries} starred clip${summary.kept_starred_entries === 1 ? ' stays' : 's stay'} and ${summary.kept_unstarred_entries} unstarred clip${summary.kept_unstarred_entries === 1 ? ' remains' : 's remain'} (${formatBytes(summary.kept_unstarred_bytes)}).${retentionApplied ? ` ${retentionApplied}` : ''}`;
+		const unsynced =
+			summary.kept_unsynced_entries > 0
+				? ` ${summary.kept_unsynced_entries} clip${summary.kept_unsynced_entries === 1 ? ' is' : 's are'} kept because ${summary.kept_unsynced_entries === 1 ? "it hasn't" : "they haven't"} been synced yet.`
+				: '';
+		return `${removed} ${summary.kept_starred_entries} starred clip${summary.kept_starred_entries === 1 ? ' stays' : 's stay'} and ${summary.kept_unstarred_entries} unstarred clip${summary.kept_unstarred_entries === 1 ? ' remains' : 's remain'} (${formatBytes(summary.kept_unstarred_bytes)}).${unsynced}${retentionApplied ? ` ${retentionApplied}` : ''}`;
 	}
 
 	async function handlePreviewRetention() {
@@ -261,7 +341,10 @@
 		retentionError = '';
 		retentionApplied = '';
 		try {
-			retentionPreview = await TauriService.previewRetention(currentRetentionLimits());
+			retentionPreview = await TauriService.previewRetention(
+				currentRetentionLimits(),
+				serverConfiguredFromFields()
+			);
 			await tick();
 			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
 		} catch (e) {
@@ -273,12 +356,26 @@
 	}
 
 	async function handleApplyRetention() {
+		if (retentionBusy || !retentionPreview) return;
+		const limits = currentRetentionLimits();
+		if (retentionPreview.removed_entries > 0) {
+			pendingRetention = {
+				kind: 'cleanup',
+				limits,
+				count: retentionPreview.removed_entries
+			};
+			return;
+		}
+		await performCleanup(limits);
+	}
+
+	async function performCleanup(limits: RetentionLimits) {
 		if (retentionBusy) return;
 		retentionBusy = true;
 		retentionError = '';
 		retentionApplied = '';
 		try {
-			const summary = await TauriService.applyRetention(currentRetentionLimits());
+			const summary = await TauriService.applyRetention(limits);
 			retentionPreview = summary;
 			retentionApplied =
 				summary.removed_entries === 0
@@ -486,8 +583,9 @@
 		<div class="section-label">History Limits</div>
 		<div class="field-hint">
 			Remove old unstarred clips by age, count, or total payload size. Starred clips are always
-			kept and do not count against these limits. 0 means no limit. Saving applies limits right
-			away; cleanup also runs at launch and after new clips.
+			kept and do not count against these limits. Clips that have not synced yet are kept while a
+			server is configured. 0 means no limit. Removed clips are deleted permanently on this
+			device; other devices are not told to delete anything. Saving asks before removing clips.
 		</div>
 		<div class="retention-grid">
 			<div class="s7-form-group">
@@ -531,7 +629,7 @@
 			<Button onclick={handlePreviewRetention} disabled={retentionBusy}>Preview Cleanup</Button>
 			<Button
 				onclick={handleApplyRetention}
-				disabled={retentionBusy || !retentionPreview || retentionPreview.removed_entries === 0}
+				disabled={retentionBusy || !retentionPreview}
 			>
 				{retentionBusy ? 'Working...' : 'Clean Up Now'}
 			</Button>
@@ -583,6 +681,16 @@
 
 {#if showLicenses}
 	<LicensesDialog onclose={() => (showLicenses = false)} />
+{/if}
+
+{#if pendingRetention}
+	<ConfirmDialog
+		message={pendingRetentionMessage}
+		okText="Remove"
+		cancelText="Cancel"
+		onconfirm={handleConfirmRetention}
+		oncancel={handleCancelRetention}
+	/>
 {/if}
 
 <style>

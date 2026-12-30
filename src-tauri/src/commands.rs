@@ -996,10 +996,11 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 pub async fn preview_retention(
     state: State<'_, AppState>,
     limits: RetentionLimits,
+    server_configured: Option<bool>,
 ) -> Result<RetentionSummary, String> {
     state
         .storage
-        .preview_retention_at(chrono::Utc::now(), &limits)
+        .preview_retention_with_server_state_at(chrono::Utc::now(), &limits, server_configured)
         .map_err(|e| e.to_string())
 }
 
@@ -1031,16 +1032,6 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // install its watermark against the new one, with no reset left to clear it.
     if sync::server_endpoints_changed(&previous, &settings) {
         state.sync_client.reset_pull_cursor(&state.storage);
-    }
-
-    if let Err(error) = state
-        .storage
-        .apply_configured_retention_at(chrono::Utc::now())
-    {
-        log::warn!(
-            "Failed to apply local retention limits after saving settings: {}",
-            error
-        );
     }
 
     Ok(())

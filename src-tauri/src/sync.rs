@@ -9,6 +9,19 @@ use serde::Serialize;
 
 use crate::{models::Settings, storage::LocalStorage};
 
+/// Run one retention sweep after a pull that brought entries, not per entry.
+fn apply_retention_after_pull(storage: &LocalStorage, pulled: usize) {
+    if pulled == 0 {
+        return;
+    }
+    if let Err(error) = storage.apply_configured_retention_at(Utc::now()) {
+        log::warn!(
+            "Failed to apply local retention limits after sync: {}",
+            error
+        );
+    }
+}
+
 /// Where the most recent sync attempt ended up, as shown in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -564,6 +577,7 @@ impl SyncClient {
                     endpoint,
                     rejection,
                 } => {
+                    apply_retention_after_pull(storage, pulled);
                     return Ok(PullSyncResult {
                         pulled,
                         endpoint_status: SyncEndpointStatus::rejected(&endpoint, rejection),
@@ -580,6 +594,7 @@ impl SyncClient {
                         )
                     });
 
+                    apply_retention_after_pull(storage, pulled);
                     return Ok(PullSyncResult {
                         pulled,
                         endpoint_status,
@@ -693,6 +708,7 @@ impl SyncClient {
                 )
             });
 
+        apply_retention_after_pull(storage, pulled);
         Ok(PullSyncResult {
             pulled,
             endpoint_status,
@@ -1494,6 +1510,47 @@ mod tests {
         assert!(!SyncState::Online.is_failure());
         assert!(!SyncState::Disabled.is_failure());
         assert!(!SyncState::Checking.is_failure());
+    }
+
+    #[test]
+    fn retention_after_pull_runs_once_and_removes_old_rows() {
+        let (_dir, storage) = storage_with_servers("http://192.0.2.10:3742", "");
+        let old = Utc::now() - chrono::Duration::days(40);
+        let flavors = ClipboardFlavors {
+            text_plain: Some("old pulled clip".to_string()),
+            ..ClipboardFlavors::default()
+        };
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        assert!(storage
+            .insert_remote_entry(
+                crate::storage::RemoteEntryIdentity {
+                    id: "01JQZ0R0000000000000000500",
+                    created_at: old,
+                    updated_at: old,
+                },
+                ContentType::Text,
+                &flavors,
+                None,
+                &hash,
+                None,
+                false,
+            )
+            .unwrap());
+        let mut settings = storage.get_settings();
+        settings.retention_max_age_days = 30;
+        storage.save_settings(&settings).unwrap();
+
+        // A pull that brought nothing does not sweep; one that brought clips does.
+        apply_retention_after_pull(&storage, 0);
+        assert!(storage
+            .get_entry("01JQZ0R0000000000000000500")
+            .unwrap()
+            .is_some());
+        apply_retention_after_pull(&storage, 1);
+        assert!(storage
+            .get_entry("01JQZ0R0000000000000000500")
+            .unwrap()
+            .is_none());
     }
 }
 

@@ -95,6 +95,8 @@ pub struct RetentionSummary {
     pub kept_unstarred_entries: u32,
     pub kept_unstarred_bytes: u64,
     pub kept_starred_entries: u32,
+    /// Unsynced clips kept locally while a server is configured.
+    pub kept_unsynced_entries: u32,
 }
 
 /// How Copywraith's global shortcuts are bound, for display in Settings.
