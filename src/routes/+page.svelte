@@ -27,6 +27,10 @@
 		deleteEntry
 	} from '#lib/util/clipboardStore.ts';
 	import { isModKey, resolveShortcut, type ShortcutAction } from '#lib/util/keyboard.ts';
+	import {
+		planMobileRefresh,
+		type MobileRefreshSource
+	} from '#lib/util/mobileRefresh.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { TauriService } from '#lib/tauri.ts';
 
@@ -75,6 +79,7 @@
 	let unlistenPasteFailed: UnlistenFn;
 	let unlistenShizukuClipboardStaged: { unregister: () => Promise<void> } | undefined;
 	let mobileRefreshInFlight = false;
+	let lastMobileRefreshFinishedAt: number | null = null;
 	let shareProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
 	let mobileSyncProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -125,13 +130,13 @@
 		void loadEntries();
 
 		if (mobile) {
-			void refreshMobileEntries('App opened on mobile.');
+			void refreshMobileEntries('App opened on mobile.', 'open');
 		}
 
 		if (detectedPlatform === 'android') {
 			try {
 				unlistenShizukuClipboardStaged = await TauriService.onShizukuClipboardStaged(() => {
-					void refreshMobileEntries('Shizuku captured Android clipboard.');
+					void refreshMobileEntries('Shizuku captured Android clipboard.', 'shizuku');
 				});
 			} catch (e) {
 				console.debug('Shizuku clipboard listener events unavailable:', e);
@@ -142,7 +147,7 @@
 		if (mobile) {
 			const stop = await appWindow.onFocusChanged(({ payload: focused }) => {
 				windowFocused.set(focused);
-				if (focused) void refreshMobileEntries('App resumed on mobile.');
+				if (focused) void refreshMobileEntries('App resumed on mobile.', 'focus');
 			});
 			if (destroyed) stop();
 			else unlistenFocus = stop;
@@ -228,17 +233,26 @@
 		showSettings = true;
 	}
 
-	async function refreshMobileEntries(reason = 'Manual mobile refresh.') {
-		if (mobileRefreshInFlight) return;
+	async function refreshMobileEntries(
+		reason = 'Manual mobile refresh.',
+		source: MobileRefreshSource = 'focus'
+	) {
+		const refreshPlan = planMobileRefresh(source, {
+			inFlight: mobileRefreshInFlight,
+			lastFinishedAt: lastMobileRefreshFinishedAt,
+			now: Date.now()
+		});
+		if (refreshPlan === 'skip') return;
 		mobileRefreshInFlight = true;
+		const syncWithServer = refreshPlan === 'full';
 		const configuredEndpoint = await getConfiguredSyncEndpoint();
 		let hadWarning = false;
-		showMobileSyncProgress('Preparing mobile sync...', 5, reason);
+		showMobileSyncProgress(syncWithServer ? 'Preparing mobile sync...' : 'Refreshing clipboard...', 5, reason);
 		setSyncEndpointStatus({
 			state: 'checking',
 			role: configuredEndpoint.role,
 			url: configuredEndpoint.url,
-			message: `${reason} Refreshing clipboard and contacting the sync server.`
+			message: `${reason} Refreshing clipboard${syncWithServer ? ' and contacting the sync server' : ''}.`
 		});
 
 
@@ -314,37 +328,45 @@
 			updateMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
 		}
 
-		try {
-			updateMobileSyncProgress('Syncing with server...', 65, 'Uploading local entries and pulling server changes.');
-			const result = await withTimeout(
-				TauriService.syncNow(),
-				45000,
-				'Sync did not finish within 45 seconds. Check the server URL and network.'
+		if (!syncWithServer) {
+			updateMobileSyncProgress(
+				'Copied on this phone only',
+				65,
+				'A recent refresh already synced; the background pass will check the server again.'
 			);
-			setSyncEndpointStatus(result.endpoint_status);
-			// The backend reports failures as a status, not an exception.
-			if (result.endpoint_status.state === 'disabled') {
-				updateMobileSyncProgress('Sync is disabled. Configure a server in Settings.', 85);
-			} else if (result.endpoint_status.state !== 'online') {
+		} else {
+			try {
+				updateMobileSyncProgress('Syncing with server...', 65, 'Uploading local entries and pulling server changes.');
+				const result = await withTimeout(
+					TauriService.syncNow(),
+					45000,
+					'Sync did not finish within 45 seconds. Check the server URL and network.'
+				);
+				setSyncEndpointStatus(result.endpoint_status);
+				// The backend reports failures as a status, not an exception.
+				if (result.endpoint_status.state === 'disabled') {
+					updateMobileSyncProgress('Sync is disabled. Configure a server in Settings.', 85);
+				} else if (result.endpoint_status.state !== 'online') {
+					hadWarning = true;
+					updateMobileSyncProgress(
+						'Server sync did not complete.',
+						85,
+						result.endpoint_status.message ?? '',
+						'error'
+					);
+				} else {
+					updateMobileSyncProgress(
+						result.pulled > 0
+							? `Pulled ${result.pulled} server entr${result.pulled === 1 ? 'y' : 'ies'}.`
+							: 'Server sync complete.',
+						85
+					);
+				}
+			} catch (e) {
 				hadWarning = true;
-				updateMobileSyncProgress(
-					'Server sync did not complete.',
-					85,
-					result.endpoint_status.message ?? '',
-					'error'
-				);
-			} else {
-				updateMobileSyncProgress(
-					result.pulled > 0
-						? `Pulled ${result.pulled} server entr${result.pulled === 1 ? 'y' : 'ies'}.`
-						: 'Server sync complete.',
-					85
-				);
+				console.error('Failed to sync entries:', e);
+				updateMobileSyncProgress('Server sync failed.', 85, String(e), 'error');
 			}
-		} catch (e) {
-			hadWarning = true;
-			console.error('Failed to sync entries:', e);
-			updateMobileSyncProgress('Server sync failed.', 85, String(e), 'error');
 		}
 
 		try {
@@ -361,6 +383,7 @@
 			updateMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
 		} finally {
 			mobileRefreshInFlight = false;
+			lastMobileRefreshFinishedAt = Date.now();
 			scheduleMobileSyncProgressHide();
 		}
 	}
