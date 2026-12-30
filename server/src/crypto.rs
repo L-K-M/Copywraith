@@ -111,15 +111,6 @@ impl CryptoState {
         self.dek
     }
 
-    /// Set up a new password. Fails if already initialized.
-    pub fn setup_password(&mut self, password: &str) -> anyhow::Result<()> {
-        if self.auth_config.is_some() {
-            anyhow::bail!("Password already configured");
-        }
-        let (config, dek) = create_auth_material(password)?;
-        self.install_setup(password, config, dek)
-    }
-
     /// Install material already derived outside the lock.
     pub fn install_setup(
         &mut self,
@@ -158,6 +149,10 @@ impl CryptoState {
             if constant_time_eq(&incoming_hash, cached_hash) {
                 return VerifyPlan::Verified { dek: *dek };
             }
+            // On a mismatch deliberately fall through to the slow path so
+            // wrong-password attempts always pay the full Argon2id cost;
+            // returning early would let attackers brute-force at SHA-256 speed
+            // whenever the server is unlocked (i.e. almost always).
         }
 
         VerifyPlan::Derive {
@@ -205,39 +200,6 @@ impl CryptoState {
         self.password_hash_cache = Some(sha256_hash(password.as_bytes()));
         self.generation = self.generation.wrapping_add(1);
         Ok(())
-    }
-
-    /// Verify password and unlock (derive DEK). Returns Ok(true) on success.
-    pub fn verify_and_unlock(&mut self, password: &str) -> anyhow::Result<bool> {
-        match self.plan_verify(password) {
-            VerifyPlan::Uninitialized => anyhow::bail!("No password configured"),
-            VerifyPlan::Verified { .. } => Ok(true),
-            VerifyPlan::Derive { config, .. } => {
-                let Some(dek) = verify_password(&config, password)? else {
-                    return Ok(false);
-                };
-                self.dek = Some(dek);
-                self.password_hash_cache = Some(sha256_hash(password.as_bytes()));
-                Ok(true)
-            }
-        }
-    }
-
-    /// Change password. Requires the old password for verification.
-    pub fn change_password(
-        &mut self,
-        old_password: &str,
-        new_password: &str,
-    ) -> anyhow::Result<()> {
-        let config = self
-            .auth_config
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("No password configured"))?;
-        let Some(dek) = verify_password(&config, old_password)? else {
-            anyhow::bail!("Old password is incorrect");
-        };
-        let new_config = rewrap_auth_config(&dek, new_password)?;
-        self.install_changed_password(new_password, new_config, dek)
     }
 
     /// Clear DEK and session cache (lock the server).
@@ -297,12 +259,21 @@ fn build_auth_config(
     })
 }
 
+#[cfg(test)]
+pub(crate) static VERIFY_PASSWORD_TRACE: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Run the full password derivation and return the DEK on success, or `None`
 /// when the password does not match. Intended to run on a blocking worker.
 pub fn verify_password(
     config: &AuthConfig,
     password: &str,
 ) -> anyhow::Result<Option<[u8; DEK_LEN]>> {
+    #[cfg(test)]
+    VERIFY_PASSWORD_TRACE
+        .lock()
+        .unwrap()
+        .push(password.to_string());
     let salt = base64_decode(&config.argon2_salt)?;
     let stored_auth_key = base64_decode(&config.auth_key)?;
     let master_key = derive_master_key(password, &salt)?;
@@ -528,6 +499,39 @@ fn atomic_write(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn setup(state: &mut CryptoState, password: &str) -> anyhow::Result<()> {
+        let (config, dek) = create_auth_material(password)?;
+        state.install_setup(password, config, dek)
+    }
+
+    fn verify_and_unlock(state: &mut CryptoState, password: &str) -> anyhow::Result<bool> {
+        match state.plan_verify(password) {
+            VerifyPlan::Uninitialized => anyhow::bail!("No password configured"),
+            VerifyPlan::Verified { .. } => Ok(true),
+            VerifyPlan::Derive { config, generation } => {
+                let Some(dek) = verify_password(&config, password)? else {
+                    return Ok(false);
+                };
+                Ok(state.finish_derived_verify(&config, generation, password, dek))
+            }
+        }
+    }
+
+    fn change_password(
+        state: &mut CryptoState,
+        old_password: &str,
+        new_password: &str,
+    ) -> anyhow::Result<()> {
+        let config = state
+            .auth_config_snapshot()
+            .ok_or_else(|| anyhow::anyhow!("No password configured"))?;
+        let Some(dek) = verify_password(&config, old_password)? else {
+            anyhow::bail!("Old password is incorrect");
+        };
+        let new_config = rewrap_auth_config(&dek, new_password)?;
+        state.install_changed_password(new_password, new_config, dek)
+    }
+
     #[cfg(unix)]
     #[test]
     fn auth_config_is_private_to_its_owner() {
@@ -535,7 +539,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        state.setup_password("fixture-password").unwrap();
+        setup(&mut state, "fixture-password").unwrap();
         let mode = std::fs::metadata(dir.path().join("auth.json"))
             .unwrap()
             .permissions()
@@ -577,13 +581,11 @@ mod tests {
         )
         .unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        assert!(state.verify_and_unlock("fixture-password").unwrap());
+        assert!(verify_and_unlock(&mut state, "fixture-password").unwrap());
         assert_eq!(state.get_dek().unwrap(), *LEGACY_DEK);
-        state
-            .change_password("fixture-password", "replacement-password")
-            .unwrap();
+        change_password(&mut state, "fixture-password", "replacement-password").unwrap();
         let mut reopened = CryptoState::load(dir.path()).unwrap();
-        assert!(reopened.verify_and_unlock("replacement-password").unwrap());
+        assert!(verify_and_unlock(&mut reopened, "replacement-password").unwrap());
         assert_eq!(reopened.get_dek().unwrap(), *LEGACY_DEK);
     }
 
@@ -629,7 +631,7 @@ mod tests {
         )
         .unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        assert!(state.verify_and_unlock("fixture-password").is_err());
+        assert!(verify_and_unlock(&mut state, "fixture-password").is_err());
         assert!(!state.is_unlocked());
     }
 
@@ -646,8 +648,8 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         let mut a = CryptoState::load(a.path()).unwrap();
         let mut b = CryptoState::load(b.path()).unwrap();
-        a.setup_password("same-password").unwrap();
-        b.setup_password("same-password").unwrap();
+        setup(&mut a, "same-password").unwrap();
+        setup(&mut b, "same-password").unwrap();
         assert_ne!(a.get_dek(), b.get_dek());
         assert_ne!(
             a.auth_config.as_ref().unwrap().argon2_salt,
@@ -664,11 +666,11 @@ mod tests {
     fn malformed_auth_nonce_returns_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        state.setup_password("fixture-password").unwrap();
+        setup(&mut state, "fixture-password").unwrap();
         state.lock();
         for len in [0, NONCE_LEN - 1, NONCE_LEN, NONCE_LEN + 1] {
             state.auth_config.as_mut().unwrap().dek_nonce = base64_encode(&vec![0; len]);
-            assert!(state.verify_and_unlock("fixture-password").is_err());
+            assert!(verify_and_unlock(&mut state, "fixture-password").is_err());
         }
     }
 
@@ -735,7 +737,7 @@ mod tests {
         assert!(!state.is_initialized());
         assert!(!state.is_unlocked());
 
-        state.setup_password("test-password-123").unwrap();
+        setup(&mut state, "test-password-123").unwrap();
         assert!(state.is_initialized());
         assert!(state.is_unlocked());
 
@@ -745,12 +747,12 @@ mod tests {
         assert!(!state.is_unlocked());
 
         // Unlock with correct password
-        assert!(state.verify_and_unlock("test-password-123").unwrap());
+        assert!(verify_and_unlock(&mut state, "test-password-123").unwrap());
         assert!(state.is_unlocked());
 
         // Lock and try wrong password
         state.lock();
-        assert!(!state.verify_and_unlock("wrong-password").unwrap());
+        assert!(!verify_and_unlock(&mut state, "wrong-password").unwrap());
         assert!(!state.is_unlocked());
     }
 
@@ -759,14 +761,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
 
-        state.setup_password("test-password-123").unwrap();
+        setup(&mut state, "test-password-123").unwrap();
         assert!(state.is_unlocked());
 
         // A wrong password must be rejected on the cached fast path too,
         // and must not lock the server.
-        assert!(!state.verify_and_unlock("wrong-password").unwrap());
+        assert!(!verify_and_unlock(&mut state, "wrong-password").unwrap());
         assert!(state.is_unlocked());
-        assert!(state.verify_and_unlock("test-password-123").unwrap());
+        assert!(verify_and_unlock(&mut state, "test-password-123").unwrap());
     }
 
     #[test]
@@ -774,12 +776,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
 
-        state.setup_password("old-password").unwrap();
+        setup(&mut state, "old-password").unwrap();
         let dek_before = state.get_dek().unwrap();
 
-        state
-            .change_password("old-password", "new-password")
-            .unwrap();
+        change_password(&mut state, "old-password", "new-password").unwrap();
         let dek_after = state.get_dek().unwrap();
 
         // DEK should be the same after password change
@@ -787,9 +787,9 @@ mod tests {
 
         // Old password should no longer work
         state.lock();
-        assert!(!state.verify_and_unlock("old-password").unwrap());
+        assert!(!verify_and_unlock(&mut state, "old-password").unwrap());
 
         // New password should work
-        assert!(state.verify_and_unlock("new-password").unwrap());
+        assert!(verify_and_unlock(&mut state, "new-password").unwrap());
     }
 }

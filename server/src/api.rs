@@ -182,11 +182,6 @@ async fn auth_setup(
         }
     }
 
-    // Record that migration is needed before auth.json makes the server
-    // active. If the process stops during or after setup, unlocking resumes
-    // from this marker instead of leaving plaintext rows behind.
-    state.storage.set_encryption_migration_pending(true)?;
-
     let password = req.password.clone();
     let permit = state
         .password_checks
@@ -208,16 +203,23 @@ async fn auth_setup(
         crypto.install_setup(&req.password, config, dek)?;
     }
 
+    // Setup waits for maintenance so a successful answer means existing rows
+    // and blobs have been processed (unless a failure was logged).
+    let _ = state.storage.claim_encryption_migration();
     let state_for_migration = state.clone();
-    let migrated = tokio::task::spawn_blocking(move || {
-        state_for_migration
-            .storage
-            .migrate_encryption_if_pending(&dek)
+    let migration = tokio::task::spawn_blocking(move || {
+        state_for_migration.storage.run_encryption_migration(&dek)
     })
-    .await
-    .map_err(|e| AppError::Internal(anyhow::anyhow!("Migration task failed: {e}")))?;
-    if migrated? {
-        tracing::info!("Migrated existing data to encrypted storage");
+    .await;
+    match migration {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry after the next start: {}",
+                error
+            )
+        }
+        Err(error) => tracing::warn!("Encryption migration task failed: {}", error),
     }
 
     Ok(StatusCode::OK)
@@ -239,7 +241,9 @@ async fn auth_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UnlockRequest>,
 ) -> Result<StatusCode, AppError> {
-    let _auth_op = state.auth_op.lock().await;
+    // finish_derived_verify rejects a derivation started before a concurrent
+    // password change, so unlock does not need the password-change lock and
+    // wrong passwords cannot queue in front of a password change.
     let dek = match check_password(&state, &req.password).await? {
         AuthOutcome::Uninitialized => {
             return Err(AppError::BadRequest("No password configured".to_string()))
@@ -248,19 +252,7 @@ async fn auth_unlock(
         AuthOutcome::Authorized(dek) => dek,
     };
 
-    if state.storage.encryption_migration_pending()? {
-        let state_for_migration = state.clone();
-        let migrated = tokio::task::spawn_blocking(move || {
-            state_for_migration
-                .storage
-                .migrate_encryption_if_pending(&dek)
-        })
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Migration task failed: {e}")))?;
-        if migrated? {
-            tracing::info!("Resumed and completed encrypted storage migration");
-        }
-    }
+    start_encryption_migration(&state, dek);
 
     Ok(StatusCode::OK)
 }
@@ -455,6 +447,7 @@ async fn create_entry(
             entry: EntryResponse {
                 blob_url,
                 entry: mask_sensitive_entry(entry),
+                unreadable: false,
             },
             created,
         }),
@@ -499,7 +492,7 @@ async fn list_entries(
         params.offset
     };
 
-    let (entries, total) = state.storage.list_entries(
+    let (entries, total) = state.storage.list_entries_checked(
         limit,
         effective_offset,
         before_updated_at,
@@ -513,14 +506,16 @@ async fn list_entries(
     let has_more = (effective_offset + limit) < total as u32;
     let entries = entries
         .into_iter()
-        .map(|e| {
-            let blob_url = e
+        .map(|listed| {
+            let blob_url = listed
+                .entry
                 .blob_hash
                 .as_ref()
-                .map(|_| format!("/api/entries/{}/blob", e.id));
+                .map(|_| format!("/api/entries/{}/blob", listed.entry.id));
             EntryResponse {
                 blob_url,
-                entry: project_list_entry(e, params.include_sensitive),
+                entry: project_list_entry(listed.entry, params.include_sensitive),
+                unreadable: listed.unreadable,
             }
         })
         .collect();
@@ -571,6 +566,7 @@ async fn get_entry(
     Ok(Json(EntryResponse {
         blob_url,
         entry: mask_sensitive_entry(entry),
+        unreadable: false,
     }))
 }
 
@@ -619,6 +615,7 @@ async fn update_entry(
     Ok(Json(EntryResponse {
         blob_url,
         entry: mask_sensitive_entry(entry),
+        unreadable: false,
     }))
 }
 
@@ -822,27 +819,55 @@ enum AuthOutcome {
     Authorized([u8; 32]),
 }
 
+/// Start the one automatic encryption-maintenance run for this process on its
+/// own thread. Requests continue while rows are migrated in batches and blobs
+/// are scanned; only database lock contention can delay them.
+fn start_encryption_migration(state: &Arc<AppState>, dek: [u8; 32]) {
+    if !state.storage.claim_encryption_migration() {
+        return;
+    }
+    let state_for_thread = state.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = state_for_thread.storage.run_encryption_migration(&dek) {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry after the next start: {}",
+                error
+            );
+        }
+    });
+}
+
 /// Check a password against the current auth config. The expensive Argon2id
 /// derivation runs on a bounded blocking worker, never on an async worker and
 /// never while holding the crypto mutex.
 async fn check_password(state: &Arc<AppState>, password: &str) -> Result<AuthOutcome, AppError> {
     let plan = { state.crypto.lock().unwrap().plan_verify(password) };
+    let crypto::VerifyPlan::Derive { .. } = plan else {
+        return Ok(match plan {
+            crypto::VerifyPlan::Uninitialized => AuthOutcome::Uninitialized,
+            crypto::VerifyPlan::Verified { dek } => AuthOutcome::Authorized(dek),
+            crypto::VerifyPlan::Derive { .. } => unreachable!(),
+        });
+    };
+
+    let permit = state
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+
+    // Another request may have filled the cache while this one waited for a
+    // permit. Check again before paying for Argon2id.
+    let plan = { state.crypto.lock().unwrap().plan_verify(password) };
     match plan {
         crypto::VerifyPlan::Uninitialized => Ok(AuthOutcome::Uninitialized),
         crypto::VerifyPlan::Verified { dek } => Ok(AuthOutcome::Authorized(dek)),
         crypto::VerifyPlan::Derive { config, generation } => {
-            let permit = state
-                .password_checks
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
             let config_for_task = config.clone();
             let password_owned = password.to_string();
             let derived = tokio::task::spawn_blocking(move || {
-                let result = crypto::verify_password(&config_for_task, &password_owned);
-                drop(permit);
-                result
+                crypto::verify_password(&config_for_task, &password_owned)
             })
             .await
             .map_err(|e| {
@@ -859,6 +884,9 @@ async fn check_password(state: &Arc<AppState>, password: &str) -> Result<AuthOut
                             .unwrap()
                             .finish_derived_verify(&config, generation, password, dek)
                     };
+                    // Keep the permit until the cache is filled so the next
+                    // waiter re-checks plan_verify after seeing the new cache.
+                    drop(permit);
                     if accepted {
                         Ok(AuthOutcome::Authorized(dek))
                     } else {
@@ -883,23 +911,11 @@ async fn authenticate_request(
     }
 }
 
-/// Authenticate a data request, resume any pending migration off the async
-/// executor, and return the key snapshot that must be used for this request.
+/// Authenticate a data request, kick off the once-per-process maintenance
+/// thread if needed, and return the key snapshot for this request.
 async fn authorize_data(state: &Arc<AppState>, headers: &HeaderMap) -> Result<[u8; 32], AppError> {
     let dek = authenticate_request(state, headers).await?;
-
-    if state.storage.encryption_migration_pending()? {
-        let state_for_migration = state.clone();
-        let migrated = tokio::task::spawn_blocking(move || {
-            state_for_migration
-                .storage
-                .migrate_encryption_if_pending(&dek)
-        })
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Migration task failed: {e}")))?;
-        migrated?;
-    }
-
+    start_encryption_migration(state, dek);
     Ok(dek)
 }
 
@@ -1096,7 +1112,7 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!state.storage.encryption_migration_pending().unwrap());
+            assert!(state.storage.encryption_migration_complete());
 
             let conn = rusqlite::Connection::open(dir.path().join("copywraith.db")).unwrap();
             let stored_text: String = conn
@@ -1270,11 +1286,9 @@ mod tests {
             );
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+        #[tokio::test]
         async fn a_wrong_password_check_does_not_block_status_requests() {
-            use std::time::{Duration, Instant};
-
-            let (_dir, app, _state) = app_with_state();
+            let (_dir, app, state) = app_with_state();
             let current = "correct horse";
             assert_eq!(
                 post(
@@ -1286,6 +1300,11 @@ mod tests {
                 .await,
                 StatusCode::OK
             );
+
+            // Hold both derivation permits so the unlock request parks on the
+            // limiter before it can touch any key or cache state.
+            let permit_one = state.password_checks.clone().acquire_owned().await.unwrap();
+            let permit_two = state.password_checks.clone().acquire_owned().await.unwrap();
 
             let wrong_app = app.clone();
             let wrong = tokio::spawn(async move {
@@ -1302,22 +1321,74 @@ mod tests {
                     .unwrap()
                     .status()
             });
+            tokio::task::yield_now().await;
 
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let start = Instant::now();
+            // No clock: status must finish while both permits are still held
+            // and the unlock request is waiting.
             let status = app
                 .oneshot(Request::get("/auth/status").body(Body::empty()).unwrap())
                 .await
                 .unwrap()
                 .status();
-            let status_elapsed = start.elapsed();
-
             assert_eq!(status, StatusCode::OK);
+
+            drop(permit_one);
+            drop(permit_two);
             assert_eq!(wrong.await.unwrap(), StatusCode::UNAUTHORIZED);
-            assert!(
-                status_elapsed < Duration::from_millis(150),
-                "status waited {status_elapsed:?} behind a password derivation"
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn requests_waiting_for_a_permit_recheck_the_password_cache() {
+            let unique_password = "permit recheck unique 4830";
+            let (_dir, app, state) = app_with_state();
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": unique_password }),
+                )
+                .await,
+                StatusCode::OK
             );
+            // Drop the unlocked cache so the first request must derive.
+            state.crypto.lock().unwrap().lock();
+
+            let permit_one = state.password_checks.clone().acquire_owned().await.unwrap();
+            let permit_two = state.password_checks.clone().acquire_owned().await.unwrap();
+
+            let mut tasks = Vec::new();
+            for _ in 0..5 {
+                let app = app.clone();
+                let bearer = unique_password.to_string();
+                tasks.push(tokio::spawn(async move {
+                    app.oneshot(
+                        Request::get("/entries")
+                            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+                }));
+            }
+            tokio::task::yield_now().await;
+
+            // Release one permit. The requests then take turns on that permit;
+            // only the first should derive, the rest should find the cache.
+            drop(permit_one);
+            for task in tasks {
+                assert_eq!(task.await.unwrap(), StatusCode::OK);
+            }
+            let derivations = crate::crypto::VERIFY_PASSWORD_TRACE
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|password| password.as_str() == unique_password)
+                .count();
+            assert_eq!(derivations, 1, "only one derivation should fill the cache");
+            drop(permit_two);
         }
 
         #[tokio::test]
@@ -1345,6 +1416,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_existing_encrypted_server_cleans_plaintext_after_the_first_authorized_request() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::content::hash_bytes;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let marker = "old-server-cleartext-marker-ABCDEFGHIJKLMNOPQRSTUV";
+        let flavors = ClipboardFlavors {
+            text_plain: Some(marker.to_string()),
+            ..Default::default()
+        };
+        let (entry, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                &hash_bytes(marker.as_bytes()),
+                None,
+            )
+            .unwrap();
+        // Old server migration encrypted rows in place without VACUUM and
+        // without the new version markers.
+        storage.encrypt_all_entries(&dek).unwrap();
+        let contains_marker = |dir: &std::path::Path| {
+            ["copywraith.db", "copywraith.db-wal", "copywraith.db-shm"]
+                .into_iter()
+                .any(|name| {
+                    std::fs::read(dir.join(name)).is_ok_and(|bytes| {
+                        bytes
+                            .windows(marker.len())
+                            .any(|window| window == marker.as_bytes())
+                    })
+                })
+        };
+        assert!(contains_marker(dir.path()));
+        assert!(storage.encryption_migration_needed());
+
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for _ in 0..200 {
+            if state.storage.encryption_migration_complete() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(state.storage.encryption_migration_complete());
+        assert!(!contains_marker(dir.path()));
+        let stored = state
+            .storage
+            .get_entry(&entry.id, Some(&dek))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.text_content.as_deref(), Some(marker));
+    }
+
+    #[tokio::test]
     async fn legacy_plaintext_blob_with_envelope_magic_is_served_instead_of_failing() {
         use axum::body::Body;
         use axum::http::{header, Request, StatusCode};
@@ -1369,7 +1519,10 @@ mod tests {
             .unwrap();
 
         let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
-        crypto.setup_password("fixture-password").unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
         let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
         let app = super::router().with_state(state);
 
@@ -1388,6 +1541,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body.as_ref(), blob_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn list_marks_an_unreadable_entry_and_omits_the_field_otherwise() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let flavors = ClipboardFlavors {
+            text_plain: Some("readable text".into()),
+            ..Default::default()
+        };
+        let (good, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                "good-hash",
+                Some(&dek),
+            )
+            .unwrap();
+        let (bad, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                "bad-hash",
+                Some(&dek),
+            )
+            .unwrap();
+        let bad_ciphertext = format!(
+            "ENC:1:{}",
+            copywraith_core::content::bytes_to_base64(&[0u8; 64])
+        );
+        rusqlite::Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entries SET text_content = ?1, text_plain = ?1 WHERE id = ?2",
+                rusqlite::params![bad_ciphertext, bad.id],
+            )
+            .unwrap();
+
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state);
+        let response = app
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        let bad_json = entries.iter().find(|entry| entry["id"] == bad.id).unwrap();
+        assert_eq!(bad_json["unreadable"], true);
+        assert!(bad_json.get("text_content").is_none());
+        let good_json = entries.iter().find(|entry| entry["id"] == good.id).unwrap();
+        assert!(good_json.get("unreadable").is_none());
     }
 
     #[test]

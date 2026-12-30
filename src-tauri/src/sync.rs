@@ -1551,6 +1551,7 @@ mod probe_tests {
                             .map(|entry| EntryResponse {
                                 entry: (*entry).clone(),
                                 blob_url: None,
+                                unreadable: false,
                             })
                             .collect(),
                         total: history.len() as u64,
@@ -1748,6 +1749,7 @@ mod cursor_reset_tests {
                 entries: vec![EntryResponse {
                     entry: ClipboardEntry::new_text("from the old server".to_string()),
                     blob_url: None,
+                    unreadable: false,
                 }],
                 total: 1,
                 has_more: false,
