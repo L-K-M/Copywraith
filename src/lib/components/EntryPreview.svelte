@@ -3,7 +3,7 @@
 	import { pasteEntry, pasteEntryPlaintext, toggleStar, deleteEntry } from '#lib/util/clipboardStore.ts';
 	import { MovableDialog, Button } from '@lkmc/system7-ui';
 	import { TauriService } from '#lib/tauri.ts';
-	import { imageMimeFromBase64 } from '#lib/util/clock.ts';
+	import { imageMimeFromBase64, previewTimestamps } from '#lib/util/clock.ts';
 	import { isMobile } from '#lib/util/platform.ts';
 
 	let { entry, onclose }: { entry: ClipboardEntry; onclose: () => void } = $props();
@@ -21,6 +21,7 @@
 	let imageSrc = $derived(
 		imageData ? `data:${imageMimeFromBase64(imageData)};base64,${imageData}` : null
 	);
+	let timestamps = $derived(previewTimestamps(entry.created_at, entry.updated_at));
 
 	$effect(() => {
 		const id = entry.id;
@@ -73,11 +74,6 @@
 			disposed = true;
 		};
 	});
-
-	function formatDateTime(dateStr: string): string {
-		const date = new Date(dateStr);
-		return Number.isNaN(date.getTime()) ? 'Unknown date' : date.toLocaleString();
-	}
 
 	function handleImageDecodeError() {
 		imageData = null;
@@ -132,12 +128,14 @@
 			</div>
 			<div class="meta-row">
 				<span class="meta-label">First copied:</span>
-				<span class="meta-value">{formatDateTime(entry.created_at)}</span>
+				<span class="meta-value">{timestamps.first}</span>
 			</div>
-			<div class="meta-row">
-				<span class="meta-label">Last copied:</span>
-				<span class="meta-value">{formatDateTime(entry.updated_at)}</span>
-			</div>
+			{#if timestamps.lastChanged}
+				<div class="meta-row">
+					<span class="meta-label">Last changed:</span>
+					<span class="meta-value">{timestamps.lastChanged}</span>
+				</div>
+			{/if}
 			{#if entry.source_app}
 				<div class="meta-row">
 					<span class="meta-label">Source:</span>

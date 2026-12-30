@@ -13,7 +13,7 @@ const require = (name) => {
 new Function('module', 'exports', 'require', ts.transpileModule(source, {
 	compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText)(clock, clock.exports, require);
-const { formatRelativeTime, RelativeTimeStyle, imageMimeFromBase64 } = clock.exports;
+const { formatRelativeTime, RelativeTimeStyle, imageMimeFromBase64, previewTimestamps } = clock.exports;
 
 const NOW = Date.parse('2026-09-28T12:00:00Z');
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -53,4 +53,23 @@ test('image MIME comes from the leading bytes', () => {
 		assert.equal(imageMimeFromBase64(prefix), 'image/bmp', prefix);
 	}
 	assert.equal(imageMimeFromBase64('AAAA'), 'image/*');
+});
+
+test('preview omits Last changed when it is the same formatted time as the first copy', () => {
+	const same = '2026-09-28T12:00:00Z';
+	assert.deepEqual(previewTimestamps(same, same), {
+		first: new Date(same).toLocaleString(),
+		lastChanged: null
+	});
+	assert.equal(previewTimestamps('2026-09-28T12:00:00.100Z', '2026-09-28T12:00:00.900Z').lastChanged, null);
+
+	const changed = previewTimestamps('2026-09-28T12:00:00Z', '2026-09-29T09:30:00Z');
+	assert.equal(changed.lastChanged, new Date('2026-09-29T09:30:00Z').toLocaleString());
+	assert.notEqual(changed.lastChanged, changed.first);
+});
+
+test('preview shows Unknown date for an unparseable timestamp', () => {
+	const dates = previewTimestamps('not a date', '2026-09-28T12:00:00Z');
+	assert.equal(dates.first, 'Unknown date');
+	assert.equal(dates.lastChanged, new Date('2026-09-28T12:00:00Z').toLocaleString());
 });
