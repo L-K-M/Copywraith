@@ -1380,6 +1380,13 @@ impl SyncClient {
     ) -> anyhow::Result<IngestOutcome> {
         let mut blob_data: Option<Vec<u8>> = None;
         let remote_flavors = resolved_remote_flavors(&remote.entry);
+        if !remote_entry_has_content(&remote.entry, &remote_flavors) {
+            log::warn!(
+                "Skipping remote entry {} with no text, files or picture",
+                remote.entry.id
+            );
+            return Ok(false);
+        }
 
         let content_hash = if let Some(hash) = remote.entry.blob_hash.as_deref() {
             remote_flavors.payload_hash(remote.entry.content_type, Some(hash))
@@ -1594,6 +1601,30 @@ fn resolved_remote_flavors(entry: &ClipboardEntry) -> ClipboardFlavors {
         .flavors
         .clone()
         .merge_legacy(entry.content_type, entry.text_content.as_deref())
+}
+
+/// Whether a remote entry carries anything a person could see or paste.
+///
+/// The server can later mark rows it cannot decrypt (`unreadable`) with no
+/// text, files or picture. Never store one of those as an empty clip; the check
+/// looks at the content itself, so it works whether the server sends that field
+/// or not.
+fn remote_entry_has_content(entry: &ClipboardEntry, flavors: &ClipboardFlavors) -> bool {
+    let has_text = [
+        flavors.text_plain.as_deref(),
+        flavors.text_html.as_deref(),
+        flavors.text_rtf.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| !text.is_empty());
+    let has_files = flavors
+        .file_list
+        .as_ref()
+        .is_some_and(|files| !files.is_empty());
+    let has_blob = entry.blob_hash.is_some()
+        || (entry.content_type == ContentType::Image && entry.blob_size.is_some());
+    has_text || has_files || has_blob
 }
 
 /// Whether two settings point at different sets of servers.
@@ -2376,6 +2407,35 @@ mod probe_tests {
         assert_eq!(
             *limits.lock().unwrap(),
             [PAGE_SIZE, PAGE_SIZE, PROBE_PAGE_SIZE]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_entries_with_no_content_are_skipped_instead_of_stored_empty() {
+        let mut entries = history(3);
+        entries[0].flavors = ClipboardFlavors::default();
+        entries[0].text_content = None;
+        entries[1].content_type = ContentType::Image;
+        entries[1].flavors = ClipboardFlavors::default();
+        entries[1].text_content = None;
+        entries[1].blob_hash = None;
+        entries[1].blob_size = None;
+        let good_id = entries[2].id.clone();
+        let (url, _) = history_server(entries).await;
+        let (_dir, storage) = storage_for(&url, None);
+
+        let result = SyncClient::new(&storage)
+            .pull_new_entries(&storage)
+            .await
+            .unwrap();
+
+        assert_eq!(result.pulled, 1, "only the entry with content is stored");
+        let stored = storage.get_entries(100, 0, false, None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, good_id);
+        assert_eq!(
+            stored[0].resolved_flavors().text_plain.as_deref(),
+            Some("entry 0")
         );
     }
 
@@ -3604,5 +3664,60 @@ mod timeout_tests {
         };
 
         assert_eq!(push_payload_bytes(&req), 150);
+    }
+}
+
+#[cfg(test)]
+mod remote_content_tests {
+    use super::*;
+
+    #[test]
+    fn any_type_with_a_blob_counts_as_content_but_blob_size_only_for_images() {
+        let empty = ClipboardEntry::new_text(String::new());
+        assert!(!remote_entry_has_content(
+            &empty,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut file_with_blob = ClipboardEntry::new_text("x".to_string());
+        file_with_blob.content_type = ContentType::File;
+        file_with_blob.flavors = ClipboardFlavors::default();
+        file_with_blob.text_content = None;
+        file_with_blob.blob_hash = Some("a".repeat(64));
+        assert!(remote_entry_has_content(
+            &file_with_blob,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut text_with_blob = file_with_blob.clone();
+        text_with_blob.content_type = ContentType::Text;
+        assert!(remote_entry_has_content(
+            &text_with_blob,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut image_size_only = ClipboardEntry::new_text("x".to_string());
+        image_size_only.content_type = ContentType::Image;
+        image_size_only.flavors = ClipboardFlavors::default();
+        image_size_only.text_content = None;
+        image_size_only.blob_hash = None;
+        image_size_only.blob_size = Some(0);
+        assert!(remote_entry_has_content(
+            &image_size_only,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut text_size_only = image_size_only.clone();
+        text_size_only.content_type = ContentType::Text;
+        assert!(!remote_entry_has_content(
+            &text_size_only,
+            &ClipboardFlavors::default()
+        ));
+
+        let files = ClipboardFlavors {
+            file_list: Some(vec!["/invented/note.txt".to_string()]),
+            ..ClipboardFlavors::default()
+        };
+        assert!(remote_entry_has_content(&empty, &files));
     }
 }
