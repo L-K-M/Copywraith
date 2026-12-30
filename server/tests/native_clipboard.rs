@@ -15,8 +15,8 @@ use native_clipboard::{ClipboardPayload, ClipboardSensitivity, MonitorStatus, Na
 use native_clipboard::NATIVE_CLIPBOARD_TEST_LOCK;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
-// Upstream exposes no subscription-ready notification. This is a startup grace
-// period, not clipboard polling; each assertion below waits for a native event.
+// Upstream exposes no subscription-ready notification, so `first_event` copies
+// again after this pause until the watcher reports something.
 const WATCHER_STARTUP: Duration = Duration::from_millis(300);
 const PNG: &[u8] = include_bytes!("../../src-tauri/icons/32x32.png");
 
@@ -45,7 +45,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
         .unwrap();
     assert_eq!(adapter.monitor_status(), MonitorStatus::Watching);
     assert!(adapter.start_monitor(|| {}, |_| {}).is_err());
-    std::thread::sleep(WATCHER_STARTUP);
+    first_event(&peer, &receiver).unwrap();
 
     peer.set_text("external plain".into()).unwrap();
     expect_flavors(&receiver, "external plain", None, None);
@@ -60,6 +60,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     // unchanged on every backend without discarding that valid native context.
     let html = "<html><body><b>rich text</b></body></html>";
     let rtf = "{\\rtf1 rich text}";
+    let peer = fresh_peer();
     peer.set(vec![
         ClipboardContent::Text("rich text".into()),
         ClipboardContent::Html(html.into()),
@@ -94,6 +95,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
     expect_own_write(&receiver);
     let native_files = peer.get_files().unwrap();
+    let peer = fresh_peer();
     peer.set_files(native_files).unwrap();
     expect_files(&receiver, &path);
 
@@ -104,6 +106,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     expect_own_write(&receiver);
     let image = peer.get_image().unwrap();
     assert_pixels(&image);
+    let peer = fresh_peer();
     peer.set_image(RustImageData::from_bytes(PNG).unwrap())
         .unwrap();
     expect_image(&receiver);
@@ -136,9 +139,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
             |error| panic!("{error}"),
         )
         .unwrap();
-    std::thread::sleep(WATCHER_STARTUP);
-    peer.set_text("after restart".into()).unwrap();
-    receiver.recv_timeout(EVENT_TIMEOUT).unwrap();
+    first_event(&peer, &receiver);
     drop(adapter);
     while receiver.try_recv().is_ok() {}
     assert!(matches!(
@@ -156,14 +157,33 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
             },
         )
         .unwrap();
-    std::thread::sleep(WATCHER_STARTUP);
-    peer.set_text("trigger failure".into()).unwrap();
-    assert!(receiver
-        .recv_timeout(EVENT_TIMEOUT)
-        .unwrap()
-        .contains("panicked"));
+    assert!(first_event(&peer, &receiver).contains("panicked"));
     assert!(matches!(adapter.monitor_status(), MonitorStatus::Failed(_)));
     adapter.stop_monitor().unwrap();
+}
+
+/// Another application that has not copied anything yet. When an X11 context
+/// loses the clipboard, its backend hears of it a moment later and then drops
+/// its data, even if it has copied again by then. A copy that follows one of the
+/// adapter's writes therefore comes from a context that never held the clipboard.
+fn fresh_peer() -> ClipboardContext {
+    ClipboardContext::new().unwrap()
+}
+
+/// What a monitor that was just started reports first. Nothing tells when its
+/// watcher is ready, and on a busy machine that takes longer than a fixed wait.
+fn first_event<T>(peer: &ClipboardContext, receiver: &mpsc::Receiver<T>) -> T {
+    let deadline = std::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        if let Ok(event) = receiver.recv_timeout(WATCHER_STARTUP) {
+            return event;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the monitor did not report any copy"
+        );
+        peer.set_text("is anybody watching?".into()).unwrap();
+    }
 }
 
 // Native backends may queue multiple notifications for one write (including
@@ -497,6 +517,7 @@ fn file_manager_uris_are_decoded_and_written_back_encoded() {
     // Pasting writes a valid URI again, for new decoded rows and for rows
     // stored encoded before decoding existed.
     for stored in [&path, &encoded] {
+        let peer = fresh_peer();
         adapter
             .write_files(std::slice::from_ref(stored), ClipboardSensitivity::Ordinary)
             .unwrap();
@@ -533,6 +554,7 @@ fn own_writes_are_ignored_without_losing_external_copies() {
         ClipboardPayload::Flavors(_)
     ));
     // There is also no grace period that hides an immediate external copy.
+    let peer = fresh_peer();
     adapter
         .write_text("rapid copy", ClipboardSensitivity::Ordinary)
         .unwrap();

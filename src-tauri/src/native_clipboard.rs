@@ -703,6 +703,10 @@ mod read_tests {
         clear_if_owned(&peer, &first).unwrap();
         assert!(peer.get_text().map_or(true, |text| text.is_empty()));
 
+        // An X11 context hears a moment later that it lost the clipboard and then
+        // drops its data, even if it has written again by then. The next writes
+        // therefore come from contexts that never lost it.
+        let adapter = NativeClipboard::new().unwrap();
         adapter
             .write_text("same text", ClipboardSensitivity::Sensitive)
             .unwrap();
@@ -714,6 +718,7 @@ mod read_tests {
         assert_eq!(peer.get_text().unwrap(), "same text");
 
         let third = peer.get_buffer(OWNER_FORMAT).unwrap();
+        let peer = ClipboardContext::new().unwrap();
         peer.set_text("same text".into()).unwrap();
         clear_if_owned(&peer, &third).unwrap();
         assert_eq!(peer.get_text().unwrap(), "same text");
