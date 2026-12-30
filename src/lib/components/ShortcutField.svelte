@@ -1,9 +1,5 @@
 <script lang="ts">
-	import {
-		acceleratorFromEvent,
-		formatAccelerator,
-		modifiersHeld
-	} from '#lib/util/shortcut.ts';
+	import { formatAccelerator, recordKey, rememberKeyLetter, unusableKeySentence } from '#lib/util/shortcut.ts';
 	import { platform } from '#lib/util/platform.ts';
 
 	interface Props {
@@ -22,10 +18,15 @@
 	let { id, label, value, problem = null, hintId, onrecord }: Props = $props();
 
 	let recording = $state(false);
-	/** The modifier keys held so far, shown while waiting for the main key. */
-	let pressed = $state('');
+	/** Why the last key pressed while recording cannot be used. */
+	let refused = $state('');
+	/** Keys that are still down after they started or finished a recording. */
+	const held = new Set<string>();
+	/** The key whose press is about to click this button and start a recording. */
+	let clickingKey: string | null = null;
 
 	let shown = $derived(formatAccelerator(value, $platform));
+	let labelId = $derived(`${id}-label`);
 	let problemId = $derived(`${id}-problem`);
 	let describedBy = $derived(problem ? `${problemId} ${hintId}` : hintId);
 	// Listening is selected, like a row that is about to be pasted.
@@ -34,33 +35,77 @@
 			.filter(Boolean)
 			.join(' ')
 	);
+	/** What the button says while it listens. */
+	let listening = $state('');
 
 	function start() {
 		recording = true;
-		pressed = '';
+		refused = '';
+		listening = 'Press keys…';
+		if (clickingKey !== null) {
+			held.add(clickingKey);
+			clickingKey = null;
+		}
 	}
 
 	function stop() {
 		recording = false;
-		pressed = '';
+		refused = '';
+		listening = '';
 	}
 
-	function record(e: KeyboardEvent) {
-		if (!recording || e.isComposing) return;
-		// While recording, every key belongs to the shortcut: Tab does not move
-		// the focus and Escape cancels instead of closing the dialog.
+	function keydown(e: KeyboardEvent) {
+		// A key that started or finished a recording is still down. Its repeats
+		// belong to nobody: they must not be recorded, nor click the button.
+		if (e.repeat && held.has(e.code)) {
+			e.preventDefault();
+			e.stopPropagation();
+			return;
+		}
+		if (!recording) {
+			if (e.key === 'Enter' && !e.repeat) clickingKey = e.code;
+			return;
+		}
+		// Tab or Shift+Tab alone can never be a shortcut here, so it leaves the
+		// recording and moves the focus as it does everywhere else.
+		if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			stop();
+			return;
+		}
+		// While recording every key belongs to the shortcut: Escape cancels
+		// instead of closing the dialog, and nothing is typed into a field.
 		e.preventDefault();
 		e.stopPropagation();
+		held.add(e.code);
 		if (e.key === 'Escape') {
 			stop();
 			return;
 		}
 
-		pressed = modifiersHeld(e, $platform);
-		const accelerator = acceleratorFromEvent(e, $platform);
-		if (accelerator === null) return;
+		const result = recordKey(e, $platform);
+		if (result.state === 'waiting') {
+			refused = '';
+			listening = result.pressed ? `${result.pressed}…` : 'Press keys…';
+			return;
+		}
+		if (result.state === 'unusable') {
+			refused = unusableKeySentence(result.reason);
+			listening = 'Cannot use this key…';
+			return;
+		}
+		rememberKeyLetter(e, $platform);
 		stop();
-		onrecord(accelerator);
+		onrecord(result.accelerator);
+	}
+
+	function keyup(e: KeyboardEvent) {
+		// Space would click the button when it is released after it finished a recording.
+		if (held.delete(e.code)) e.preventDefault();
+	}
+
+	function blur() {
+		stop();
+		held.clear();
 	}
 
 	function clear() {
@@ -70,23 +115,25 @@
 </script>
 
 <div class="shortcut-field">
-	<label for={id}>{label}</label>
+	<label for={id} id={labelId}>{label}</label>
 	<div class="shortcut-keys">
+		<!--
+			A label names the button and hides what it says from a screen reader;
+			naming it by the label and by itself reads the action and the keys.
+		-->
 		<button
 			type="button"
 			{id}
 			class={keyClass}
+			aria-labelledby="{labelId} {id}"
 			aria-describedby={describedBy}
 			title="Click, then press the keys"
 			onclick={start}
-			onkeydown={record}
-			onblur={stop}
+			onkeydown={keydown}
+			onkeyup={keyup}
+			onblur={blur}
 		>
-			{#if recording}
-				{pressed ? `${pressed}…` : 'Press keys…'}
-			{:else}
-				{shown || 'None'}
-			{/if}
+			{recording ? listening : shown || 'None'}
 		</button>
 		{#if value !== ''}
 			<button
@@ -105,6 +152,8 @@
 	</div>
 	{#if problem}
 		<div class="field-error" id={problemId} role="alert">{problem}</div>
+	{:else if refused}
+		<div class="field-error" role="alert">{refused}</div>
 	{/if}
 </div>
 

@@ -4,7 +4,7 @@
 //! Desktops that own their shortcuts (GNOME on Wayland, KDE) are served by
 //! `linux::shortcuts` instead and never reach this module.
 
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::models::{
     KeptShortcut, Settings, ShortcutAction, ShortcutBinding, ShortcutProblem, UpdateSettingsResult,
@@ -47,11 +47,48 @@ enum Outcome {
     Refused,
 }
 
-/// A shortcut without one of these takes its key away from every application.
-fn guarded(shortcut: &Shortcut) -> bool {
+/// Keys that Copywraith may take on their own: they do not type, move or edit,
+/// so no application loses them. Every other key needs a modifier.
+fn works_alone(key: Code) -> bool {
+    matches!(
+        key,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+            | Code::F13
+            | Code::F14
+            | Code::F15
+            | Code::F16
+            | Code::F17
+            | Code::F18
+            | Code::F19
+            | Code::F20
+            | Code::F21
+            | Code::F22
+            | Code::F23
+            | Code::F24
+            | Code::Insert
+            | Code::PrintScreen
+            | Code::ScrollLock
+    )
+}
+
+/// A shortcut without Command, Control, Option or Super takes its key away
+/// from every application, unless the key is one that may be taken on its own.
+fn may_be_registered(shortcut: &Shortcut) -> bool {
     shortcut
         .mods
         .intersects(Modifiers::ALT | Modifiers::CONTROL | Modifiers::META | Modifiers::SUPER)
+        || works_alone(shortcut.key)
 }
 
 /// Read the three accelerators and decide which ones may be registered, before
@@ -66,7 +103,7 @@ fn plan(settings: &Settings) -> Vec<Planned> {
                 Intention::Off
             } else {
                 match accelerator.parse::<Shortcut>() {
-                    Ok(shortcut) if guarded(&shortcut) => Intention::Register(shortcut),
+                    Ok(shortcut) if may_be_registered(&shortcut) => Intention::Register(shortcut),
                     Ok(_) => Intention::Skip(ShortcutProblem::BareKey),
                     Err(_) => Intention::Skip(ShortcutProblem::Invalid),
                 }
@@ -239,8 +276,8 @@ mod tests {
         let mut taken = Vec::new();
         apply(&plan, |action, shortcut| {
             assert!(
-                guarded(&shortcut),
-                "nothing without a guarding modifier may reach the system"
+                may_be_registered(&shortcut),
+                "a key that types, moves or edits must not reach the system without a modifier"
             );
             taken.push(action);
             Ok(())
@@ -314,9 +351,9 @@ mod tests {
     }
 
     #[test]
-    fn a_key_without_command_control_option_or_super_is_not_registered() {
-        // Taken literally, these would take V, F5 and Space from every application.
-        let plan = plan(&settings("V", "Shift+V", "F5"));
+    fn a_key_that_types_moves_or_edits_needs_a_modifier() {
+        // Taken literally, these would take V, capital V and Space from every application.
+        let plan = plan(&settings("V", "Shift+V", "Space"));
         let problems: Vec<_> = plan
             .iter()
             .map(|planned| planned.intention.clone())
@@ -329,9 +366,60 @@ mod tests {
                 Intention::Skip(ShortcutProblem::BareKey),
             ]
         );
-        assert_eq!(registered(&settings("V", "Shift+V", "F5")), Vec::new());
+        assert_eq!(registered(&settings("V", "Shift+V", "Space")), Vec::new());
 
-        for accelerator in ["Ctrl+V", "Alt+F5", "Super+Space", "Cmd+Shift+4"] {
+        for accelerator in ["Ctrl+V", "Alt+F5", "Super+Space", "Cmd+Shift+4", "Ctrl+Tab"] {
+            assert_eq!(
+                registered(&settings(accelerator, "", "")),
+                [ShortcutAction::TogglePopup],
+                "{accelerator}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_key_that_a_macro_keyboard_sends_stays_a_shortcut() {
+        // F13 to F24 are sent by macro keyboards; alone they could be used before and still can.
+        assert_eq!(
+            registered(&settings("F13", "F24", "Shift+F9")),
+            [
+                ShortcutAction::TogglePopup,
+                ShortcutAction::StarredPopup,
+                ShortcutAction::PastePlaintext
+            ]
+        );
+        assert!(plan(&settings("Escape", "CapsLock", "Numpad5"))
+            .iter()
+            .all(|planned| planned.intention == Intention::Skip(ShortcutProblem::BareKey)));
+    }
+
+    /// The list the popup's test reads as well, so both sides agree on every key in it.
+    #[derive(serde::Deserialize)]
+    struct Examples {
+        alone: Vec<String>,
+        needs_a_modifier: Vec<String>,
+        with_a_modifier: Vec<String>,
+    }
+
+    #[test]
+    fn the_same_examples_hold_here_and_in_the_popup() {
+        let text = include_str!("shortcut_examples.json");
+        let examples: Examples = serde_json::from_str(text).unwrap();
+        for accelerator in &examples.alone {
+            assert_eq!(
+                registered(&settings(accelerator, "", "")),
+                [ShortcutAction::TogglePopup],
+                "{accelerator} may be taken on its own"
+            );
+        }
+        for accelerator in &examples.needs_a_modifier {
+            assert_eq!(
+                plan(&settings(accelerator, "", ""))[0].intention,
+                Intention::Skip(ShortcutProblem::BareKey),
+                "{accelerator} needs a modifier"
+            );
+        }
+        for accelerator in &examples.with_a_modifier {
             assert_eq!(
                 registered(&settings(accelerator, "", "")),
                 [ShortcutAction::TogglePopup],

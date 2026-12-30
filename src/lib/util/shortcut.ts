@@ -191,19 +191,135 @@ export function parseAccelerator(accelerator: string, platform: string): ParsedS
 	return parsed.key === '' ? null : parsed;
 }
 
+/** The keys a shortcut may use on their own: they do not type, move or edit. */
+const KEYS_THAT_WORK_ALONE: ReadonlySet<string> = new Set([
+	...Array.from({ length: 24 }, (_, index) => `F${index + 1}`),
+	'Insert',
+	'PrintScreen',
+	'ScrollLock'
+]);
+
+/** What the punctuation keys type on a US keyboard, without and with Shift. */
+const US_CHARACTERS: Readonly<Record<string, readonly [string, string]>> = {
+	Backquote: ['`', '~'],
+	Backslash: ['\\', '|'],
+	BracketLeft: ['[', '{'],
+	BracketRight: [']', '}'],
+	Comma: [',', '<'],
+	Equal: ['=', '+'],
+	Minus: ['-', '_'],
+	Period: ['.', '>'],
+	Quote: ["'", '"'],
+	Semicolon: [';', ':'],
+	Slash: ['/', '?']
+};
+
+/** Keys that sit at a letter's position. */
+const LETTER_POSITIONS = /^Key[A-Z]$/;
+/** The modifier keys, which only wait for the key they go with. */
+const MODIFIER_CODES = /^(Shift|Control|Alt|Meta|OS)(Left|Right)$|^Fn$/;
+/** Keys whose name in the accelerator syntax is where they sit on a US keyboard. */
+const US_POSITIONS =
+	/^(Key[A-Z]|Digit\d|Backquote|Backslash|BracketLeft|BracketRight|Comma|Equal|Minus|Period|Quote|Semicolon|Slash)$/;
+
+/** The `KeyboardEvent.code` of each key name the accelerator syntax has. */
+const CODE_OF: Readonly<Record<string, string>> = Object.fromEntries(
+	Object.entries(CODES).map(([code, name]) => [name, code])
+);
+
+/*
+ * What a key types depends on the keyboard layout, and the desktop app reads a
+ * shortcut differently on each system:
+ *
+ * - macOS takes the key by its position, so `KeyY` is the key that sits where Y
+ *   sits on a US keyboard, whatever is printed on it elsewhere.
+ * - Windows and Linux take it by what it types, so `Y` is the key that types a
+ *   Y. On a Swiss, German or Austrian keyboard that is the key printed Z, which
+ *   sends the code `KeyY`.
+ *
+ * So a Mac stores the key's position and the others store the letter or the
+ * character the key typed.
+ */
+const KEY_LETTERS_STORAGE = 'copywraith.key-letters';
+
+/** What keys typed when their shortcuts were recorded on this Mac, by code. */
+let keyLetters: Readonly<Record<string, string>> | null = null;
+
+function readKeyLetters(storage: Pick<Storage, 'getItem'>): Readonly<Record<string, string>> {
+	try {
+		const parsed: unknown = JSON.parse(storage.getItem(KEY_LETTERS_STORAGE) ?? '{}');
+		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+		return Object.fromEntries(
+			Object.entries(parsed).filter(
+				(entry): entry is [string, string] =>
+					typeof entry[1] === 'string' && /^[A-Z][A-Za-z0-9]*$/.test(entry[0]) && entry[1].length > 0
+			)
+		);
+	} catch {
+		return {};
+	}
+}
+
+/** The browser's storage, or none where it is refused or does not exist. */
+function browserStorage(): Pick<Storage, 'getItem' | 'setItem'> | undefined {
+	try {
+		return globalThis.localStorage;
+	} catch {
+		return undefined;
+	}
+}
+
+function lettersTyped(): Readonly<Record<string, string>> {
+	keyLetters ??= readKeyLetters(browserStorage() ?? { getItem: () => null });
+	return keyLetters;
+}
+
+/**
+ * Remember what a key typed, to show it on a Mac, where a key is taken by its
+ * position: Settings would otherwise name it as a US keyboard does, and on a
+ * Swiss keyboard `⇧⌘Y` is the key printed Z. With Option down a key types
+ * something else again, so nothing is learned from that.
+ */
+export function rememberKeyLetter(
+	event: RecorderKey,
+	platform: string,
+	storage: Pick<Storage, 'getItem' | 'setItem'> = browserStorage() ?? { getItem: () => null, setItem: () => {} }
+): void {
+	if (platform !== 'macos' || event.altKey || !US_POSITIONS.test(event.code)) return;
+	const typed = event.key;
+	if (typed.length !== 1 || typed.charCodeAt(0) < 0x20) return;
+
+	const letter = /^[a-z]$/i.test(typed) ? typed.toUpperCase() : typed;
+	if (letter === CODES[event.code]) return;
+
+	keyLetters = { ...readKeyLetters(storage), [event.code]: letter };
+	try {
+		storage.setItem(KEY_LETTERS_STORAGE, JSON.stringify(keyLetters));
+	} catch {
+		// A full or refused storage costs the name on the key, not the shortcut.
+	}
+}
+
+/** The letter or character a key typed when it was recorded, on a Mac. */
+function letterTyped(key: string, platform: string): string | undefined {
+	if (platform !== 'macos') return undefined;
+	return lettersTyped()[CODE_OF[key] ?? key];
+}
+
 /**
  * The accelerator the way it is shown, with the symbols the status bar uses on
- * macOS (`⌘⇧V`) and names elsewhere (`Ctrl+Shift+V`). Text that is not an
+ * macOS (`⇧⌘V`) and names elsewhere (`Ctrl+Shift+V`). Text that is not an
  * accelerator is shown as it is stored.
  */
 export function formatAccelerator(accelerator: string, platform: string): string {
 	const stored = accelerator.trim();
 	const parsed = parseAccelerator(stored, platform);
 	if (!parsed) return stored;
+	const key = letterTyped(parsed.key, platform) ?? KEY_LABELS[parsed.key] ?? parsed.key;
 
 	if (platform === 'macos') {
 		const symbols = `${parsed.control ? '⌃' : ''}${parsed.alt ? '⌥' : ''}${parsed.shift ? '⇧' : ''}${parsed.super ? '⌘' : ''}`;
-		return symbols + (KEY_LABELS[parsed.key] ?? parsed.key);
+		return symbols + key;
 	}
 
 	const names = [
@@ -212,53 +328,100 @@ export function formatAccelerator(accelerator: string, platform: string): string
 		parsed.shift && 'Shift',
 		parsed.super && 'Super'
 	].filter(Boolean);
-	return [...names, KEY_LABELS[parsed.key] ?? parsed.key].join('+');
+	return [...names, key].join('+');
 }
 
-/** The modifier flags of a key event, which is all the recorder reads. */
+/** The modifier flags and the key of a key event, which is all the recorder reads. */
 export type RecorderKey = Pick<
 	KeyboardEvent,
-	'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'
+	'code' | 'key' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'
 >;
 
-/**
- * The accelerator for a key that was pressed, or null while only modifier keys
- * are held and for a key Copywraith cannot use.
- */
-export function acceleratorFromEvent(event: RecorderKey, platform: string): string | null {
-	const key = CODES[event.code];
-	if (key === undefined) return null;
+/** What a key pressed while recording means for the shortcut. */
+export type KeyRecording =
+	| { state: 'shortcut'; accelerator: string }
+	/** Only modifier keys are down so far; `pressed` shows them. */
+	| { state: 'waiting'; pressed: string }
+	/** This key cannot be a shortcut here. */
+	| { state: 'unusable'; reason: 'keyboard' | 'unsupported' };
 
-	const parts: string[] = [];
+/** The modifiers of a key event, as the tokens of the accelerator syntax. */
+function modifierTokens(event: RecorderKey, platform: string): string[] {
+	const tokens: string[] = [];
 	if (platform === 'macos') {
-		if (event.metaKey) parts.push('CmdOrCtrl');
-		if (event.ctrlKey) parts.push('Ctrl');
+		if (event.metaKey) tokens.push('CmdOrCtrl');
+		if (event.ctrlKey) tokens.push('Ctrl');
 	} else if (event.ctrlKey) {
-		parts.push('CmdOrCtrl');
+		tokens.push('CmdOrCtrl');
 	}
-	if (event.altKey) parts.push('Alt');
-	if (event.shiftKey) parts.push('Shift');
-	if (platform !== 'macos' && event.metaKey) parts.push('Super');
+	if (event.altKey) tokens.push('Alt');
+	if (event.shiftKey) tokens.push('Shift');
+	if (platform !== 'macos' && event.metaKey) tokens.push('Super');
+	return tokens;
+}
 
-	return [...parts, key].join('+');
+/** The modifier tokens the way `formatAccelerator` shows them, without a key. */
+function shownModifiers(tokens: readonly string[], platform: string): string {
+	if (platform !== 'macos') {
+		const names = tokens.map((token) => (token === 'CmdOrCtrl' ? 'Ctrl' : token));
+		return names.length === 0 ? '' : `${names.join('+')}+`;
+	}
+	const held = (token: string) => tokens.includes(token);
+	return `${held('Ctrl') ? '⌃' : ''}${held('Alt') ? '⌥' : ''}${held('Shift') ? '⇧' : ''}${held('CmdOrCtrl') ? '⌘' : ''}`;
 }
 
 /**
- * The modifiers held in a key event, shown the way `formatAccelerator` shows
- * them, for example `⇧⌘` on a Mac. It is the answer for any main key, so one is
- * lent to `acceleratorFromEvent` and taken off again.
+ * The shortcut for the key that was pressed. `waiting` while only modifier keys
+ * are down; `unusable` for a key that cannot be a shortcut here.
  */
-export function modifiersHeld(event: RecorderKey, platform: string): string {
-	// A KeyboardEvent keeps its flags behind getters, which a spread would drop.
-	const held: RecorderKey = {
-		code: 'KeyZ',
-		metaKey: event.metaKey,
-		ctrlKey: event.ctrlKey,
-		altKey: event.altKey,
-		shiftKey: event.shiftKey
+export function recordKey(event: RecorderKey, platform: string): KeyRecording {
+	const waiting: KeyRecording = {
+		state: 'waiting',
+		pressed: shownModifiers(modifierTokens(event, platform), platform)
 	};
-	const accelerator = acceleratorFromEvent(held, platform);
-	return accelerator === null ? '' : formatAccelerator(accelerator, platform).slice(0, -1);
+	const name = CODES[event.code];
+	if (name === undefined) {
+		return MODIFIER_CODES.test(event.code)
+			? waiting
+			: { state: 'unusable', reason: 'unsupported' };
+	}
+	const tokens = modifierTokens(event, platform);
+	const recorded = (key: string): KeyRecording => ({ state: 'shortcut', accelerator: [...tokens, key].join('+') });
+
+	// Function keys, digits and named keys are the same on every layout.
+	if (!US_POSITIONS.test(event.code) || platform === 'macos') return recorded(name);
+
+	const typed = event.key;
+	if (LETTER_POSITIONS.test(event.code)) {
+		if (/^[a-z]$/i.test(typed)) return recorded(typed.toUpperCase());
+		// With Alt or AltGr down a letter key can type another character or start
+		// a dead key: nothing is guessed then.
+		if (event.altKey) return { state: 'unusable', reason: 'keyboard' };
+		// A Cyrillic, Greek or Arabic layout: Windows names a key by where it sits.
+		if (platform === 'windows') return recorded(name);
+		return { state: 'unusable', reason: 'keyboard' };
+	}
+
+	// A digit keeps its position: on an AZERTY keyboard the digit needs Shift,
+	// which is then part of the shortcut.
+	if (/^Digit\d$/.test(event.code)) return recorded(name);
+
+	// A punctuation key is stored under its US name, so it must have typed what
+	// it types on a US keyboard.
+	if (US_CHARACTERS[event.code].some((character) => character === typed)) return recorded(name);
+	return { state: 'unusable', reason: 'keyboard' };
+}
+
+/** The modifier keys held in a key event, shown the way `formatAccelerator` shows them. */
+export function modifiersHeld(event: RecorderKey, platform: string): string {
+	return shownModifiers(modifierTokens(event, platform), platform);
+}
+
+/** Why a key cannot be recorded, in the user's words. */
+export function unusableKeySentence(reason: 'keyboard' | 'unsupported'): string {
+	return reason === 'keyboard'
+		? 'That key cannot be a shortcut on this keyboard. Try other keys; Escape cancels.'
+		: 'Copywraith cannot use that key. Try other keys; Escape cancels.';
 }
 
 /**
@@ -273,7 +436,9 @@ export function localShortcutProblem(
 ): ShortcutProblem | null {
 	const parsed = parseAccelerator(accelerator, platform);
 	if (!parsed) return null;
-	if (!parsed.control && !parsed.alt && !parsed.super) return { kind: 'bare_key' };
+	if (!parsed.control && !parsed.alt && !parsed.super && !KEYS_THAT_WORK_ALONE.has(parsed.key)) {
+		return { kind: 'bare_key' };
+	}
 
 	for (const other of earlier) {
 		const keys = parseAccelerator(other.accelerator, platform);
@@ -294,8 +459,8 @@ export function shortcutProblemSentence(problem: ShortcutProblem, platform: stri
 			return 'Copywraith cannot read this shortcut. Click it and press the keys you want.';
 		case 'bare_key':
 			return platform === 'macos'
-				? 'A key without ⌘, ⌃ or ⌥ would stop that key in every app.'
-				: 'A key without Ctrl, Alt or Super would stop that key in every app.';
+				? 'A letter or symbol without ⌘, ⌃ or ⌥ would stop that key in every app.'
+				: 'A letter or symbol without Ctrl, Alt or Super would stop that key in every app.';
 		case 'duplicate_of': {
 			const label = SHORTCUT_ACTIONS.find((action) => action.id === problem.action)?.label;
 			return label ? `Same keys as ${label}.` : 'Same keys as another shortcut.';

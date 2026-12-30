@@ -86,9 +86,14 @@ fields:
 ### Choosing the keys
 
 In Settings, click a shortcut and press the keys you want. The close box next
-to it turns the shortcut off. A key needs Control, Alt or Super (the Windows
-key) next to it, and no two shortcuts may use the same keys; Settings says so
-under the shortcut. Copywraith translates the keys into the form GNOME stores
+to it turns the shortcut off. A letter or symbol needs Control, Alt or Super
+(the Windows key) next to it; the function keys F1 to F24, Insert, Print
+Screen and Scroll Lock work on their own. No two shortcuts may use the same
+keys. Settings says so under the shortcut. Letters are taken as the keys type
+them, so a shortcut follows the keyboard layout; a key that types a character
+Copywraith cannot use, such as `ü` with Control, is refused with a note.
+
+Copywraith translates the keys into the form GNOME stores
 (`<Control><Shift>v`). A combination GNOME cannot store is named by Settings
 instead of leaving a shortcut that looks bound but does nothing.
 

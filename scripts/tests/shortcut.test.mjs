@@ -8,7 +8,7 @@ const shortcut = { exports: {} };
 new Function('module', 'exports', ts.transpileModule(source, {
 	compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText)(shortcut, shortcut.exports);
-const { SHORTCUT_ACTIONS, acceleratorFromEvent, formatAccelerator, localShortcutProblem, modifiersHeld, parseAccelerator, shortcutProblemSentence } = shortcut.exports;
+const { SHORTCUT_ACTIONS, formatAccelerator, localShortcutProblem, modifiersHeld, parseAccelerator, recordKey, rememberKeyLetter, shortcutProblemSentence, unusableKeySentence } = shortcut.exports;
 
 const mac = 'macos';
 const linux = 'linux';
@@ -35,24 +35,100 @@ test('what is not an accelerator is shown as it is stored', () => {
 	assert.equal(formatAccelerator(' Meta+V ', linux), 'Meta+V');
 });
 
-test('a key event becomes an accelerator for the platform that sent it', () => {
-	assert.equal(acceleratorFromEvent(key('KeyV', { metaKey: true, shiftKey: true }), mac), 'CmdOrCtrl+Shift+V');
-	assert.equal(acceleratorFromEvent(key('KeyV', { ctrlKey: true, shiftKey: true }), linux), 'CmdOrCtrl+Shift+V');
-	assert.equal(acceleratorFromEvent(key('KeyV', { ctrlKey: true }), mac), 'Ctrl+V');
-	assert.equal(acceleratorFromEvent(key('KeyV', { metaKey: true }), linux), 'Super+V');
-	assert.equal(acceleratorFromEvent(key('KeyE', { ctrlKey: true, altKey: true }), 'windows'), 'CmdOrCtrl+Alt+E');
-	assert.equal(acceleratorFromEvent(key('Digit1', { metaKey: true }), mac), 'CmdOrCtrl+1');
-	assert.equal(acceleratorFromEvent(key('F12', { ctrlKey: true }), linux), 'CmdOrCtrl+F12');
-	assert.equal(acceleratorFromEvent(key('Comma', { metaKey: true }), mac), 'CmdOrCtrl+Comma');
-	assert.equal(acceleratorFromEvent(key('NumpadEnter', { metaKey: true }), mac), 'CmdOrCtrl+Enter');
-	assert.equal(acceleratorFromEvent(key('Space'), linux), 'Space');
-	assert.equal(acceleratorFromEvent(key('ArrowDown', { ctrlKey: true }), mac), 'Ctrl+ArrowDown');
+const typed = (code, key, overrides = {}) => ({ code, key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...overrides });
+const QWERTZ_Z = { code: 'KeyY', key: 'z', ctrlKey: true, shiftKey: true };
+const QWERTZ_SHIFT_Z = { code: 'KeyY', key: 'Z', ctrlKey: true, shiftKey: true };
+
+function memoryStorage() {
+    const data = new Map();
+    return { getItem: (name) => data.get(name) ?? null, setItem: (name, value) => data.set(name, value), dump: () => Object.fromEntries(data) };
+}
+
+test('the key that was pressed becomes an accelerator for the platform that sent it', () => {
+    // A Mac takes the key by where it sits, so its name is the US one.
+    assert.deepEqual(recordKey(typed('KeyV', 'v', { metaKey: true, shiftKey: true }), mac), { state: 'shortcut', accelerator: 'CmdOrCtrl+Shift+V' });
+    assert.deepEqual(recordKey(typed('KeyV', '√', { metaKey: true, shiftKey: true, altKey: true }), mac), { state: 'shortcut', accelerator: 'CmdOrCtrl+Alt+Shift+V' });
+    assert.deepEqual(recordKey(typed('KeyV', 'v', { ctrlKey: true }), mac), { state: 'shortcut', accelerator: 'Ctrl+V' });
+    assert.deepEqual(recordKey(typed('Digit1', '1', { metaKey: true }), mac), { state: 'shortcut', accelerator: 'CmdOrCtrl+1' });
+
+    // Elsewhere the letter and the character count, not the position.
+    assert.deepEqual(recordKey(typed('KeyV', 'v', { ctrlKey: true, shiftKey: true }), linux), { state: 'shortcut', accelerator: 'CmdOrCtrl+Shift+V' });
+    assert.deepEqual(recordKey(typed('KeyV', 'v', { metaKey: true }), linux), { state: 'shortcut', accelerator: 'Super+V' });
+    assert.deepEqual(recordKey(typed('KeyK', 'k', { altKey: true }), 'windows'), { state: 'shortcut', accelerator: 'Alt+K' });
+    // Digits keep their position: on an AZERTY keyboard the same key types & without Shift.
+    assert.deepEqual(recordKey(typed('Digit1', '1', { ctrlKey: true, shiftKey: true }), linux), { state: 'shortcut', accelerator: 'CmdOrCtrl+Shift+1' });
+    assert.deepEqual(recordKey(typed('Digit1', '&', { ctrlKey: true }), linux), { state: 'shortcut', accelerator: 'CmdOrCtrl+1' });
+    assert.deepEqual(recordKey(typed('F12', 'F12', { ctrlKey: true }), linux), { state: 'shortcut', accelerator: 'CmdOrCtrl+F12' });
+    assert.deepEqual(recordKey(typed('Enter', 'Enter', { metaKey: true }), mac), { state: 'shortcut', accelerator: 'CmdOrCtrl+Enter' });
+    assert.deepEqual(recordKey(typed('Space', ' '), linux), { state: 'shortcut', accelerator: 'Space' });
+    assert.deepEqual(recordKey(typed('ArrowDown', 'ArrowDown', { ctrlKey: true }), mac), { state: 'shortcut', accelerator: 'Ctrl+ArrowDown' });
+    assert.deepEqual(recordKey(typed('F13', 'F13'), linux), { state: 'shortcut', accelerator: 'F13' });
 });
 
-test('modifier keys alone and keys Copywraith cannot use give no accelerator', () => {
-	for (const code of ['ShiftLeft', 'ControlLeft', 'AltLeft', 'MetaLeft', 'OSLeft', 'CapsLock', 'Fn', 'Escape', 'ContextMenu', 'AudioVolumeUp', 'Numpad1', 'IntlRo']) {
-		assert.equal(acceleratorFromEvent(key(code, { metaKey: true, ctrlKey: true }), mac), null, code);
-	}
+test('on a Swiss, German or Austrian keyboard the key printed Z is the shortcut Z outside a Mac', () => {
+    // It sits where Y sits on a US keyboard and sends the code KeyY.
+    for (const platform of ['linux', 'windows']) {
+        for (const press of [QWERTZ_Z, QWERTZ_SHIFT_Z]) {
+            assert.deepEqual(recordKey(typed(press.code, press.key, press), platform), { state: 'shortcut', accelerator: 'CmdOrCtrl+Shift+Z' }, platform);
+        }
+    }
+    // Windows and Linux register the key that types the letter, so the one printed Z answers.
+    assert.equal(formatAccelerator('CmdOrCtrl+Shift+Z', linux), 'Ctrl+Shift+Z');
+});
+
+test('a Mac stores the position of the key and shows what it typed', () => {
+    const storage = memoryStorage();
+    // Before anything was recorded the key has its US name.
+    assert.equal(formatAccelerator('CmdOrCtrl+Y', mac), '⌘Y');
+    assert.deepEqual(recordKey(typed('KeyY', 'z', { metaKey: true }), mac), { state: 'shortcut', accelerator: 'CmdOrCtrl+Y' });
+
+    rememberKeyLetter(typed('KeyY', 'z', { metaKey: true }), mac, storage);
+    assert.equal(formatAccelerator('CmdOrCtrl+Y', mac), '⌘Z');
+    // The key printed Y sits where Z sits on a US keyboard; until it was recorded it keeps that name.
+    assert.equal(formatAccelerator('CmdOrCtrl+Shift+Z', mac), '⇧⌘Z');
+    rememberKeyLetter(typed('KeyZ', 'Y', { metaKey: true, shiftKey: true }), mac, storage);
+    assert.equal(formatAccelerator('CmdOrCtrl+Shift+Z', mac), '⇧⌘Y');
+    // It is remembered for the next time Settings is opened.
+    assert.deepEqual(Object.keys(storage.dump()), ['copywraith.key-letters']);
+    assert.deepEqual(JSON.parse(storage.dump()['copywraith.key-letters']), { KeyY: 'Z', KeyZ: 'Y' });
+
+    // On other systems the stored name is what counts, and nothing is kept.
+    rememberKeyLetter(typed('KeyY', 'y', { ctrlKey: true }), linux, storage);
+    assert.equal(formatAccelerator('CmdOrCtrl+Y', linux), 'Ctrl+Y');
+    // With Option down a key types something else; that is not what it is called.
+    assert.equal(formatAccelerator('CmdOrCtrl+Alt+V', mac), '⌥⌘V');
+});
+
+test('a key that types something else on this keyboard is refused with a sentence', () => {
+    // The ü key on a German keyboard sits where a US semicolon is.
+    const umlaut = recordKey(typed('Semicolon', 'ü', { ctrlKey: true }), linux);
+    assert.deepEqual(umlaut, { state: 'unusable', reason: 'keyboard' });
+    assert.match(unusableKeySentence(umlaut.reason), /keyboard/i);
+
+    // With Alt or AltGr down, a letter key can type a character or start a dead key: nothing is guessed.
+    assert.deepEqual(recordKey(typed('KeyE', '€', { ctrlKey: true, altKey: true }), 'windows'), { state: 'unusable', reason: 'keyboard' });
+    assert.deepEqual(recordKey(typed('KeyQ', '@', { ctrlKey: true, altKey: true }), linux), { state: 'unusable', reason: 'keyboard' });
+    assert.deepEqual(recordKey(typed('KeyE', 'Dead', { altKey: true }), linux), { state: 'unusable', reason: 'keyboard' });
+    // A Cyrillic letter: Windows names the key by its position, Linux cannot use it.
+    assert.deepEqual(recordKey(typed('KeyV', 'м', { ctrlKey: true }), 'windows'), { state: 'shortcut', accelerator: 'CmdOrCtrl+V' });
+    assert.deepEqual(recordKey(typed('KeyV', 'м', { ctrlKey: true }), linux), { state: 'unusable', reason: 'keyboard' });
+
+    // The same key is fine when it typed what it types on a US keyboard.
+    assert.deepEqual(recordKey(typed('Semicolon', ':', { ctrlKey: true, shiftKey: true }), linux), { state: 'shortcut', accelerator: 'CmdOrCtrl+Shift+Semicolon' });
+    assert.deepEqual(recordKey(typed('Semicolon', ';', { ctrlKey: true }), linux), { state: 'shortcut', accelerator: 'CmdOrCtrl+Semicolon' });
+    // A Mac takes the position, so the key is usable there whatever it typed.
+    assert.deepEqual(recordKey(typed('Semicolon', 'ü', { ctrlKey: true }), mac), { state: 'shortcut', accelerator: 'Ctrl+Semicolon' });
+});
+
+test('modifier keys alone and keys Copywraith cannot use are named', () => {
+    for (const code of ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight', 'Fn']) {
+        assert.deepEqual(recordKey(typed(code, 'Shift', { metaKey: true, ctrlKey: true }), mac), { state: 'waiting', pressed: '⌃⌘' }, code);
+    }
+    for (const code of ['Escape', 'CapsLock', 'ContextMenu', 'AudioVolumeUp', 'Numpad1', 'IntlRo']) {
+        const result = recordKey(typed(code, 'AudioVolumeUp', { metaKey: true }), mac);
+        assert.deepEqual(result, { state: 'unusable', reason: 'unsupported' }, code);
+    }
+    assert.match(unusableKeySentence('unsupported'), /cannot use that key/);
 });
 
 test('the modifiers held so far are shown while the main key is waited for', () => {
@@ -72,7 +148,7 @@ test('the flags are read from a real event, which keeps them behind getters', ()
 	// Spreading such an object loses every flag: { ...new Held() } has no own properties.
 	assert.equal(Object.keys({ ...new Held() }).length, 0);
 	assert.equal(modifiersHeld(new Held(), mac), '⇧⌘');
-	assert.equal(acceleratorFromEvent(new Held(), mac), null, 'a modifier key alone is no shortcut');
+	assert.deepEqual(recordKey(new Held(), mac), { state: 'waiting', pressed: '⇧⌘' }, 'a modifier key alone is no shortcut');
 });
 
 test('an accelerator is read the way the desktop app reads it', () => {
@@ -89,13 +165,28 @@ test('an accelerator is read the way the desktop app reads it', () => {
 test('a key without Command, Control, Option or Super is a problem before it is saved', () => {
 	assert.deepEqual(localShortcutProblem('V', mac, []), { kind: 'bare_key' });
 	assert.deepEqual(localShortcutProblem('Shift+V', mac, []), { kind: 'bare_key' });
-	assert.deepEqual(localShortcutProblem('F5', linux, []), { kind: 'bare_key' });
+	assert.deepEqual(localShortcutProblem('Enter', linux, []), { kind: 'bare_key' });
+	assert.equal(localShortcutProblem('F5', linux, []), null, 'a function key may be a shortcut on its own');
 	assert.equal(localShortcutProblem('Ctrl+F5', linux, []), null);
 	assert.equal(localShortcutProblem('Alt+V', mac, []), null);
 	assert.equal(localShortcutProblem('Super+V', linux, []), null);
 	// The desktop app names what it cannot read.
 	assert.equal(localShortcutProblem('Meta+V', linux, []), null);
 	assert.equal(localShortcutProblem('', mac, []), null);
+});
+
+// The desktop app's Rust test reads the same list, so both agree on every key in it.
+const examples = JSON.parse(readFileSync(new URL('../../src-tauri/src/shortcut_examples.json', import.meta.url), 'utf8'));
+
+test('function keys and keys that neither type nor edit may be a shortcut on their own', () => {
+	for (const platform of [mac, linux]) {
+		for (const accelerator of examples.alone) assert.equal(localShortcutProblem(accelerator, platform, []), null, accelerator);
+		for (const accelerator of examples.needs_a_modifier) assert.deepEqual(localShortcutProblem(accelerator, platform, []), { kind: 'bare_key' }, accelerator);
+		for (const accelerator of examples.with_a_modifier) assert.equal(localShortcutProblem(accelerator, platform, []), null, accelerator);
+	}
+	// A macro keyboard sends F13 to F24 for exactly this.
+	assert.deepEqual(recordKey(typed('F24', 'F24'), linux), { state: 'shortcut', accelerator: 'F24' });
+	assert.equal(formatAccelerator('Shift+F9', mac), '⇧F9');
 });
 
 test('the keys of an earlier action cannot be used again, however they are spelled', () => {
@@ -121,8 +212,8 @@ test('each problem has a sentence that says what to do', () => {
 		shortcutProblemSentence({ kind: 'invalid' }, mac),
 		'Copywraith cannot read this shortcut. Click it and press the keys you want.'
 	);
-	assert.equal(shortcutProblemSentence({ kind: 'bare_key' }, mac), 'A key without ⌘, ⌃ or ⌥ would stop that key in every app.');
-	assert.equal(shortcutProblemSentence({ kind: 'bare_key' }, linux), 'A key without Ctrl, Alt or Super would stop that key in every app.');
+	assert.equal(shortcutProblemSentence({ kind: 'bare_key' }, mac), 'A letter or symbol without ⌘, ⌃ or ⌥ would stop that key in every app.');
+	assert.equal(shortcutProblemSentence({ kind: 'bare_key' }, linux), 'A letter or symbol without Ctrl, Alt or Super would stop that key in every app.');
 	assert.equal(shortcutProblemSentence({ kind: 'duplicate_of', action: 'toggle_popup' }, mac), 'Same keys as Toggle Popup.');
 	assert.equal(
 		shortcutProblemSentence({ kind: 'refused' }, linux),

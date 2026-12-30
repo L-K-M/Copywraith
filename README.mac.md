@@ -117,9 +117,11 @@ Inside the list:
 - `Enter` on a focused row: paste
 
 To change them, open Settings with `Cmd+,`, click a shortcut and press the keys
-you want. The close box next to it turns the shortcut off. A key needs Command,
-Control or Option next to it, and the keys must be free: when another app
-already uses them, Settings says so and the previous shortcut keeps working.
+you want. The close box next to it turns the shortcut off. A letter or symbol
+needs Command, Control or Option next to it; the function keys F1 to F24,
+Insert, Print Screen and Scroll Lock work on their own. The keys must be free:
+when another app already uses them, Settings says so and the previous shortcut
+keeps working.
 
 ## Clipboard And Paste Behavior
 

@@ -161,6 +161,7 @@ pub fn sync(settings: &Settings, on_activate: impl Fn(Action) + Send + 'static) 
                 mechanism: "in_process".to_string(),
                 message: "Shortcuts are grabbed directly by Copywraith (X11 session).".to_string(),
                 commands: Vec::new(),
+                bindings: Vec::new(),
             },
             use_in_process: true,
         };
@@ -188,6 +189,7 @@ pub fn sync(settings: &Settings, on_activate: impl Fn(Action) + Send + 'static) 
                         mechanism: "gnome".to_string(),
                         message,
                         commands: installed.commands,
+                        bindings: Vec::new(),
                     },
                     use_in_process: false,
                 };
@@ -202,6 +204,7 @@ pub fn sync(settings: &Settings, on_activate: impl Fn(Action) + Send + 'static) 
                              yourself in your keyboard settings."
                         ),
                         commands: manual_commands(settings),
+                        bindings: Vec::new(),
                     },
                     use_in_process: false,
                 };
@@ -216,6 +219,7 @@ pub fn sync(settings: &Settings, on_activate: impl Fn(Action) + Send + 'static) 
                       desktop's keyboard settings instead."
                 .to_string(),
             commands: manual_commands(settings),
+            bindings: Vec::new(),
         },
         use_in_process: false,
     }
@@ -350,6 +354,8 @@ fn status_for_kde_health(
         } else {
             Vec::new()
         },
+        // KDE owns the keys, so nothing was registered here.
+        bindings: Vec::new(),
     }
 }
 

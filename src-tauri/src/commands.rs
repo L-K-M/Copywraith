@@ -1018,10 +1018,14 @@ pub async fn update_settings(
     // The desktop registers the new shortcuts here, so that one the system
     // refuses can be replaced before this call answers.
     #[cfg(desktop)]
-    return crate::shortcuts::register_saved(&app, &state.storage, &settings, &previous);
+    {
+        crate::shortcuts::register_saved(&app, &state.storage, &settings, &previous)
+    }
 
     #[cfg(mobile)]
-    Ok(crate::models::UpdateSettingsResult::default())
+    {
+        Ok(crate::models::UpdateSettingsResult::default())
+    }
 }
 
 /// Register the saved shortcuts again. `update_settings` already does this
@@ -1057,6 +1061,7 @@ pub async fn get_shortcut_status(
         mechanism: "unsupported".to_string(),
         message: "Global shortcuts are desktop-only.".to_string(),
         commands: Vec::new(),
+        bindings: Vec::new(),
     };
 
     #[cfg(target_os = "linux")]
