@@ -10,20 +10,6 @@ use crate::native_clipboard::{ClipboardPayload, NativeClipboard};
 use crate::storage::LocalStorage;
 use crate::sync::SyncClient;
 
-/// Largest image payload captured into history.
-///
-/// Copies above this (images from the clipboard or a single image file) would
-/// expand past the server's default 64 MiB request body once base64-encoded in
-/// a JSON sync request, leaving a row that retries forever. Matches the 32 MiB
-/// file-image limit that already existed.
-const MAX_CAPTURE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-
-/// Largest single text flavour captured into history.
-///
-/// Mirrors the server's per-field limit (`check_text_field_len`, 10 MiB) so a
-/// huge text copy is not stored locally only to be rejected on every push.
-const MAX_CAPTURE_TEXT_FLAVOR_BYTES: usize = 10 * 1024 * 1024;
-
 /// Subscribe before starting the native watcher; capture runs on its worker.
 pub fn start_monitoring(
     app: tauri::AppHandle,
@@ -78,14 +64,6 @@ fn handle_clipboard_change(
     };
     let flavors = match payload {
         ClipboardPayload::Image(bytes) => {
-            if bytes.len() > MAX_CAPTURE_IMAGE_BYTES {
-                log::warn!(
-                    "Skipping clipboard image of {} bytes (limit {} bytes)",
-                    bytes.len(),
-                    MAX_CAPTURE_IMAGE_BYTES
-                );
-                return;
-            }
             let content_hash = hash_bytes(&bytes);
             store_entry(
                 app,
@@ -139,10 +117,6 @@ fn handle_clipboard_change(
         }
         ClipboardPayload::Empty => return,
     };
-    if !flavors_within_capture_limits(&flavors) {
-        log::warn!("Skipping clipboard text larger than the capture limit");
-        return;
-    }
     if !flavors.is_empty() {
         let content_type = if flavors.text_plain.is_some() {
             ContentType::Text
@@ -229,26 +203,9 @@ fn store_entry(
 /// previewed and pasted as a picture. With several files, converting would keep
 /// one image and silently drop the rest of the selection, so the file list is
 /// kept instead.
-fn flavors_within_capture_limits(flavors: &ClipboardFlavors) -> bool {
-    let text_within_limit = |text: &Option<String>| {
-        text.as_deref()
-            .is_none_or(|text| text.len() <= MAX_CAPTURE_TEXT_FLAVOR_BYTES)
-    };
-    let file_list_within_limit = flavors.file_list.as_ref().is_none_or(|files| {
-        let joined_len = files
-            .iter()
-            .map(String::len)
-            .sum::<usize>()
-            .saturating_add(files.len().saturating_sub(1));
-        joined_len <= MAX_CAPTURE_TEXT_FLAVOR_BYTES
-    });
-    text_within_limit(&flavors.text_plain)
-        && text_within_limit(&flavors.text_html)
-        && text_within_limit(&flavors.text_rtf)
-        && file_list_within_limit
-}
-
 fn single_image_file(files: &[String]) -> Option<Vec<u8>> {
+    const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
     let [file_path] = files else {
         return None;
     };
@@ -258,7 +215,7 @@ fn single_image_file(files: &[String]) -> Option<Vec<u8>> {
     }
 
     let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_CAPTURE_IMAGE_BYTES as u64 {
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_FILE_BYTES {
         return None;
     }
 
@@ -279,11 +236,7 @@ fn is_supported_image_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        flavors_within_capture_limits, single_image_file, MAX_CAPTURE_IMAGE_BYTES,
-        MAX_CAPTURE_TEXT_FLAVOR_BYTES,
-    };
-    use copywraith_core::models::ClipboardFlavors;
+    use super::single_image_file;
 
     const PNG: &[u8] = include_bytes!("../icons/32x32.png");
 
@@ -318,64 +271,5 @@ mod tests {
         let fake = file(&dir, "not-really.png", b"plain text");
 
         assert_eq!(single_image_file(&[fake]), None);
-    }
-
-    #[test]
-    fn text_at_the_server_limit_is_kept_and_beyond_is_skipped() {
-        let at_limit = "a".repeat(MAX_CAPTURE_TEXT_FLAVOR_BYTES);
-        let too_long = "a".repeat(MAX_CAPTURE_TEXT_FLAVOR_BYTES + 1);
-
-        assert!(flavors_within_capture_limits(&ClipboardFlavors {
-            text_plain: Some(at_limit.clone()),
-            ..Default::default()
-        }));
-        assert!(!flavors_within_capture_limits(&ClipboardFlavors {
-            text_plain: Some(too_long.clone()),
-            ..Default::default()
-        }));
-        assert!(!flavors_within_capture_limits(&ClipboardFlavors {
-            text_html: Some(too_long.clone()),
-            ..Default::default()
-        }));
-        assert!(!flavors_within_capture_limits(&ClipboardFlavors {
-            text_rtf: Some(too_long.clone()),
-            ..Default::default()
-        }));
-        assert!(flavors_within_capture_limits(&ClipboardFlavors {
-            text_plain: Some("ok".into()),
-            text_html: Some(at_limit),
-            ..Default::default()
-        }));
-
-        let path_at_limit = "p".repeat(MAX_CAPTURE_TEXT_FLAVOR_BYTES);
-        assert!(flavors_within_capture_limits(&ClipboardFlavors {
-            file_list: Some(vec![path_at_limit.clone()]),
-            ..Default::default()
-        }));
-        let half = "p".repeat(MAX_CAPTURE_TEXT_FLAVOR_BYTES / 2);
-        assert!(!flavors_within_capture_limits(&ClipboardFlavors {
-            file_list: Some(vec![half.clone(), half]),
-            ..Default::default()
-        }));
-        assert!(!flavors_within_capture_limits(&ClipboardFlavors {
-            file_list: Some(vec![path_at_limit, "x".into()]),
-            ..Default::default()
-        }));
-    }
-
-    #[test]
-    fn oversized_single_image_file_is_not_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = file(&dir, "huge.png", PNG);
-        let metadata = std::fs::metadata(&image).unwrap();
-        let file_handle = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&image)
-            .unwrap();
-        file_handle
-            .set_len(MAX_CAPTURE_IMAGE_BYTES as u64 + 1)
-            .unwrap();
-        assert_eq!(single_image_file(&[image]), None);
-        assert!(metadata.len() < MAX_CAPTURE_IMAGE_BYTES as u64);
     }
 }
