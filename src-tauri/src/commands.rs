@@ -977,6 +977,7 @@ pub async fn update_settings(
 ) -> Result<(), String> {
     let previous = state.storage.get_settings();
     let settings = settings.apply_to(&previous);
+    sync::validate_settings_urls(&settings)?;
     state
         .storage
         .save_settings(&settings)

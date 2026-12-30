@@ -1671,6 +1671,68 @@ pub fn server_endpoints_changed(before: &Settings, after: &Settings) -> bool {
     urls(before) != urls(after)
 }
 
+/// Strip embedded `user:password@` from a server URL.
+///
+/// Such URLs have never worked with the server: reqwest turns the userinfo
+/// into a Basic Authorization header while Copywraith appends its own Bearer
+/// header, and the server reads the first one and answers 401. Removing the
+/// credentials here means no status, log line or error message can expose them.
+fn strip_url_credentials(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return raw.to_string();
+        }
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+
+    // Unparseable addresses still must not keep credentials visible. Cut the
+    // authority before the first slash, then through the last `@` in it.
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &raw[authority_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return raw.to_string();
+    };
+    format!("{}{}", &raw[..authority_start], &rest[at + 1..])
+}
+
+/// Validate one configured server URL. Empty means "not configured".
+pub fn validate_server_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Enter a full URL, e.g. http://192.168.1.5:3742".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL is missing a host name.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Server URLs cannot contain a username or password. Use the Server Password field instead."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_settings_urls(settings: &Settings) -> Result<(), String> {
+    validate_server_url(&settings.server_url_primary)
+        .map_err(|message| format!("Local server URL: {message}"))?;
+    validate_server_url(&settings.server_url_fallback)
+        .map_err(|message| format!("VPN server URL: {message}"))?;
+    Ok(())
+}
+
 fn configured_server_urls(settings: &Settings) -> Vec<ServerEndpoint> {
     let mut urls: Vec<ServerEndpoint> = Vec::new();
 
@@ -1678,7 +1740,7 @@ fn configured_server_urls(settings: &Settings) -> Vec<ServerEndpoint> {
         (&settings.server_url_primary, EndpointRole::Local),
         (&settings.server_url_fallback, EndpointRole::Vpn),
     ] {
-        let normalized = raw.trim().trim_end_matches('/');
+        let normalized = strip_url_credentials(raw.trim().trim_end_matches('/'));
         if normalized.is_empty() {
             continue;
         }
@@ -1689,7 +1751,7 @@ fn configured_server_urls(settings: &Settings) -> Vec<ServerEndpoint> {
 
         urls.push(ServerEndpoint {
             role,
-            url: normalized.to_string(),
+            url: normalized,
         });
     }
 
@@ -3794,6 +3856,73 @@ mod timeout_tests {
         };
 
         assert_eq!(push_payload_bytes(&req), 150);
+    }
+}
+
+#[cfg(test)]
+mod server_url_tests {
+    use super::*;
+
+    fn settings(primary: &str, fallback: &str) -> Settings {
+        Settings {
+            server_url_primary: primary.to_string(),
+            server_url_fallback: fallback.to_string(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn saved_urls_are_stripped_of_credentials_before_use() {
+        let urls = configured_server_urls(&settings(
+            "http://alice:secret@192.0.2.8:3742/",
+            "https://token@copywraith.example:3742/path/",
+        ));
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].url, "http://192.0.2.8:3742");
+        assert_eq!(urls[1].url, "https://copywraith.example:3742/path");
+        assert!(!urls.iter().any(|url| url.url.contains("secret")));
+        assert!(!urls.iter().any(|url| url.url.contains("token")));
+    }
+
+    #[test]
+    fn ipv6_credentials_are_stripped_and_plain_urls_are_unchanged() {
+        let urls = configured_server_urls(&settings(
+            "http://alice:secret@[2001:db8::1]:3742/",
+            "http://192.0.2.8:3742/",
+        ));
+        assert_eq!(urls[0].url, "http://[2001:db8::1]:3742");
+        assert_eq!(urls[1].url, "http://192.0.2.8:3742");
+
+        // An unparseable URL still keeps its host/path shape without userinfo.
+        assert_eq!(
+            strip_url_credentials("http://alice:secret@bad host:3742/api"),
+            "http://bad host:3742/api"
+        );
+        assert_eq!(
+            strip_url_credentials("http://alice:secret@host:3742/a@b"),
+            "http://host:3742/a@b"
+        );
+        assert_eq!(
+            strip_url_credentials("http://192.0.2.8:3742"),
+            "http://192.0.2.8:3742"
+        );
+    }
+
+    #[test]
+    fn server_urls_with_credentials_are_rejected_when_saving() {
+        assert!(validate_server_url("http://192.0.2.8:3742").is_ok());
+        assert!(validate_server_url("https://copywraith.example/path").is_ok());
+        assert!(validate_server_url("").is_ok());
+        for bad in [
+            "http://alice:secret@192.0.2.8:3742",
+            "https://token@copywraith.example",
+            "not a url",
+            "ftp://192.0.2.8",
+        ] {
+            assert!(validate_server_url(bad).is_err(), "{bad}");
+        }
+        let message = validate_server_url("http://alice:secret@192.0.2.8:3742").unwrap_err();
+        assert!(!message.contains("secret"));
     }
 }
 

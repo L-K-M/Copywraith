@@ -7,6 +7,7 @@
 	import { onMount } from 'svelte';
 	import type { SettingsUpdate, ShortcutStatus } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
+	import { validateServerUrl } from '#lib/util/serverUrl.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -207,29 +208,6 @@
 		return url.trim().replace(/\/+$/, '');
 	}
 
-	/// Returns an error message if the URL is malformed, or null if it's valid.
-	/// An empty string is valid and means "not configured".
-	function validateServerUrl(raw: string): string | null {
-		const trimmed = raw.trim();
-		if (trimmed === '') {
-			return null;
-		}
-
-		let parsed: URL;
-		try {
-			parsed = new URL(trimmed);
-		} catch {
-			return 'Enter a full URL, e.g. http://192.168.1.5:3742';
-		}
-
-		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-			return 'URL must start with http:// or https://';
-		}
-		if (!parsed.hostname) {
-			return 'URL is missing a host name.';
-		}
-		return null;
-	}
 </script>
 
 {#snippet settingsForm()}
