@@ -189,10 +189,10 @@ fn private_socket_dir(base: &Path, uid: u32) -> std::io::Result<PathBuf> {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
-            match builder.create(&dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+            if let Err(error) = builder.create(&dir) {
+                if error.kind() != ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
             }
         }
         Err(error) => return Err(error),
@@ -252,17 +252,14 @@ pub fn forward_to_running_instance() -> bool {
     };
 
     if owned_socket(&path, uid) {
-        match UnixStream::connect(&path) {
-            Ok(mut stream) => {
-                // Send the full argv (including argv[0]); the receiver's dispatcher
-                // skips the program name, matching the first-launch path.
-                let argv: Vec<String> = std::env::args().collect();
-                let payload = argv.join("\n");
-                let _ = stream.write_all(payload.as_bytes());
-                let _ = stream.flush();
-                return true;
-            }
-            Err(_) => {}
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            // Send the full argv (including argv[0]); the receiver's dispatcher
+            // skips the program name, matching the first-launch path.
+            let argv: Vec<String> = std::env::args().collect();
+            let payload = argv.join("\n");
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+            return true;
         }
     }
 
