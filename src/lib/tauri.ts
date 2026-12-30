@@ -2,6 +2,8 @@ import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/
 import type {
 	ClipboardEntry,
 	DeletedEntry,
+	HistoryExportResult,
+	HistoryImportResult,
 	RetentionLimits,
 	RetentionSummary,
 	Settings,
@@ -142,6 +144,27 @@ export class TauriService {
 
 	static async applyRetention(limits: RetentionLimits): Promise<RetentionSummary> {
 		return await invoke('apply_retention', { limits });
+	}
+
+	static async exportHistory(includeSensitive = false): Promise<HistoryExportResult> {
+		return await invoke('export_history', { includeSensitive });
+	}
+
+	/** Create a temporary owner-only file for a sliced import upload. */
+	static async beginHistoryImport(): Promise<string> {
+		return await invoke('begin_history_import');
+	}
+
+	static async appendHistoryImportChunk(token: string, chunk: string): Promise<void> {
+		await invoke('append_history_import_chunk', { token, chunk });
+	}
+
+	static async importHistory(token: string): Promise<HistoryImportResult> {
+		return await invoke('import_history', { token });
+	}
+
+	static async cancelHistoryImport(token: string): Promise<boolean> {
+		return await invoke('cancel_history_import', { token });
 	}
 
 	static async reregisterShortcuts(): Promise<void> {

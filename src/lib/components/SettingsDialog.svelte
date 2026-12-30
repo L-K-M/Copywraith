@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, ConfirmDialog, MovableDialog } from '@lkmc/system7-ui';
+	import { Button, Checkbox, ConfirmDialog, MovableDialog } from '@lkmc/system7-ui';
 	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
 	import GraveyardDialog from '#lib/components/GraveyardDialog.svelte';
 	import { TauriService } from '#lib/tauri.ts';
@@ -16,6 +16,7 @@
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
 	import { loadEntries } from '#lib/util/clipboardStore.ts';
 	import { validateServerUrl } from '#lib/util/serverUrl.ts';
+	import { readBlobInChunks } from '#lib/util/readBlobInChunks.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -60,6 +61,13 @@
 		const count = pending.count.toLocaleString('en-US');
 		return `Remove ${count} clip${pending.count === 1 ? '' : 's'} from this device?`;
 	});
+	let exportBusy = $state(false);
+	let importBusy = $state(false);
+	let includeSensitive = $state(false);
+	let backupMessage = $state('');
+	let backupError = $state('');
+	let importInput = $state<HTMLInputElement | undefined>();
+	const IMPORT_CHUNK_BYTES = 4 * 1024 * 1024;
 
 	onMount(() => {
 		void loadSettings();
@@ -310,6 +318,85 @@
 		}
 	}
 
+	function formatBytes(bytes: number): string {
+		if (bytes < 1024) return `${bytes} B`;
+		const units = ['KB', 'MB', 'GB'];
+		let value = bytes;
+		let index = -1;
+		do {
+			value /= 1024;
+			index += 1;
+		} while (value >= 1024 && index < units.length - 1);
+		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+	}
+
+	function formatPicturesAndFiles(count: number): string {
+		if (count === 1) return '1 picture or file';
+		return `${count} pictures and files`;
+	}
+
+	function leftOutMissingMessage(count: number): string {
+		if (count === 1) return '1 clip was left out because its picture is missing.';
+		return `${count} clips were left out because their picture is missing.`;
+	}
+
+	async function handleExportHistory() {
+		if (exportBusy || importBusy) return;
+		exportBusy = true;
+		backupError = '';
+		backupMessage = '';
+		try {
+			const result = await TauriService.exportHistory(includeSensitive);
+			const leftOut =
+				result.left_out_missing > 0 ? ` ${leftOutMissingMessage(result.left_out_missing)}` : '';
+			backupMessage = `Exported ${result.entries} clip${result.entries === 1 ? '' : 's'} and ${formatPicturesAndFiles(result.blobs)} (${formatBytes(result.bytes)}) to ${result.path}${includeSensitive ? '' : ' Sensitive clips were left out.'}${leftOut}`;
+		} catch (e) {
+			console.error('Failed to export history:', e);
+			backupError = `History export failed: ${e}`;
+		} finally {
+			exportBusy = false;
+		}
+	}
+
+	function triggerImport() {
+		if (exportBusy || importBusy) return;
+		importInput?.click();
+	}
+
+	async function handleImportHistoryFile(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file || exportBusy || importBusy) return;
+		importBusy = true;
+		backupError = '';
+		backupMessage = '';
+		let token: string | null = null;
+		try {
+			const activeToken = await TauriService.beginHistoryImport();
+			token = activeToken;
+			await readBlobInChunks(file, IMPORT_CHUNK_BYTES, async (chunk) => {
+				await TauriService.appendHistoryImportChunk(activeToken, chunk);
+			});
+			const result = await TauriService.importHistory(activeToken);
+			token = null;
+			await loadEntries();
+			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${formatPicturesAndFiles(result.blobs)} verified).`;
+		} catch (e) {
+			console.error('Failed to import history:', e);
+			backupError = `History import failed: ${e}`;
+		} finally {
+			if (token) {
+				try {
+					await TauriService.cancelHistoryImport(token);
+				} catch {
+					// The backend removes the temporary file when import runs.
+				}
+			}
+			importBusy = false;
+		}
+	}
+
 	function normalizeServerUrl(url: string) {
 		return url.trim().replace(/\/+$/, '');
 	}
@@ -329,18 +416,6 @@
 		retentionPreview = null;
 		retentionApplied = '';
 		retentionError = '';
-	}
-
-	function formatBytes(bytes: number): string {
-		if (bytes < 1024) return `${bytes} B`;
-		const units = ['KB', 'MB', 'GB'];
-		let value = bytes;
-		let index = -1;
-		do {
-			value /= 1024;
-			index += 1;
-		} while (value >= 1024 && index < units.length - 1);
-		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 	}
 
 	async function loadStorageUsage() {
@@ -626,40 +701,6 @@
 		</div>
 
 		<div class="section-divider"></div>
-		<div class="section-label">Storage</div>
-		{#if storageUsage}
-			<div class="storage-usage" role="status">
-				<div>
-					{formatCount(storageUsage.total_entries)} clip{storageUsage.total_entries === 1 ? '' : 's'} use
-					{formatBytes(storageUsage.db_bytes +
-						storageUsage.wal_bytes +
-						storageUsage.shm_bytes +
-						storageUsage.blob_bytes)} on this device:
-					{formatBytes(storageUsage.text_bytes)} text, {formatBytes(storageUsage.blob_bytes)} pictures and files.
-				</div>
-				{#if storageUsage.missing_blobs > 0}
-					<div class="storage-warning">
-						{blobProblemText(storageUsage.missing_blobs, "missing and can't be pasted.")}
-					</div>
-				{/if}
-				{#if storageUsage.corrupt_blobs > 0}
-					<div class="storage-warning">
-						{blobProblemText(storageUsage.corrupt_blobs, 'damaged.')}
-					</div>
-				{/if}
-				{#if storageUsage.orphan_blobs > 0}
-					<div>
-						Leftover files without a clip: {formatCount(storageUsage.orphan_blobs)} ({formatBytes(storageUsage.orphan_blob_bytes)}).
-					</div>
-				{/if}
-			</div>
-		{:else if storageUsageError}
-			<div class="field-error" role="alert">{storageUsageError}</div>
-		{:else}
-			<div class="field-hint" role="status">Reading storage use...</div>
-		{/if}
-
-		<div class="section-divider"></div>
 		<div class="section-label">History Limits</div>
 		<div class="field-hint">
 			Copywraith removes old clips by itself when they pass a limit. 0 means no limit. Starred clips
@@ -720,6 +761,75 @@
 			<div class="retention-summary" role="status" bind:this={retentionSummaryEl}>
 				{formatRetentionPreview(retentionPreview, currentRetentionLimits())}
 			</div>
+		{/if}
+
+		<div class="section-divider"></div>
+		<div class="section-label">Storage</div>
+		{#if storageUsage}
+			<div class="storage-usage" role="status">
+				<div>
+					{formatCount(storageUsage.total_entries)} clip{storageUsage.total_entries === 1 ? '' : 's'} use
+					{formatBytes(storageUsage.db_bytes +
+						storageUsage.wal_bytes +
+						storageUsage.shm_bytes +
+						storageUsage.blob_bytes)} on this device:
+					{formatBytes(storageUsage.text_bytes)} text, {formatBytes(storageUsage.blob_bytes)} pictures and files.
+				</div>
+				{#if storageUsage.missing_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.missing_blobs, "missing and can't be pasted.")}
+					</div>
+				{/if}
+				{#if storageUsage.corrupt_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.corrupt_blobs, 'damaged.')}
+					</div>
+				{/if}
+				{#if storageUsage.orphan_blobs > 0}
+					<div>
+						Leftover files without a clip: {formatCount(storageUsage.orphan_blobs)} ({formatBytes(storageUsage.orphan_blob_bytes)}).
+					</div>
+				{/if}
+			</div>
+		{:else if storageUsageError}
+			<div class="field-error" role="alert">{storageUsageError}</div>
+		{:else}
+			<div class="field-hint" role="status">Reading storage use...</div>
+		{/if}
+
+		{#if !$isMobile}
+			<div class="section-divider"></div>
+			<div class="section-label">Backup</div>
+			<div class="field-hint backup-hint">
+				The file is readable by anyone who can open it. Passwords and tokens are left out
+				unless you tick the box.
+			</div>
+			<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
+				Include sensitive clips
+			</Checkbox>
+			<div class="settings-actions inline-actions">
+				<Button onclick={handleExportHistory} disabled={exportBusy || importBusy}>
+					{exportBusy ? 'Exporting...' : 'Export History'}
+				</Button>
+				<Button onclick={triggerImport} disabled={exportBusy || importBusy}>
+					{importBusy ? 'Importing...' : 'Import History'}
+				</Button>
+				<input
+					bind:this={importInput}
+					class="file-input"
+					type="file"
+					accept=".jsonl,application/json"
+					onchange={handleImportHistoryFile}
+					tabindex="-1"
+					aria-hidden="true"
+				/>
+			</div>
+			{#if backupError}
+				<div class="field-error" role="alert">{backupError}</div>
+			{/if}
+			{#if backupMessage}
+				<div class="backup-status" role="status">{backupMessage}</div>
+			{/if}
 		{/if}
 
 		<div class="section-divider"></div>
@@ -826,22 +936,12 @@
 		min-width: 0;
 	}
 
-	.retention-summary {
-		border: 1px solid #999;
-		background: #f5f5f5;
-		padding: 5px 6px;
-		font-size: 10px;
-		line-height: 1.35;
-		color: #333;
+	.backup-hint {
+		color: #8a2b00;
 	}
 
-	.storage-usage {
-		border: 1px solid #999;
-		background: #f5f5f5;
-		padding: 5px 6px;
-		font-size: 10px;
-		line-height: 1.45;
-		color: #333;
+	.file-input {
+		display: none;
 	}
 
 	.storage-warning {
@@ -849,16 +949,28 @@
 		font-weight: bold;
 	}
 
-	.mobile .storage-usage {
+	.retention-summary,
+	.storage-usage,
+	.backup-status {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.4;
+		color: #333;
+		overflow-wrap: anywhere;
+	}
+
+	.mobile .retention-summary,
+	.mobile .storage-usage,
+	.mobile .backup-status {
 		font-size: 16px;
 		line-height: 20px;
 		padding: 8px;
 	}
 
-	.mobile .retention-summary {
-		font-size: 16px;
-		line-height: 20px;
-		padding: 8px;
+	.mobile :global(.sys7-checkbox) {
+		min-height: 44px;
 	}
 
 	.shortcut-status {

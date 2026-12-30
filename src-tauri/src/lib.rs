@@ -85,6 +85,7 @@ pub fn run() {
                 .app_data_dir()
                 .expect("failed to get app data dir");
             std::fs::create_dir_all(&data_dir).expect("failed to create data dir");
+            commands::cleanup_history_import_temp_files(&data_dir);
 
             let storage =
                 Arc::new(storage::LocalStorage::new(&data_dir).expect("failed to init storage"));
@@ -192,6 +193,11 @@ pub fn run() {
             commands::get_storage_usage,
             commands::preview_retention,
             commands::apply_retention,
+            commands::export_history,
+            commands::begin_history_import,
+            commands::append_history_import_chunk,
+            commands::cancel_history_import,
+            commands::import_history,
             commands::reregister_shortcuts,
             commands::get_shortcut_status,
             commands::capture_clipboard,
