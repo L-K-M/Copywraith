@@ -12,6 +12,7 @@ const {
 	resolveShortcut,
 	isModKey,
 	isInteractiveControl,
+	isArrowKeyControl,
 	isTextEditingTarget,
 	isTypeToFilterKey
 } = keyboard.exports;
@@ -115,6 +116,20 @@ test('text fields and controls are told apart from list shortcuts', () => {
 	assert.equal(isInteractiveControl(fakeTarget('TR', { role: 'button' })), false);
 	assert.equal(isInteractiveControl(fakeTarget('BODY')), false);
 	assert.equal(isInteractiveControl(null), false);
+});
+
+test('only controls that use arrow keys keep them away from the list', () => {
+	assert.equal(isArrowKeyControl(fakeTarget('BUTTON')), false);
+	assert.equal(isArrowKeyControl(fakeTarget('A')), false);
+	assert.equal(isArrowKeyControl(fakeTarget('INPUT', { type: 'checkbox' })), false);
+	assert.equal(isArrowKeyControl(fakeTarget('BODY')), false);
+
+	assert.equal(isArrowKeyControl(fakeTarget('SELECT')), true);
+	assert.equal(isArrowKeyControl(fakeTarget('INPUT', { type: 'radio' })), true);
+	assert.equal(isArrowKeyControl(fakeTarget('INPUT', { type: 'range' })), true);
+	for (const role of ['menuitem', 'slider', 'tab', 'option', 'listbox']) {
+		assert.equal(isArrowKeyControl(fakeTarget('DIV', { role })), true, role);
+	}
 });
 
 test('printable keys can start type-to-filter without modifiers', () => {

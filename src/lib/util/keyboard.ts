@@ -83,9 +83,25 @@ export function isTextEditingTarget(target: FocusTarget | null | undefined): boo
 	return !NON_TEXT_INPUT_TYPES.has(type);
 }
 
+const ARROW_KEY_ROLES = new Set([
+	'menuitem',
+	'menuitemcheckbox',
+	'menuitemradio',
+	'menu',
+	'menubar',
+	'radio',
+	'slider',
+	'spinbutton',
+	'tab',
+	'tablist',
+	'option',
+	'listbox',
+	'combobox'
+]);
+
 /**
- * True for controls that own Enter/Space activation or arrow keys. The history
- * row (`tr role="button"`) is deliberately not included: it handles Enter and
+ * True for controls that own Enter/Space activation. The history row
+ * (`tr role="button"`) is deliberately not included: it handles Enter and
  * Space itself, while arrows and global shortcuts still act on the list.
  */
 export function isInteractiveControl(target: FocusTarget | null | undefined): boolean {
@@ -99,6 +115,25 @@ export function isInteractiveControl(target: FocusTarget | null | undefined): bo
 
 	const role = target.getAttribute?.('role')?.toLowerCase() ?? '';
 	return INTERACTIVE_ROLES.has(role);
+}
+
+/**
+ * True for controls whose native arrow keys must win over list movement:
+ * menus, selects, radio groups, sliders, tabs and spin buttons. Plain buttons,
+ * links and checkboxes do nothing with arrows, so list shortcuts stay active.
+ */
+export function isArrowKeyControl(target: FocusTarget | null | undefined): boolean {
+	if (!target) return false;
+
+	const tag = target.tagName?.toUpperCase() ?? '';
+	if (tag === 'SELECT') return true;
+	if (tag === 'INPUT') {
+		const type = (target.getAttribute?.('type') ?? 'text').toLowerCase();
+		return type === 'radio' || type === 'range';
+	}
+
+	const role = target.getAttribute?.('role')?.toLowerCase() ?? '';
+	return ARROW_KEY_ROLES.has(role);
 }
 
 /** A printable key with no command modifiers that can start the filter field. */

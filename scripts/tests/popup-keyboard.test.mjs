@@ -157,7 +157,7 @@ test('Enter on the list body still pastes the selected clip', () => {
 	assert.equal(event.prevented, 1);
 });
 
-test('Mod+digit still works while the filter field is focused, but not on a checkbox', () => {
+test('Mod+digit works while the filter field or a checkbox is focused', () => {
 	const filter = createPopup();
 	const inFilter = keyEvent({
 		key: '1',
@@ -169,12 +169,49 @@ test('Mod+digit still works while the filter field is focused, but not on a chec
 
 	const checkbox = createPopup();
 	const onCheckbox = keyEvent({
-		key: '1',
+		key: '2',
 		metaKey: true,
 		target: new FakeElement('INPUT', { type: 'checkbox' })
 	});
 	checkbox.handle(onCheckbox);
-	assert.deepEqual(checkbox.calls.pasteAt, []);
+	assert.deepEqual(checkbox.calls.pasteAt, [1]);
+});
+
+test('a focused button keeps list arrows, Mod shortcuts and type-to-filter', () => {
+	const popup = createPopup();
+	const star = new FakeElement('BUTTON');
+
+	const arrow = keyEvent({ key: 'ArrowDown', target: star });
+	popup.handle(arrow);
+	assert.deepEqual(popup.calls.move, [1]);
+	assert.equal(arrow.prevented, 1);
+
+	const mod2 = keyEvent({ key: '2', metaKey: true, target: star });
+	popup.handle(mod2);
+	assert.deepEqual(popup.calls.pasteAt, [1]);
+
+	const typing = keyEvent({ key: 'f', target: star });
+	popup.handle(typing);
+	assert.equal(typing.prevented, 1);
+
+	const enter = keyEvent({ key: 'Enter', target: star });
+	popup.handle(enter);
+	assert.equal(popup.calls.pasteSelected, 0);
+	assert.equal(enter.prevented, 0, 'Enter must activate the focused button');
+});
+
+test('arrow-key controls keep their own arrows', () => {
+	const popup = createPopup();
+	for (const target of [
+		new FakeElement('INPUT', { type: 'radio' }),
+		new FakeElement('DIV', { role: 'menuitem' }),
+		new FakeElement('DIV', { role: 'tab' })
+	]) {
+		const event = keyEvent({ key: 'ArrowDown', target });
+		popup.handle(event);
+		assert.equal(event.prevented, 0, target.tagName);
+	}
+	assert.deepEqual(popup.calls.move, []);
 });
 
 test('typing on the list starts filtering instead of pasting or moving', () => {

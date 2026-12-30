@@ -18,14 +18,15 @@
 		filterInput?.select();
 	}
 
-	/** Start a fresh filter with a printable key pressed outside the field. */
+	/** Append a printable key pressed outside the field and focus the filter. */
 	export function typeToFilter(character: string) {
 		if (!filterInput) return;
+		const nextValue = `${$filterText}${character}`;
 		filterInput.focus();
-		filterInput.value = character;
-		filterText.set(character);
+		filterInput.value = nextValue;
+		filterText.set(nextValue);
 		debouncedLoad();
-		filterInput.setSelectionRange(character.length, character.length);
+		filterInput.setSelectionRange(nextValue.length, nextValue.length);
 	}
 
 	function handleInput(e: Event) {

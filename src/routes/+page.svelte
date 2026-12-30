@@ -30,6 +30,7 @@
 	import {
 		isModKey,
 		resolveShortcut,
+		isArrowKeyControl,
 		isInteractiveControl,
 		isTextEditingTarget,
 		isTypeToFilterKey,
@@ -489,9 +490,8 @@
 
 		const target = e.target instanceof HTMLElement ? e.target : null;
 		const textEditing = isTextEditingTarget(target);
-		const interactive = isInteractiveControl(target);
-		// Text fields keep editing keys but still allow the app's Mod shortcuts.
-		const onControl = interactive && !textEditing;
+		const activationControl = isInteractiveControl(target);
+		const arrowControl = isArrowKeyControl(target);
 
 		// Escape hides the popup
 		if (e.key === 'Escape') {
@@ -528,7 +528,7 @@
 			!showSettings &&
 			!previewEntryId &&
 			!showShortcuts &&
-			!interactive
+			!textEditing
 		) {
 			e.preventDefault();
 			showShortcuts = true;
@@ -540,37 +540,45 @@
 			isModKey(e.key, $platform) &&
 			!showSettings &&
 			!previewEntryId &&
-			!showShortcuts &&
-			!onControl
+			!showShortcuts
 		) {
 			quickKeysVisible = true;
 		}
 
-		// List shortcuts act on the history, not on an open dialog or a focused control.
-		const shortcut =
-			e.defaultPrevented || showSettings || previewEntryId || showShortcuts || onControl
+		let shortcut =
+			e.defaultPrevented || showSettings || previewEntryId || showShortcuts
 				? null
 				: resolveShortcut(e, {
 						platform: $platform,
 						inTextField: textEditing,
 						filterEmpty: !$filterText
 					});
+		// Enter variants belong to a focused button, link, menu item or field.
+		if (shortcut?.type === 'paste-plaintext' && activationControl) shortcut = null;
+		// Arrows, Home/End and Page keys belong to controls that use them.
+		if (
+			shortcut &&
+			(shortcut.type === 'move' || shortcut.type === 'select-edge') &&
+			arrowControl
+		) {
+			shortcut = null;
+		}
 		if (shortcut) {
 			e.preventDefault();
 			runShortcut(shortcut);
 			return;
 		}
 
-		// Buttons and menu items own Enter/Space and arrow keys; text fields own typing.
-		if (textEditing || interactive) {
-			return;
-		}
+		// Text fields keep typing, arrows and Enter; their Mod shortcuts already ran.
+		if (textEditing) return;
 
 		if (isTypeToFilterKey(e)) {
 			e.preventDefault();
 			filterBar?.typeToFilter(e.key);
 			return;
 		}
+
+		if (arrowControl) return;
 
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
@@ -585,6 +593,7 @@
 		}
 
 		if (e.key === 'Enter') {
+			if (activationControl) return;
 			e.preventDefault();
 			if (!e.repeat) pasteSelectedEntry();
 		}
