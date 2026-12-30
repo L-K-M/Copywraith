@@ -872,10 +872,16 @@ fn start_sync_loop(
         let mut current_interval = BASE_INTERVAL_SECS;
 
         loop {
-            // Push local unsynced entries first
-            sync_client.sync_unsynced_entries(&storage).await;
+            // Start pushing local unsynced entries without waiting. A slow
+            // upload must not hold up pulling entries from other devices; the
+            // push lock makes extra passes while one batch runs return at once.
+            let push_client = sync_client.clone();
+            let push_storage = storage.clone();
+            let _ = tauri::async_runtime::spawn(async move {
+                push_client.sync_unsynced_entries(&push_storage).await;
+            });
 
-            // Then pull entries created on other devices
+            // Pull entries created on other devices while the push runs.
             match sync_client.pull_new_entries(&storage).await {
                 Ok(result) => {
                     let _ = app.emit("sync-endpoint-status", &result.endpoint_status);

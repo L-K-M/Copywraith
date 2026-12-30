@@ -779,57 +779,36 @@ pub async fn sync_now(
         "sync-endpoint-status",
         sync::checking_status_for_configured_endpoint(
             configured_endpoint.as_ref(),
-            "Pushing local unsynced entries to the server.",
+            "Pushing local unsynced entries and pulling remote ones.",
         ),
     );
 
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        sync_client.sync_unsynced_entries(&storage),
-    )
-    .await
-    .is_err()
-    {
-        let status = configured_endpoint
-            .as_ref()
-            .map(|endpoint| {
-                sync::SyncEndpointStatus::unreachable_endpoint(
-                    endpoint,
-                    "Timed out while pushing local unsynced entries.",
-                )
-            })
-            .unwrap_or_else(|| sync::checking_status(&storage, "No configured server endpoint."));
-        let _ = app.emit("sync-endpoint-status", &status);
-        return Ok(sync::PullSyncResult {
-            pulled: 0,
-            endpoint_status: status,
-        });
-    }
-
-    let _ = app.emit(
-        "sync-endpoint-status",
-        sync::checking_status_for_configured_endpoint(
-            configured_endpoint.as_ref(),
-            "Pulling remote entries from the server.",
-        ),
-    );
-
-    let pull_result = tokio::time::timeout(
+    // Push and pull run side by side with their own deadlines: a slow upload
+    // must not stop remote entries from being pulled in the same manual sync.
+    let push_future = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            sync_client.sync_unsynced_entries(&storage),
+        )
+        .await
+        .is_err()
+    };
+    let pull_future = tokio::time::timeout(
         std::time::Duration::from_secs(35),
         sync_client.pull_new_entries(&storage),
-    )
-    .await;
+    );
+    let (push_timed_out, pull_result) = tokio::join!(push_future, pull_future);
 
     match pull_result {
         Err(_) => {
+            let message = if push_timed_out {
+                "Timed out while pulling remote entries and pushing local ones."
+            } else {
+                "Timed out while pulling remote entries."
+            };
             let status = configured_endpoint
                 .as_ref()
-                .map(|endpoint| {
-                    sync::SyncEndpointStatus::unreachable_endpoint(
-                        endpoint,
-                        "Timed out while pulling remote entries.",
-                    )
-                })
+                .map(|endpoint| sync::SyncEndpointStatus::unreachable_endpoint(endpoint, message))
                 .unwrap_or_else(|| {
                     sync::checking_status(&storage, "No configured server endpoint.")
                 });
@@ -839,7 +818,16 @@ pub async fn sync_now(
                 endpoint_status: status,
             })
         }
-        Ok(Ok(result)) => {
+        Ok(Ok(mut result)) => {
+            if push_timed_out {
+                const PUSH_TIMEOUT: &str =
+                    "Local entries were still uploading when the push timed out.";
+                result.endpoint_status.message =
+                    Some(match result.endpoint_status.message.take() {
+                        Some(existing) => format!("{existing} {PUSH_TIMEOUT}"),
+                        None => PUSH_TIMEOUT.to_string(),
+                    });
+            }
             let _ = app.emit("sync-endpoint-status", &result.endpoint_status);
             if result.pulled > 0 {
                 let _ = app.emit("clipboard-updated", ());
