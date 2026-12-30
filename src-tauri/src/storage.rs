@@ -698,13 +698,7 @@ impl LocalStorage {
         }
         // Write the complete file beside the destination and rename it over
         // the old copy, so a program still reading the old file never sees a
-        // half-written one. Windows cannot rename over an existing file.
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
+        // half-written one.
         if let Err(error) = std::fs::rename(&temporary, &path) {
             let _ = std::fs::remove_file(&temporary);
             return Err(error.into());
