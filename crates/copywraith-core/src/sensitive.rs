@@ -713,11 +713,11 @@ fn contains_sensitive_path(path: &str) -> bool {
 
     folders
         .iter()
-        .any(|part| !is_windows_drive(part) && check_standalone_generated_secret(part))
+        .any(|part| !is_windows_drive(part) && path_component_is_sensitive(part))
         || (!is_windows_drive(last)
             && (contains_sensitive_file_path(last) || {
                 let stem = strip_extension(last);
-                !stem.is_empty() && check_standalone_generated_secret(stem)
+                !stem.is_empty() && path_component_is_sensitive(stem)
             }))
 }
 
@@ -731,6 +731,99 @@ fn strip_extension(name: &str) -> &str {
         Some(index) if index > 0 => &name[..index],
         _ => name,
     }
+}
+
+/// A single path component is ordinary when it is a UUID, a reverse-domain
+/// name, a plain hex build-folder name, or breaks at `_`, `-`, `.` or space
+/// into words, numbers, short mixed pieces and hex pieces. A longer random
+/// mix is not ordinary and is then checked with the standalone rule.
+fn path_component_is_sensitive(component: &str) -> bool {
+    if is_uuid_component(component) || is_reverse_domain_name(component) {
+        return false;
+    }
+
+    for piece in component.split(['_', '-', '.', ' ']) {
+        if piece.is_empty() || is_ordinary_path_piece(piece) {
+            continue;
+        }
+        if is_long_random_mix(piece) || check_standalone_generated_secret(piece) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_uuid_component(component: &str) -> bool {
+    let groups: Vec<&str> = component.split('-').collect();
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    groups.len() == GROUPS.len()
+        && groups.iter().zip(GROUPS).all(|(group, len)| {
+            group.len() == len && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn is_reverse_domain_name(component: &str) -> bool {
+    let labels: Vec<&str> = component.split('.').collect();
+    labels.len() >= 3
+        && labels[0].chars().all(|ch| ch.is_ascii_alphabetic())
+        && labels.iter().all(|label| {
+            label
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+                && label
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
+                && label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
+}
+
+fn is_ordinary_path_piece(piece: &str) -> bool {
+    let mut has_letter = false;
+    let mut has_digit = false;
+    let mut transitions = 0usize;
+    let mut previous_was_digit: Option<bool> = None;
+
+    for ch in piece.chars() {
+        let is_digit = ch.is_numeric();
+        let is_letter = ch.is_alphabetic();
+        if !is_digit && !is_letter {
+            return false;
+        }
+        if is_digit {
+            has_digit = true;
+        } else {
+            has_letter = true;
+        }
+        if previous_was_digit.is_some_and(|previous| previous != is_digit) {
+            transitions += 1;
+        }
+        previous_was_digit = Some(is_digit);
+    }
+
+    if !has_letter || !has_digit {
+        return true;
+    }
+    if is_plain_hex_name(piece) {
+        return true;
+    }
+    if piece.chars().count() <= 7 {
+        return true;
+    }
+    transitions <= 2
+}
+
+fn is_plain_hex_name(piece: &str) -> bool {
+    piece.len() >= 4 && piece.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_long_random_mix(piece: &str) -> bool {
+    piece.chars().count() > 7
+        && piece.chars().all(|ch| ch.is_alphanumeric())
+        && !is_plain_hex_name(piece)
 }
 
 fn looks_like_url(candidate: &str) -> bool {
@@ -1038,6 +1131,13 @@ mod tests {
             "/etc/myapp/app.conf",
             "/usr/local/share/Report-2026.pdf",
             "/var/log/syslog",
+            "/Users/example/Library/Caches/com.example.App/3F2504E0-4F89-11D3-9A0C-0305E82C3301/data.bin",
+            "/Users/example/Library/Caches/com.example.App/3f2504e0-4f89-11d3-9a0c-0305e82c3301/data.bin",
+            "/Users/example/Library/Caches/com.example.Application2026/data.bin",
+            "/tmp/libserde-1a2b3c4d5e6f7a8b/out.txt",
+            "/Users/example/Downloads/Rechnung_2026-12-30_Nr4711.pdf",
+            "/Users/example/Documents/Bewerbung_Mueller_v2Final.docx",
+            "D:\\Fotos\\2026-12-30\\IMG_20261230_034112.jpg",
         ] {
             assert!(!contains_sensitive_data(path), "{path}");
         }
@@ -1056,6 +1156,8 @@ mod tests {
             "~/projects/site/.env\nAPI_KEY=9f8e7d6c5b4a39281706f5e4d3c2b1a0",
             "// config/db/settings.js\nconst password = 'q7(Kd;x2]Lw!9';",
             "/Users/example/Documents/list.txt\nCard: 4111 1111 1111 1111",
+            "/tmp/x7Kp-2mQz_9Lw4Tn8R",
+            "/Users/example/keys/AbC7dEf9GhI2jKl5.txt",
         ] {
             assert!(contains_sensitive_data(path), "{path}");
         }

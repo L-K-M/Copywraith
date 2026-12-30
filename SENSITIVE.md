@@ -118,8 +118,12 @@ entropy/heuristic checks. Categories include:
   still run, so a file listing or config snippet containing a password, key or
   card number remains sensitive. A single-token plain-text path (`/…`, `~/…`,
   Windows drive, UNC network share, `file://…`, with at least two separators)
-  is checked component by component: each folder name and the file name
-  without its last extension is tested with the standalone rule. Root-relative
+  is checked component by component. Folder names and the file name without
+  its last extension are ordinary when they are a UUID in either case, a
+  reverse-domain name, a plain hex build-folder name, or split at `_`, `-`,
+  `.` or space into words, numbers, short letter/digit mixes up to seven
+  characters and hex pieces. A longer random mix such as `9Lw4Tn8R` is then
+  checked with the standalone rule. Root-relative
   `/…` paths need a known first folder (`Users`, `home`, `root`, `tmp`, `var`,
   `etc`, `opt`, `usr`, `srv`, `mnt`, `media`, `private`, `Volumes`,
   `Applications`, `Library`, `System`, `storage`, `sdcard`, `data` and other
