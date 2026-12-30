@@ -8,6 +8,9 @@ mod models;
 mod native_clipboard;
 #[cfg(desktop)]
 mod paste;
+
+#[cfg(desktop)]
+mod shortcuts;
 mod storage;
 mod sync;
 mod window_activity;
@@ -264,8 +267,11 @@ pub fn run() {
 }
 
 #[cfg(desktop)]
-pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+pub fn register_shortcuts(
+    app: &tauri::AppHandle,
+    settings: &models::Settings,
+) -> models::ShortcutStatus {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
     // Unregister all existing shortcuts first
     let _ = app.global_shortcut().unregister_all();
@@ -288,82 +294,53 @@ pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
             outcome.status.mechanism,
             outcome.status.message
         );
-        if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(mut status) = state.shortcut_status.lock() {
-                *status = outcome.status;
-            }
-        }
         if !outcome.use_in_process {
-            return;
+            return remember_shortcut_status(app, outcome.status);
         }
     }
 
-    let shortcut_toggle = &settings.shortcut_toggle_popup;
-    let shortcut_starred = &settings.shortcut_starred_popup;
-    let shortcut_plaintext = &settings.shortcut_paste_plaintext;
-    let toggle_and_starred_conflict = !shortcut_toggle.is_empty()
-        && !shortcut_starred.is_empty()
-        && shortcut_toggle.eq_ignore_ascii_case(shortcut_starred);
+    // Every accelerator is checked before any is registered, and one the
+    // system refuses is reported instead of being logged away.
+    let bindings = shortcuts::register(app, settings);
+    remember_shortcut_status(
+        app,
+        models::ShortcutStatus {
+            mechanism: "in_process".to_string(),
+            message: String::new(),
+            commands: Vec::new(),
+            bindings,
+        },
+    )
+}
 
-    if !shortcut_toggle.is_empty() {
-        let app_handle = app.clone();
-        app.global_shortcut()
-            .on_shortcut(shortcut_toggle.as_str(), move |_app, _shortcut, event| {
-                // Use Released to avoid key-repeat firing open->close while
-                // modifiers are still held.
-                if event.state == ShortcutState::Released {
-                    paste::remember_frontmost_app(&app_handle);
-                    let _ = toggle_popup(&app_handle, false, true);
-                }
-            })
-            .unwrap_or_else(|e| {
-                log::warn!("Failed to register {}: {}", shortcut_toggle, e);
-            });
+/// Keep the last answer for the Settings dialog and hand it back to the caller.
+#[cfg(desktop)]
+fn remember_shortcut_status(
+    app: &tauri::AppHandle,
+    status: models::ShortcutStatus,
+) -> models::ShortcutStatus {
+    // A refused registration was logged with the system's reason when it happened.
+    for binding in status.bindings.iter().filter(|binding| {
+        binding.problem.is_some() && binding.problem != Some(models::ShortcutProblem::Refused)
+    }) {
+        log::warn!(
+            "The shortcut for {:?} ({}) is not in effect: {:?}",
+            binding.action,
+            binding.accelerator,
+            binding.problem
+        );
     }
 
-    if !shortcut_starred.is_empty() {
-        if toggle_and_starred_conflict {
-            log::warn!(
-                "Skipping starred popup shortcut because it matches toggle shortcut ({})",
-                shortcut_starred
-            );
-        } else {
-            let app_handle = app.clone();
-            app.global_shortcut()
-                .on_shortcut(shortcut_starred.as_str(), move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Released {
-                        paste::remember_frontmost_app(&app_handle);
-                        let _ = toggle_popup(&app_handle, true, true);
-                    }
-                })
-                .unwrap_or_else(|e| {
-                    log::warn!("Failed to register {}: {}", shortcut_starred, e);
-                });
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut current) = state.shortcut_status.lock() {
+            *current = status.clone();
         }
     }
-
-    if !shortcut_plaintext.is_empty() {
-        let app_handle = app.clone();
-        app.global_shortcut()
-            .on_shortcut(
-                shortcut_plaintext.as_str(),
-                move |_app, _shortcut, event| {
-                    // Fire on release so the synthetic Ctrl/Cmd+V does not
-                    // arrive while this shortcut's modifiers are still held.
-                    if event.state == ShortcutState::Released {
-                        paste::remember_frontmost_app(&app_handle);
-                        paste::paste_most_recent_plaintext(&app_handle);
-                    }
-                },
-            )
-            .unwrap_or_else(|e| {
-                log::warn!("Failed to register {}: {}", shortcut_plaintext, e);
-            });
-    }
+    status
 }
 
 #[cfg(desktop)]
-fn toggle_popup(
+pub(crate) fn toggle_popup(
     app: &tauri::AppHandle,
     starred_only: bool,
     from_shortcut: bool,

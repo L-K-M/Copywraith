@@ -1,0 +1,45 @@
+{
+  "alone": [
+    "F1",
+    "F9",
+    "F13",
+    "F24",
+    "Shift+F5",
+    "Insert",
+    "PrintScreen",
+    "ScrollLock"
+  ],
+  "needs_a_modifier": [
+    "V",
+    "Shift+V",
+    "5",
+    "Comma",
+    "Space",
+    "Enter",
+    "Tab",
+    "Backspace",
+    "Delete",
+    "ArrowUp",
+    "ArrowLeft",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Escape",
+    "CapsLock",
+    "Numpad0",
+    "NumpadEnter"
+  ],
+  "with_a_modifier": [
+    "Ctrl+V",
+    "CmdOrCtrl+Shift+Digit1",
+    "Alt+Comma",
+    "Super+Space",
+    "Ctrl+Enter",
+    "CmdOrCtrl+Backspace",
+    "Ctrl+Home",
+    "Alt+PageDown",
+    "Ctrl+Numpad0",
+    "Ctrl+NumpadEnter"
+  ]
+}

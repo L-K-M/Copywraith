@@ -1591,9 +1591,10 @@ pub async fn apply_retention(
 
 #[tauri::command]
 pub async fn update_settings(
+    #[allow(unused_variables)] app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: SettingsUpdate,
-) -> Result<(), String> {
+) -> Result<crate::models::UpdateSettingsResult, String> {
     let previous = state.storage.get_settings();
     let settings = settings.apply_to(&previous);
     sync::validate_settings_urls(&settings)?;
@@ -1616,9 +1617,22 @@ pub async fn update_settings(
         }
     }
 
-    Ok(())
+    // The desktop registers the new shortcuts here, so that one the system
+    // refuses can be replaced before this call answers.
+    #[cfg(desktop)]
+    {
+        crate::shortcuts::register_saved(&app, &state.storage, &settings, &previous)
+    }
+
+    #[cfg(mobile)]
+    {
+        Ok(crate::models::UpdateSettingsResult::default())
+    }
 }
 
+/// Register the saved shortcuts again. `update_settings` already does this
+/// after it saves, so this is only needed after the stored Settings changed
+/// some other way.
 #[tauri::command]
 pub async fn reregister_shortcuts(
     #[allow(unused_variables)] app: tauri::AppHandle,
@@ -1649,6 +1663,7 @@ pub async fn get_shortcut_status(
         mechanism: "unsupported".to_string(),
         message: "Global shortcuts are desktop-only.".to_string(),
         commands: Vec::new(),
+        bindings: Vec::new(),
     };
 
     #[cfg(target_os = "linux")]

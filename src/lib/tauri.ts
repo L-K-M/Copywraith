@@ -9,7 +9,8 @@ import type {
 	Settings,
 	SettingsUpdate,
 	ShortcutStatus,
-	StorageUsage
+	StorageUsage,
+	UpdateSettingsResult
 } from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
@@ -139,8 +140,13 @@ export class TauriService {
 		return await invoke('get_storage_usage');
 	}
 
-	static async updateSettings(settings: SettingsUpdate): Promise<void> {
-		await invoke('update_settings', { settings });
+	/**
+	 * Save the settings. On the desktop this also registers the shortcuts; the
+	 * answer names the ones the system refused, whose earlier keys are kept.
+	 */
+	static async updateSettings(settings: SettingsUpdate): Promise<UpdateSettingsResult> {
+		const result: UpdateSettingsResult | null = await invoke('update_settings', { settings });
+		return result ?? { kept_shortcuts: [] };
 	}
 
 	static async previewRetention(
@@ -178,6 +184,7 @@ export class TauriService {
 		return await invoke('cancel_history_import', { token });
 	}
 
+	/** Register the stored shortcuts again, without saving anything. */
 	static async reregisterShortcuts(): Promise<void> {
 		await invoke('reregister_shortcuts');
 	}
