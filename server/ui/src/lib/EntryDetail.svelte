@@ -251,9 +251,9 @@
 		border: 1px solid #000;
 		background: #fff;
 		color: #000;
-		padding: 4px 10px;
-		font: inherit;
-		font-size: 14px;
+		padding: 5px 12px;
+		font-family: inherit;
+		font-size: 18px;
 		line-height: 1.2;
 		cursor: pointer;
 	}
@@ -268,12 +268,20 @@
 		outline-offset: 2px;
 	}
 
+	@media (max-width: 720px) {
+		.view-tab {
+			min-height: 40px;
+			padding: 8px 12px;
+		}
+	}
+
 	.text-content {
 		font-family: 'Monaco', 'Courier New', monospace !important;
 		font-size: 12px;
 		line-height: 1.45;
 		white-space: pre-wrap;
-		word-break: break-all;
+		overflow-wrap: anywhere;
+		word-break: normal;
 		background: #f5f5f5;
 		border: 1px inset;
 		padding: 8px;
@@ -291,7 +299,8 @@
 		font-size: 12px;
 		line-height: 1.5;
 		white-space: pre-wrap;
-		word-break: break-all;
+		overflow-wrap: anywhere;
+		word-break: normal;
 		max-height: min(40dvh, 420px);
 		overflow-y: auto;
 	}
