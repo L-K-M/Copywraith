@@ -847,20 +847,21 @@ pub async fn sync_now(
             Ok(result)
         }
         Ok(Err(e)) => {
+            let message = sync::redact_url_credentials(&e.to_string());
             let fallback_status = configured_endpoint
                 .as_ref()
                 .map(|endpoint| {
-                    sync::SyncEndpointStatus::unreachable_endpoint(endpoint, e.to_string())
+                    sync::SyncEndpointStatus::unreachable_endpoint(endpoint, message.clone())
                 })
                 .unwrap_or_else(|| sync::SyncEndpointStatus {
                     state: sync::SyncState::Unreachable,
                     role: None,
                     url: None,
-                    message: Some(e.to_string()),
+                    message: Some(message.clone()),
                     checked_at: Some(chrono::Utc::now().to_rfc3339()),
                 });
             let _ = app.emit("sync-endpoint-status", &fallback_status);
-            Err(e.to_string())
+            Err(message)
         }
     }
 }
@@ -995,6 +996,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 #[tauri::command]
 pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
     let previous = state.storage.get_settings();
+    sync::validate_settings_urls(&settings)?;
     state
         .storage
         .save_settings(&settings)
