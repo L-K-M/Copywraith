@@ -22,7 +22,7 @@ use crate::models::{
 };
 
 const ENTRY_SELECT_COLUMNS: &str =
-    "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
+    "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at, sensitive_override";
 
 /// Prefix of in-progress blob writes waiting for an atomic rename.
 const BLOB_TEMP_PREFIX: &str = ".tmp-";
@@ -127,7 +127,9 @@ fn export_entry_record(entry: ClipboardEntry, local_only: bool) -> ExportEntryRe
         .flavors
         .clone()
         .merge_legacy(content_type, entry.text_content.as_deref());
-    let sensitive = entry.sensitive || resolved.contains_sensitive_data();
+    // The entry comes from row_to_entry: detection and the answer given on this
+    // device are already in it.
+    let sensitive = entry.sensitive;
     ExportEntryRecord {
         record_type: "entry".to_string(),
         id: entry.id,
@@ -397,6 +399,25 @@ pub struct FailedSyncEntry {
 /// How many remembered failed clips are kept; the oldest are dropped first.
 pub const MAX_FAILED_SYNC_ENTRIES: usize = 500;
 
+/// Combine automatic detection with the person's device-local answer.
+///
+/// `None` keeps the historical conservative behavior: either the stored or the
+/// freshly detected classification can mark an entry. An explicit answer is
+/// authoritative in both directions, so clearing a false positive is not undone
+/// the next time the row is read.
+fn effective_sensitive(stored: bool, user_override: Option<bool>, detected: bool) -> bool {
+    user_override.unwrap_or(stored || detected)
+}
+
+fn parse_sensitive_override(value: Option<i32>) -> rusqlite::Result<Option<bool>> {
+    match value {
+        None => Ok(None),
+        Some(0) => Ok(Some(false)),
+        Some(1) => Ok(Some(true)),
+        Some(value) => Err(rusqlite::Error::IntegralValueOutOfRange(13, value.into())),
+    }
+}
+
 /// Parse a SQLite row (with the standard entry SELECT columns) into a ClipboardEntry.
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
     let content_type = row
@@ -411,7 +432,13 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
         file_list: None,
     }
     .merge_legacy(content_type, legacy_text_content.as_deref());
-    let sensitive = row.get::<_, i32>(10)? != 0 || flavors.contains_sensitive_data();
+    let stored_sensitive = row.get::<_, i32>(10)? != 0;
+    let user_override = parse_sensitive_override(row.get(13)?)?;
+    let sensitive = effective_sensitive(
+        stored_sensitive,
+        user_override,
+        flavors.contains_sensitive_data(),
+    );
 
     Ok(ClipboardEntry {
         id: row.get(0)?,
@@ -793,6 +820,7 @@ impl LocalStorage {
                 source_app TEXT,
                 starred INTEGER DEFAULT 0,
                 sensitive INTEGER DEFAULT 0,
+                sensitive_override INTEGER CHECK (sensitive_override IN (0, 1)),
                 synced INTEGER DEFAULT 0,
                 star_changed INTEGER DEFAULT 0,
                 local_only INTEGER DEFAULT 0,
@@ -825,6 +853,13 @@ impl LocalStorage {
 
         // Migration: add sensitive column if missing (existing databases)
         ensure_entries_column(&conn, "sensitive", "INTEGER DEFAULT 0")?;
+        // Device-local answer to sensitivity detection: NULL means automatic,
+        // 0 means explicitly not sensitive, and 1 means explicitly sensitive.
+        ensure_entries_column(
+            &conn,
+            "sensitive_override",
+            "INTEGER CHECK (sensitive_override IN (0, 1))",
+        )?;
 
         ensure_entries_column(&conn, "text_plain", "TEXT")?;
         ensure_entries_column(&conn, "text_html", "TEXT")?;
@@ -946,7 +981,8 @@ impl LocalStorage {
         let now = Utc::now();
         let id = Ulid::generate().to_string();
 
-        let sensitive = resolved_flavors.contains_sensitive_data();
+        let sensitive =
+            effective_sensitive(false, None, resolved_flavors.contains_sensitive_data());
         let synced = if local_only { 1 } else { 0 };
 
         db.execute(
@@ -1017,7 +1053,8 @@ impl LocalStorage {
         let resolved_flavors = flavors.clone().merge_legacy(content_type, None);
         let legacy_text_content = resolved_flavors.to_legacy_text_content(content_type);
         let search_text = resolved_flavors.best_plain_text();
-        let sensitive = resolved_flavors.contains_sensitive_data();
+        let sensitive =
+            effective_sensitive(false, None, resolved_flavors.contains_sensitive_data());
 
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -1132,6 +1169,20 @@ impl LocalStorage {
             params![if starred { 1 } else { 0 }, id],
         )?;
         Ok(())
+    }
+
+    /// Record the person's sensitivity decision for one entry on this device.
+    ///
+    /// This deliberately does not touch `synced` or `updated_at`: the decision
+    /// is device-local presentation metadata, not part of the synchronized
+    /// entry. Returns false when no entry has the id.
+    pub fn set_sensitive_override(&self, id: &str, sensitive: bool) -> anyhow::Result<bool> {
+        let db = self.db.lock().unwrap();
+        let rows = db.execute(
+            "UPDATE entries SET sensitive_override = ?1 WHERE id = ?2",
+            params![sensitive as i32, id],
+        )?;
+        Ok(rows > 0)
     }
 
     pub fn get_entries(
@@ -3095,6 +3146,123 @@ mod tests {
                 params![when.to_rfc3339(), id],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn effective_sensitive_combines_detection_and_the_local_answer() {
+        for (stored, answer, detected, expected) in [
+            (false, None, false, false),
+            (true, None, false, true),
+            (false, None, true, true),
+            (true, None, true, true),
+            (false, Some(false), true, false),
+            (true, Some(false), true, false),
+            (false, Some(true), false, true),
+            (true, Some(true), false, true),
+        ] {
+            assert_eq!(
+                effective_sensitive(stored, answer, detected),
+                expected,
+                "stored={stored} answer={answer:?} detected={detected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sensitive_answer_survives_rereading_heuristic_text() {
+        let (_dir, storage) = temp_storage();
+        let entry = insert_text(&storage, "password=hunter2");
+        assert!(entry.sensitive, "the test text must start out detected");
+
+        assert!(storage.set_sensitive_override(&entry.id, false).unwrap());
+        let stored = storage.get_entry(&entry.id).unwrap().unwrap();
+        assert!(!stored.sensitive);
+
+        drop(storage);
+        let reopened = LocalStorage::new(_dir.path()).unwrap();
+        assert!(!reopened.get_entry(&entry.id).unwrap().unwrap().sensitive);
+    }
+
+    #[test]
+    fn marking_ordinary_text_sensitive_survives_reopening() {
+        let (_dir, storage) = temp_storage();
+        let entry = insert_text(&storage, "ordinary meeting note");
+        assert!(!entry.sensitive);
+
+        assert!(storage.set_sensitive_override(&entry.id, true).unwrap());
+        assert!(storage.get_entry(&entry.id).unwrap().unwrap().sensitive);
+
+        drop(storage);
+        let reopened = LocalStorage::new(_dir.path()).unwrap();
+        assert!(reopened.get_entry(&entry.id).unwrap().unwrap().sensitive);
+    }
+
+    #[test]
+    fn a_sensitive_answer_is_device_local_and_does_not_requeue_sync() {
+        let (_dir, storage) = temp_storage();
+        let entry = insert_text(&storage, "password=hunter2");
+        assert!(storage
+            .mark_synced_if_unchanged(&entry.id, entry.updated_at)
+            .unwrap());
+        let before = storage.get_entry(&entry.id).unwrap().unwrap();
+
+        assert!(storage.set_sensitive_override(&entry.id, false).unwrap());
+
+        let after = storage.get_entry(&entry.id).unwrap().unwrap();
+        assert_eq!(after.updated_at, before.updated_at);
+        assert!(storage.get_unsynced_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_copies_and_pulls_keep_the_answer_with_that_clip() {
+        let (_dir, storage) = temp_storage();
+        let flavors = text_flavors("password=hunter2");
+        let hash = flavors.payload_hash(ContentType::Text, None);
+        let entry = storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .unwrap();
+        assert!(storage.set_sensitive_override(&entry.id, false).unwrap());
+
+        // Copying exactly the same clip again only moves the row; it must not
+        // discard the person's answer.
+        assert!(storage
+            .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+            .unwrap()
+            .is_none());
+        assert!(!storage.get_entry(&entry.id).unwrap().unwrap().sensitive);
+
+        // Pulling the same payload under the server's id is idempotent too.
+        assert!(!storage
+            .insert_remote_entry(
+                RemoteEntryIdentity {
+                    id: "01JQZ0R00000000000000000S1",
+                    created_at: ts("2026-07-01T10:00:00Z"),
+                    updated_at: ts("2026-07-01T10:00:00Z"),
+                },
+                ContentType::Text,
+                &flavors,
+                None,
+                &hash,
+                None,
+                false,
+            )
+            .unwrap());
+        assert!(!storage.get_entry(&entry.id).unwrap().unwrap().sensitive);
+        assert_eq!(storage.get_entries(10, 0, false, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_sensitive_answer_does_not_leak_to_a_different_clip() {
+        let (_dir, storage) = temp_storage();
+        let first = insert_text(&storage, "password=hunter2");
+        assert!(storage.set_sensitive_override(&first.id, false).unwrap());
+
+        let similar = insert_text(&storage, "password=hunter3");
+        let ordinary = insert_text(&storage, "ordinary note");
+
+        assert!(storage.get_entry(&similar.id).unwrap().unwrap().sensitive);
+        assert!(!storage.get_entry(&ordinary.id).unwrap().unwrap().sensitive);
     }
 
     #[test]

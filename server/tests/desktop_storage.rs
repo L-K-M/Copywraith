@@ -53,6 +53,36 @@ fn legacy_desktop_database_preserves_ids_and_sync_state() {
 }
 
 #[test]
+fn v0_4_1_desktop_database_gains_a_nullable_sensitive_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copywraith.db");
+    std::fs::write(&path, include_bytes!("fixtures/desktop-v0.4.1.db")).unwrap();
+    let id = "01M1RKPBQ7JNSQ9DWFTYZT8QZA";
+
+    let db = LocalStorage::new(dir.path()).unwrap();
+    let before = db.get_entry(id).unwrap().unwrap();
+    assert!(before.sensitive, "the v0.4.1 row starts out detected");
+
+    // The migration adds the answer column without answering for the user.
+    let answer: Option<i32> = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT sensitive_override FROM entries WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(answer, None);
+
+    assert!(db.set_sensitive_override(id, false).unwrap());
+    assert!(!db.get_entry(id).unwrap().unwrap().sensitive);
+    drop(db);
+
+    let reopened = LocalStorage::new(dir.path()).unwrap();
+    assert!(!reopened.get_entry(id).unwrap().unwrap().sensitive);
+}
+
+#[test]
 fn migration_preserves_existing_sensitive_flags() {
     let legacy: ClipboardEntry = serde_json::from_str(include_str!("fixtures/entry.json")).unwrap();
 

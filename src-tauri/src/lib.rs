@@ -218,7 +218,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_entries,
             commands::get_entry_text,
+            commands::reveal_entry_text,
             commands::get_entry_image,
+            commands::reveal_entry_image,
+            commands::set_entry_sensitive,
             commands::toggle_star,
             commands::delete_entry,
             commands::restore_entry,
