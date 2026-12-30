@@ -34,7 +34,7 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
     apiKey: String?
   ) {
     this.callback = callback
-    this.callingPackage = callingPackage?.takeIf { it.isNotBlank() } ?: "ch.lkmc.copywraith"
+    this.callingPackage = resolveCallingPackage(callingPackage)
     this.primaryServerUrl = normalizeBaseUrl(primaryServerUrl)
     this.fallbackServerUrl = normalizeBaseUrl(fallbackServerUrl)
     this.apiKey = apiKey.orEmpty()
@@ -92,9 +92,9 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
   }
 
   override fun readCurrentText(callingPackage: String?): String {
-    if (!callingPackage.isNullOrBlank()) {
-      this.callingPackage = callingPackage
-    }
+    // The app passes its own package here, but the service runs as shell or
+    // root, so resolve the package that belongs to that UID instead.
+    this.callingPackage = resolveCallingPackage(callingPackage)
     return readClipboardText() ?: ""
   }
 
@@ -169,6 +169,21 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
       Log.d(TAG, "Failed direct Shizuku upload to $endpoint", e)
       false
     }
+  }
+
+  /**
+   * Package name that matches the UID this helper runs as.
+   *
+   * Shizuku runs the helper as ADB shell (uid 2000) or root (uid 0), never as
+   * Copywraith's own app UID. AOSP's clipboard service checks the calling
+   * package against the caller's UID and checks
+   * READ_CLIPBOARD_IN_BACKGROUND for that package, which com.android.shell
+   * holds. Passing the app package made shell mode fail the check.
+   */
+  private fun resolveCallingPackage(requested: String?): String {
+    val uid = Os.getuid()
+    if (uid == 0 || uid == 2000) return SHELL_PACKAGE
+    return requested?.takeIf { it.isNotBlank() } ?: DEFAULT_PACKAGE
   }
 
   private fun readClipboardText(): String? {
@@ -302,6 +317,8 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
 
   private companion object {
     const val TAG = "CopywraithShizuku"
+    const val SHELL_PACKAGE = "com.android.shell"
+    const val DEFAULT_PACKAGE = "ch.lkmc.copywraith"
     const val CLIPBOARD_DESCRIPTOR = "android.content.IClipboard"
     const val CLIP_LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
     const val TRANSACTION_DISPATCH_PRIMARY_CLIP_CHANGED = IBinder.FIRST_CALL_TRANSACTION
