@@ -123,7 +123,7 @@
 					<span>Size: {formatSize(entry.blob_size)}</span>
 				{/if}
 				<span>Created: {formatDate(entry.created_at)}</span>
-				<span>Updated: {formatDate(entry.updated_at)}</span>
+				<span>Last changed: {formatDate(entry.updated_at)}</span>
 			</div>
 
 			{#if entry.source_app}
