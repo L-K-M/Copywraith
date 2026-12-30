@@ -4,7 +4,7 @@ use tauri::{Emitter, State};
 #[cfg(target_os = "android")]
 use tauri::Manager;
 
-use crate::models::{EntryForFrontend, Settings};
+use crate::models::{EntryForFrontend, Settings, StorageUsage};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -990,6 +990,11 @@ pub async fn get_platform() -> String {
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
     Ok(state.storage.get_settings())
+}
+
+#[tauri::command]
+pub async fn get_storage_usage(state: State<'_, AppState>) -> Result<StorageUsage, String> {
+    state.storage.storage_usage().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

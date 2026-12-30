@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -6,14 +7,19 @@ use copywraith_core::models::{ClipboardEntry, ClipboardFlavors, ContentType};
 use rusqlite::{params, Connection, OptionalExtension};
 use ulid::Ulid;
 
-use crate::models::Settings;
+use crate::models::{Settings, StorageUsage};
 
 const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
 
+/// Text payload bytes held by one row, counting stored flavor columns or the
+/// legacy `text_content` when no flavor column is set.
+const TEXT_BYTES_SQL: &str = "CASE WHEN text_plain IS NOT NULL OR text_html IS NOT NULL OR text_rtf IS NOT NULL THEN COALESCE(length(CAST(text_plain AS BLOB)), 0) + COALESCE(length(CAST(text_html AS BLOB)), 0) + COALESCE(length(CAST(text_rtf AS BLOB)), 0) ELSE COALESCE(length(CAST(text_content AS BLOB)), 0) END";
+
 pub struct LocalStorage {
     db: Mutex<Connection>,
     blob_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
 }
 
 /// The server's identity for an entry being pulled into local storage.
@@ -225,6 +231,7 @@ impl LocalStorage {
         Ok(Self {
             db: Mutex::new(conn),
             blob_dir,
+            db_path,
         })
     }
 
@@ -588,6 +595,108 @@ impl LocalStorage {
         } else {
             Ok(None)
         }
+    }
+
+    /// Count history rows, payload bytes, database files, and blob problems for
+    /// the local storage report.
+    pub fn storage_usage(&self) -> anyhow::Result<StorageUsage> {
+        let db = self.db.lock().unwrap();
+        let totals_sql = format!(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN sensitive = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM({}), 0)
+             FROM entries",
+            TEXT_BYTES_SQL
+        );
+        let (total_entries, starred_entries, sensitive_entries, text_bytes): (i64, i64, i64, i64) =
+            db.query_row(&totals_sql, [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+
+        let mut referenced: HashSet<String> = HashSet::new();
+        let mut blob_files = 0u32;
+        let mut blob_bytes = 0u64;
+        let mut missing_blobs = 0u32;
+        let mut corrupt_blobs = 0u32;
+        {
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT blob_hash, blob_size FROM entries WHERE blob_hash IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+            for row in rows {
+                let (hash, expected_size) = row?;
+                referenced.insert(hash.clone());
+                if !copywraith_core::content::is_valid_hash(&hash) {
+                    missing_blobs += 1;
+                    continue;
+                }
+                let path = self.blob_dir.join(&hash);
+                match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        blob_files += 1;
+                        blob_bytes = blob_bytes.saturating_add(metadata.len());
+                        if let Some(expected) = expected_size {
+                            if expected >= 0 && metadata.len() != expected as u64 {
+                                corrupt_blobs += 1;
+                            }
+                        }
+                    }
+                    _ => missing_blobs += 1,
+                }
+            }
+        }
+
+        let mut orphan_blobs = 0u32;
+        let mut orphan_blob_bytes = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&self.blob_dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                // In-progress temporary files are cleaned separately at open.
+                if name.starts_with(".tmp-") {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if !metadata.is_file() || referenced.contains(name) {
+                    continue;
+                }
+                orphan_blobs += 1;
+                orphan_blob_bytes = orphan_blob_bytes.saturating_add(metadata.len());
+            }
+        }
+
+        let file_len = |path: &Path| -> u64 {
+            std::fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        };
+        let mut wal_path = self.db_path.clone().into_os_string();
+        wal_path.push("-wal");
+        let mut shm_path = self.db_path.clone().into_os_string();
+        shm_path.push("-shm");
+
+        Ok(StorageUsage {
+            total_entries: total_entries.max(0) as u32,
+            starred_entries: starred_entries.max(0) as u32,
+            sensitive_entries: sensitive_entries.max(0) as u32,
+            text_bytes: text_bytes.max(0) as u64,
+            blob_bytes,
+            blob_files,
+            db_bytes: file_len(&self.db_path),
+            wal_bytes: file_len(&std::path::PathBuf::from(wal_path)),
+            shm_bytes: file_len(&std::path::PathBuf::from(shm_path)),
+            missing_blobs,
+            corrupt_blobs,
+            orphan_blobs,
+            orphan_blob_bytes,
+        })
     }
 
     pub fn get_most_recent_entry(&self) -> anyhow::Result<Option<ClipboardEntry>> {
@@ -1250,5 +1359,101 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn storage_usage_reports_counts_and_sizes() {
+        let (_dir, storage) = temp_storage();
+        let plain = {
+            let flavors = text_flavors("plain text");
+            let hash = flavors.payload_hash(ContentType::Text, None);
+            storage
+                .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+                .unwrap()
+                .unwrap()
+        };
+        let secret = {
+            let flavors = text_flavors("password: invented-secret");
+            let hash = flavors.payload_hash(ContentType::Text, None);
+            storage
+                .insert_entry(ContentType::Text, &flavors, None, &hash, None)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(secret.sensitive);
+        let bytes = b"\x89PNG\r\n\x1a\n invented picture bytes";
+        let blob_hash = copywraith_core::content::hash_bytes(bytes);
+        storage
+            .insert_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(bytes),
+                &blob_hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        let usage = storage.storage_usage().unwrap();
+        assert_eq!(usage.total_entries, 3);
+        assert_eq!(usage.starred_entries, 0);
+        assert_eq!(usage.sensitive_entries, 1);
+        assert_eq!(
+            usage.text_bytes,
+            ("plain text".len() + "password: invented-secret".len()) as u64
+        );
+        assert_eq!(usage.blob_files, 1);
+        assert_eq!(usage.blob_bytes, bytes.len() as u64);
+        assert!(usage.db_bytes > 0);
+        assert!(usage.wal_bytes > 0);
+        assert_eq!(usage.missing_blobs, 0);
+        assert_eq!(usage.corrupt_blobs, 0);
+        assert_eq!(usage.orphan_blobs, 0);
+
+        storage.set_starred(&plain.id, true).unwrap();
+        let usage = storage.storage_usage().unwrap();
+        assert_eq!(usage.starred_entries, 1);
+        assert_eq!(usage.total_entries, 3);
+    }
+
+    #[test]
+    fn storage_usage_reports_missing_corrupt_and_orphan_blobs() {
+        let (dir, storage) = temp_storage();
+        let insert_image = |bytes: &[u8]| {
+            let hash = copywraith_core::content::hash_bytes(bytes);
+            storage
+                .insert_entry(
+                    ContentType::Image,
+                    &ClipboardFlavors::default(),
+                    Some(bytes),
+                    &hash,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let bytes_a = b"missing image payload";
+        let bytes_b = b"truncated image payload";
+        let bytes_c = b"healthy image payload";
+        let hash_a = copywraith_core::content::hash_bytes(bytes_a);
+        let hash_b = copywraith_core::content::hash_bytes(bytes_b);
+        insert_image(bytes_a);
+        insert_image(bytes_b);
+        insert_image(bytes_c);
+
+        let blob_dir = dir.path().join("blobs");
+        std::fs::remove_file(blob_dir.join(&hash_a)).unwrap();
+        std::fs::write(blob_dir.join(&hash_b), b"short").unwrap();
+        std::fs::write(blob_dir.join("orphan-file"), b"orphan!").unwrap();
+        std::fs::write(blob_dir.join(".tmp-in-progress"), b"ignored").unwrap();
+
+        let usage = storage.storage_usage().unwrap();
+        assert_eq!(usage.total_entries, 3);
+        assert_eq!(usage.blob_files, 2);
+        assert_eq!(usage.blob_bytes, 5 + bytes_c.len() as u64);
+        assert_eq!(usage.missing_blobs, 1);
+        assert_eq!(usage.corrupt_blobs, 1);
+        assert_eq!(usage.orphan_blobs, 1);
+        assert_eq!(usage.orphan_blob_bytes, 7);
     }
 }

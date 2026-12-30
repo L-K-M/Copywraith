@@ -27,6 +27,22 @@ export interface Settings {
 	shizuku_clipboard_enabled: boolean;
 }
 
+export interface StorageUsage {
+	total_entries: number;
+	starred_entries: number;
+	sensitive_entries: number;
+	text_bytes: number;
+	blob_bytes: number;
+	blob_files: number;
+	db_bytes: number;
+	wal_bytes: number;
+	shm_bytes: number;
+	missing_blobs: number;
+	corrupt_blobs: number;
+	orphan_blobs: number;
+	orphan_blob_bytes: number;
+}
+
 /** One command a user can bind by hand when the app cannot bind it itself. */
 export interface ShortcutCommand {
 	label: string;

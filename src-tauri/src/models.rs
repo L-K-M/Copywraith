@@ -21,6 +21,24 @@ pub struct EntryForFrontend {
     pub source_app: Option<String>,
 }
 
+/// Local history size, disk use, and blob integrity for the Settings report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageUsage {
+    pub total_entries: u32,
+    pub starred_entries: u32,
+    pub sensitive_entries: u32,
+    pub text_bytes: u64,
+    pub blob_bytes: u64,
+    pub blob_files: u32,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub missing_blobs: u32,
+    pub corrupt_blobs: u32,
+    pub orphan_blobs: u32,
+    pub orphan_blob_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Settings {

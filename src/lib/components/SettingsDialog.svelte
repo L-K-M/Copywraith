@@ -5,7 +5,7 @@
 	import { isMobile } from '#lib/util/platform.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { onMount } from 'svelte';
-	import type { ShortcutStatus } from '#lib/types.ts';
+	import type { ShortcutStatus, StorageUsage } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
@@ -30,6 +30,9 @@
 	// not the usual in-process grab (i.e. on a Wayland session).
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
 	let showLicenses = $state(false);
+	let storageUsage = $state<StorageUsage | null>(null);
+	let storageUsageError = $state('');
+	let storageUsageBusy = $state(false);
 
 	onMount(() => {
 		void loadSettings();
@@ -47,6 +50,7 @@
 			shortcutStarredPopup = settings.shortcut_starred_popup;
 			shortcutPastePlaintext = settings.shortcut_paste_plaintext;
 			shizukuClipboardEnabled = settings.shizuku_clipboard_enabled;
+			void loadStorageUsage();
 			if ($isMobile) {
 				void refreshShizukuStatus();
 			} else {
@@ -190,6 +194,55 @@
 		} catch (e) {
 			notify('error', `Failed to reset sync cursor: ${e}`);
 		}
+	}
+
+	async function loadStorageUsage() {
+		if (storageUsageBusy) return;
+		storageUsageBusy = true;
+		storageUsageError = '';
+		try {
+			storageUsage = await TauriService.getStorageUsage();
+		} catch (e) {
+			console.error('Failed to read storage usage:', e);
+			storageUsageError = 'Storage use could not be read.';
+		} finally {
+			storageUsageBusy = false;
+		}
+	}
+
+	function formatBytes(bytes: number): string {
+		if (bytes < 1024) return `${bytes} B`;
+		const units = ['KB', 'MB', 'GB'];
+		let value = bytes;
+		let index = -1;
+		do {
+			value /= 1024;
+			index += 1;
+		} while (value >= 1024 && index < units.length - 1);
+		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+	}
+
+	function storageIntegrityText(usage: StorageUsage): string {
+		const problems: string[] = [];
+		if (usage.missing_blobs > 0) {
+			problems.push(`${usage.missing_blobs} missing blob${usage.missing_blobs === 1 ? '' : 's'}`);
+		}
+		if (usage.corrupt_blobs > 0) {
+			problems.push(`${usage.corrupt_blobs} damaged blob${usage.corrupt_blobs === 1 ? '' : 's'}`);
+		}
+		if (usage.orphan_blobs > 0) {
+			problems.push(
+				`${usage.orphan_blobs} orphan file${usage.orphan_blobs === 1 ? '' : 's'} (${formatBytes(usage.orphan_blob_bytes)})`
+			);
+		}
+		if (problems.length === 0) {
+			return 'All blobs are present and healthy.';
+		}
+		return `Storage check: ${problems.join(', ')}.`;
+	}
+
+	function storageIntegrityHealthy(usage: StorageUsage): boolean {
+		return usage.missing_blobs === 0 && usage.corrupt_blobs === 0 && usage.orphan_blobs === 0;
 	}
 
 	function normalizeServerUrl(url: string) {
@@ -384,6 +437,37 @@
 		{/if}
 
 		<div class="section-divider"></div>
+		<div class="section-label">Storage</div>
+		{#if storageUsage}
+			<div class="storage-usage" role="status">
+				<div>
+					<strong>{storageUsage.total_entries} clip{storageUsage.total_entries === 1 ? '' : 's'}</strong> ·
+					{storageUsage.starred_entries} starred · {storageUsage.sensitive_entries} sensitive
+				</div>
+				<div>
+					Payloads: {formatBytes(storageUsage.text_bytes)} text · {formatBytes(storageUsage.blob_bytes)} in
+					{storageUsage.blob_files} blob file{storageUsage.blob_files === 1 ? '' : 's'}
+				</div>
+				<div>
+					Database: {formatBytes(storageUsage.db_bytes + storageUsage.wal_bytes + storageUsage.shm_bytes)} file
+					(WAL {formatBytes(storageUsage.wal_bytes)})
+				</div>
+				<div class:storage-warning={!storageIntegrityHealthy(storageUsage)}>
+					{storageIntegrityText(storageUsage)}
+				</div>
+			</div>
+		{:else if storageUsageError}
+			<div class="field-error" role="alert">{storageUsageError}</div>
+		{:else}
+			<div class="field-hint" role="status">Reading storage use...</div>
+		{/if}
+		<div class="settings-actions inline-actions">
+			<Button onclick={loadStorageUsage} disabled={storageUsageBusy}>
+				{storageUsageBusy ? 'Checking...' : 'Refresh Storage'}
+			</Button>
+		</div>
+
+		<div class="section-divider"></div>
 		<div class="section-label">About</div>
 		<div class="field-hint">
 			Copywraith's own code is public domain (Unlicense). Bundled third-party components keep
@@ -461,6 +545,26 @@
 		font-size: 10px;
 		color: #888;
 		line-height: 1.3;
+	}
+
+	.storage-usage {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.45;
+		color: #333;
+	}
+
+	.storage-warning {
+		color: #a01717;
+		font-weight: bold;
+	}
+
+	.mobile .storage-usage {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 8px;
 	}
 
 	.shortcut-status {
