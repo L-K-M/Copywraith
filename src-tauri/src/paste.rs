@@ -396,10 +396,12 @@ impl PasteKey {
 /// Nothing is sent unless the remembered window is still the window in front.
 /// Ctrl is pressed before held Shift/Alt/Windows keys are released so a lone
 /// Alt or Windows release cannot open a menu; if Ctrl is physically held, it
-/// is neither pressed nor released. Right Alt is AltGr on many layouts: Windows
-/// reports Left Ctrl as down with it and lifts it when Right Alt is released,
-/// so when Right Alt is held it is released first and Left Ctrl is pressed
-/// unless a real Right Ctrl is also held.
+/// is neither pressed nor released. AltGr is recognisable because Windows
+/// reports Left Ctrl as down with Right Alt and lifts it when Right Alt is
+/// released; only that pair is AltGr (Right Alt alone is an ordinary Alt), so
+/// for AltGr Right Alt is released first and Left Ctrl is pressed unless a
+/// real Right Ctrl is also held. A lone Right Alt has Ctrl pressed first, then
+/// Right Alt released, like other held modifiers.
 #[cfg(any(target_os = "windows", test))]
 fn plan_windows_paste(
     remembered: Option<isize>,
@@ -410,7 +412,7 @@ fn plan_windows_paste(
     if foreground != Some(target) {
         return None;
     }
-    let alt_gr = held.right_alt;
+    let alt_gr = held.right_alt && held.left_ctrl;
     let ctrl_held = held.right_ctrl || (held.left_ctrl && !alt_gr);
     let press_ctrl = !ctrl_held;
     let mut events = Vec::new();
@@ -815,6 +817,7 @@ mod windows_paste_tests {
             left_shift: true,
             right_shift: true,
             left_alt: true,
+            right_alt: true,
             ..Default::default()
         };
         assert_eq!(
@@ -824,6 +827,7 @@ mod windows_paste_tests {
                 (PasteKey::LeftShift, false),
                 (PasteKey::RightShift, false),
                 (PasteKey::LeftAlt, false),
+                (PasteKey::RightAlt, false),
                 (PasteKey::V, true),
                 (PasteKey::V, false),
                 (PasteKey::LeftControl, false),
