@@ -36,7 +36,7 @@ If no password is configured yet, protected endpoints return `403` until passwor
 
 Because the password travels in that header, setup and password change accept
 only printable ASCII (letters, digits, punctuation and spaces) with no leading
-or trailing space, and at least 8 characters. Anything else is rejected with
+or trailing space, and between 8 and 1024 bytes. Anything else is rejected with
 `400` rather than accepted and then refused on every later request.
 
 A server set up before this rule with such a password cannot authenticate any
@@ -75,6 +75,11 @@ and running setup again.
   sync clients can request original payloads from `GET /api/entries` with
   `include_sensitive=true`; callers must protect both transport and output.
 - Blob payloads are fetched separately with `/api/entries/{id}/blob`.
+- An entry whose stored ciphertext cannot be decrypted is still returned in
+  `GET /api/entries` with its metadata and its text fields withheld, plus
+  `"unreadable": true` on that response item. The field is omitted for normal
+  entries. Clients should skip syncing such an item; `GET /api/entries/{id}`
+  reports an error for it.
 - `GET /api/entries` supports pagination and filtering via query params (`limit`, `offset`, `content_type`, `starred_only`, `search`, `include_sensitive`).
 - For stable sync pagination on mutable datasets, it also supports cursor params `before_updated_at` + `before_id` (descending by `(updated_at, id)`).
 - Responses are gzip-compressed when the request sends `Accept-Encoding: gzip`
