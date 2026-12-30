@@ -1,4 +1,6 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use chrono::Utc;
@@ -12,6 +14,8 @@ use crate::crypto;
 pub struct Storage {
     db: Mutex<Connection>,
     blob_dir: PathBuf,
+    migration_lock: Mutex<()>,
+    migration_pending: AtomicBool,
 }
 
 const ENTRY_SELECT_COLUMNS: &str =
@@ -29,6 +33,19 @@ type StoredTextFields = (
 /// Records that `backfill_flavor_columns` has run, so it is not repeated.
 const FLAVOR_BACKFILL_VERSION_KEY: &str = "flavor_backfill_version";
 const FLAVOR_BACKFILL_VERSION: i64 = 1;
+
+/// Set before `auth.json` is published and cleared only after every existing
+/// row and blob has been migrated to encrypted storage. If the process stops
+/// part-way, the next unlock resumes the migration from this marker.
+const ENCRYPTION_MIGRATION_KEY: &str = "encryption_migration_pending";
+
+/// Rows read per batch while migrating the entries table. Keeps memory bounded
+/// on large histories.
+const MIGRATION_BATCH_ROWS: i64 = 500;
+
+/// Prefix of temporary files written before an atomic blob rename. They are
+/// hidden from the blob directory scan and cleaned up on startup.
+const BLOB_TEMP_PREFIX: &str = ".tmp-";
 
 const ENTRIES_FTS_SCHEMA_VERSION_KEY: &str = "entries_fts_schema_version";
 const ENTRIES_FTS_SCHEMA_VERSION: i64 = 2;
@@ -319,6 +336,99 @@ fn decrypt_entry_text_fields(entry: &mut ClipboardEntry, dek: &[u8; 32]) -> anyh
     Ok(())
 }
 
+/// True when `stored` is an encrypted text value that actually decrypts under
+/// `dek`. Used only during migration, where a literal plaintext beginning with
+/// `ENC:1:` must not be mistaken for ciphertext.
+fn is_encrypted_text_under_key(dek: &[u8; 32], stored: &str) -> bool {
+    crypto::is_encrypted_text(stored) && crypto::decrypt_text(dek, stored).is_ok()
+}
+
+/// True when `stored` is an encrypted blob that decrypts under `dek`.
+fn is_encrypted_blob_under_key(dek: &[u8; 32], stored: &[u8]) -> bool {
+    crypto::is_encrypted_blob(stored) && crypto::decrypt_blob(dek, stored).is_ok()
+}
+
+/// A row whose ciphertext cannot be read still keeps its metadata in lists so
+/// one damaged row does not fail the whole page. Its text is hidden and it is
+/// marked sensitive so clients never display or sync ciphertext as content.
+fn redact_unreadable_entry(entry: &mut ClipboardEntry) {
+    entry.text_content = None;
+    entry.flavors = ClipboardFlavors::default();
+    entry.sensitive = true;
+}
+
+/// Encrypt one stored text field during migration unless it is already valid
+/// ciphertext under the key. Returns the value and whether it changed.
+fn migrate_text_field(
+    dek: &[u8; 32],
+    value: Option<String>,
+) -> anyhow::Result<(Option<String>, bool)> {
+    match value {
+        Some(text) => {
+            if is_encrypted_text_under_key(dek, &text) {
+                Ok((Some(text), false))
+            } else {
+                Ok((Some(crypto::encrypt_text(dek, &text)?), true))
+            }
+        }
+        None => Ok((None, false)),
+    }
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Write `data` to `dir/file_name` through a unique temporary file, fsync and
+/// rename so a crash or full disk never leaves a partial file at the final
+/// path.
+fn write_file_atomic(dir: &Path, file_name: &str, data: &[u8]) -> anyhow::Result<()> {
+    let final_path = dir.join(file_name);
+    let temp_name = format!("{}{}-{}", BLOB_TEMP_PREFIX, file_name, Ulid::generate());
+    let temp_path = dir.join(&temp_name);
+
+    let result = (|| -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result?;
+    sync_parent_dir(&final_path);
+    Ok(())
+}
+
+fn cleanup_stale_blob_temp_files(blob_dir: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(blob_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(BLOB_TEMP_PREFIX) && entry.path().is_file() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 impl Storage {
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
         let db_path = data_dir.join("copywraith.db");
@@ -411,10 +521,22 @@ impl Storage {
 
         ensure_flavor_columns_backfilled(&conn)?;
         ensure_entries_fts_schema(&conn)?;
+        cleanup_stale_blob_temp_files(&blob_dir)?;
+        let migration_pending = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![ENCRYPTION_MIGRATION_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            == Some("1");
 
         Ok(Self {
             db: Mutex::new(conn),
             blob_dir,
+            migration_lock: Mutex::new(()),
+            migration_pending: AtomicBool::new(migration_pending),
         })
     }
 
@@ -470,19 +592,10 @@ impl Storage {
             let hash = hash_bytes(&bytes);
             let size = bytes.len() as u64;
 
-            // Encrypt blob if DEK is available, then write to disk
             if !copywraith_core::content::is_valid_hash(&hash) {
                 anyhow::bail!("Generated invalid blob hash");
             }
-            let blob_path = self.blob_dir.join(&hash);
-            if !blob_path.exists() {
-                let to_write = if let Some(dek) = dek {
-                    crypto::encrypt_blob(dek, &bytes)?
-                } else {
-                    bytes
-                };
-                std::fs::write(&blob_path, &to_write)?;
-            }
+            self.store_blob(&bytes, &hash, dek)?;
 
             (Some(hash), Some(size))
         } else {
@@ -676,7 +789,12 @@ impl Storage {
             let dek = dek.unwrap(); // safe: memory_search implies dek.is_some()
             let mut filtered = Vec::new();
             for mut entry in all_entries {
-                if decrypt_entry_text_fields(&mut entry, dek).is_err() {
+                if let Err(error) = decrypt_entry_text_fields(&mut entry, dek) {
+                    tracing::warn!(
+                        "Entry {} could not be decrypted during search; skipping it: {}",
+                        entry.id,
+                        error
+                    );
                     continue;
                 }
 
@@ -736,15 +854,99 @@ impl Storage {
                 .query_map(param_refs.as_slice(), row_to_entry)?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            // Decrypt text_content if DEK is available
+            // Decrypt text_content if DEK is available. A row with unreadable
+            // ciphertext keeps its metadata but has its text redacted, so one
+            // damaged entry does not turn the whole list page into an error.
             if let Some(dek) = dek {
                 for entry in &mut entries {
-                    decrypt_entry_text_fields(entry, dek)?;
+                    if let Err(error) = decrypt_entry_text_fields(entry, dek) {
+                        tracing::warn!(
+                            "Entry {} could not be decrypted; hiding its text: {}",
+                            entry.id,
+                            error
+                        );
+                        redact_unreadable_entry(entry);
+                    }
                 }
             }
 
             Ok((entries, total))
         }
+    }
+
+    /// Store a new blob atomically, or verify and repair an existing file at
+    /// the content-addressed path.
+    fn store_blob(&self, bytes: &[u8], hash: &str, dek: Option<&[u8; 32]>) -> anyhow::Result<()> {
+        let path = self.blob_dir.join(hash);
+        if path.exists() {
+            if let Ok(existing) = std::fs::read(&path) {
+                let valid = match dek {
+                    Some(dek) => {
+                        crypto::is_encrypted_blob(&existing)
+                            && crypto::decrypt_blob(dek, &existing).is_ok_and(|plain| {
+                                plain.len() == bytes.len() && hash_bytes(&plain) == hash
+                            })
+                    }
+                    None => {
+                        !crypto::is_encrypted_blob(&existing)
+                            && existing.len() == bytes.len()
+                            && hash_bytes(&existing) == hash
+                    }
+                };
+                if valid {
+                    return Ok(());
+                }
+            }
+        }
+
+        let stored = match dek {
+            Some(dek) => crypto::encrypt_blob(dek, bytes)?,
+            None => bytes.to_vec(),
+        };
+        write_file_atomic(&self.blob_dir, hash, &stored)
+    }
+
+    pub fn encryption_migration_pending(&self) -> anyhow::Result<bool> {
+        Ok(self.migration_pending.load(Ordering::SeqCst))
+    }
+
+    pub fn set_encryption_migration_pending(&self, pending: bool) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        if pending {
+            db.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![ENCRYPTION_MIGRATION_KEY],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM metadata WHERE key = ?1",
+                params![ENCRYPTION_MIGRATION_KEY],
+            )?;
+        }
+        self.migration_pending.store(pending, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Resume or finish the plaintext-to-encrypted migration. Idempotent and
+    /// safe to call after a crash at any point; returns true when work ran.
+    ///
+    /// The atomic flag stays false after the first completed migration, so
+    /// ordinary requests do not touch the database or this lock.
+    pub fn migrate_encryption_if_pending(&self, dek: &[u8; 32]) -> anyhow::Result<bool> {
+        if !self.migration_pending.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+
+        let _guard = self.migration_lock.lock().unwrap();
+        if !self.migration_pending.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+
+        self.encrypt_all_entries(dek)?;
+        self.encrypt_all_blobs(dek)?;
+        self.set_encryption_migration_pending(false)?;
+        Ok(true)
     }
 
     pub fn update_entry_starred(&self, id: &str, starred: bool) -> anyhow::Result<bool> {
@@ -811,94 +1013,78 @@ impl Storage {
     // -----------------------------------------------------------------------
 
     /// Encrypt all existing unencrypted text flavor values in place.
+    ///
+    /// Runs in batches inside one transaction so a crash rolls back cleanly
+    /// and memory stays bounded on large histories.
     pub fn encrypt_all_entries(&self, dek: &[u8; 32]) -> anyhow::Result<()> {
         let db = self.db.lock().unwrap();
+        let tx = db.unchecked_transaction()?;
 
-        let mut stmt = db.prepare(
-            "SELECT id, text_content, text_plain, text_html, text_rtf, search_text FROM entries",
-        )?;
-
-        let rows: Vec<StoredTextFields> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        for (id, text_content, text_plain, text_html, text_rtf, search_text) in rows {
-            let mut changed = false;
-
-            let encrypted_text_content = match text_content {
-                Some(value) if !crypto::is_encrypted_text(&value) => {
-                    changed = true;
-                    Some(crypto::encrypt_text(dek, &value)?)
-                }
-                other => other,
-            };
-
-            let encrypted_text_plain = match text_plain {
-                Some(value) if !crypto::is_encrypted_text(&value) => {
-                    changed = true;
-                    Some(crypto::encrypt_text(dek, &value)?)
-                }
-                other => other,
-            };
-
-            let encrypted_text_html = match text_html {
-                Some(value) if !crypto::is_encrypted_text(&value) => {
-                    changed = true;
-                    Some(crypto::encrypt_text(dek, &value)?)
-                }
-                other => other,
-            };
-
-            let encrypted_text_rtf = match text_rtf {
-                Some(value) if !crypto::is_encrypted_text(&value) => {
-                    changed = true;
-                    Some(crypto::encrypt_text(dek, &value)?)
-                }
-                other => other,
-            };
-
-            let encrypted_search_text = match search_text {
-                Some(value) if !crypto::is_encrypted_text(&value) => {
-                    changed = true;
-                    Some(crypto::encrypt_text(dek, &value)?)
-                }
-                other => other,
-            };
-
-            if changed {
-                db.execute(
-                    "UPDATE entries
-                     SET text_content = ?1,
-                         text_plain = ?2,
-                         text_html = ?3,
-                         text_rtf = ?4,
-                         search_text = ?5
-                     WHERE id = ?6",
-                    params![
-                        encrypted_text_content,
-                        encrypted_text_plain,
-                        encrypted_text_html,
-                        encrypted_text_rtf,
-                        encrypted_search_text,
-                        id
-                    ],
+        let mut last_id = String::new();
+        loop {
+            let rows: Vec<StoredTextFields> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, text_content, text_plain, text_html, text_rtf, search_text
+                     FROM entries
+                     WHERE id > ?1
+                     ORDER BY id
+                     LIMIT ?2",
                 )?;
+                let rows = stmt
+                    .query_map(params![last_id, MIGRATION_BATCH_ROWS], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+
+            if rows.is_empty() {
+                break;
+            }
+
+            for (id, text_content, text_plain, text_html, text_rtf, search_text) in rows {
+                last_id = id.clone();
+                let (text_content, changed1) = migrate_text_field(dek, text_content)?;
+                let (text_plain, changed2) = migrate_text_field(dek, text_plain)?;
+                let (text_html, changed3) = migrate_text_field(dek, text_html)?;
+                let (text_rtf, changed4) = migrate_text_field(dek, text_rtf)?;
+                let (search_text, changed5) = migrate_text_field(dek, search_text)?;
+
+                if changed1 || changed2 || changed3 || changed4 || changed5 {
+                    tx.execute(
+                        "UPDATE entries
+                         SET text_content = ?1,
+                             text_plain = ?2,
+                             text_html = ?3,
+                             text_rtf = ?4,
+                             search_text = ?5
+                         WHERE id = ?6",
+                        params![
+                            text_content,
+                            text_plain,
+                            text_html,
+                            text_rtf,
+                            search_text,
+                            id
+                        ],
+                    )?;
+                }
             }
         }
 
+        tx.commit()?;
         Ok(())
     }
 
-    /// Encrypt all existing unencrypted blob files in place.
+    /// Encrypt all existing unencrypted blob files in place, replacing each
+    /// file atomically so a crash never leaves a truncated blob.
     pub fn encrypt_all_blobs(&self, dek: &[u8; 32]) -> anyhow::Result<()> {
         let entries = std::fs::read_dir(&self.blob_dir)?;
         for entry in entries {
@@ -907,12 +1093,22 @@ impl Storage {
             if !path.is_file() {
                 continue;
             }
-            let data = std::fs::read(&path)?;
-            if crypto::is_encrypted_blob(&data) {
-                continue; // already encrypted
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if file_name.starts_with('.') {
+                continue;
             }
+
+            let data = std::fs::read(&path)?;
+            if is_encrypted_blob_under_key(dek, &data) {
+                continue;
+            }
+
+            // Either plaintext (including plaintext that happens to begin
+            // with the ENCB magic) or a value that did not decrypt under this
+            // key. Encrypt the stored bytes so no data is discarded.
             let encrypted = crypto::encrypt_blob(dek, &data)?;
-            std::fs::write(&path, &encrypted)?;
+            write_file_atomic(&self.blob_dir, &file_name, &encrypted)?;
         }
         Ok(())
     }
@@ -952,6 +1148,205 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
             .parse()
             .unwrap_or_else(|_| Utc::now()),
     })
+}
+
+#[cfg(test)]
+mod crash_safety_tests {
+    use super::*;
+    use copywraith_core::content::{bytes_to_base64, is_valid_hash};
+
+    fn test_dek() -> [u8; 32] {
+        [0x5a; 32]
+    }
+
+    fn text_entry(storage: &Storage, text: &str, hash: &str, dek: Option<&[u8; 32]>) -> String {
+        let flavors = ClipboardFlavors {
+            text_plain: Some(text.to_string()),
+            ..Default::default()
+        };
+        storage
+            .create_entry(ContentType::Text, &flavors, None, None, None, hash, dek)
+            .unwrap()
+            .0
+            .id
+    }
+
+    fn blob_entry(storage: &Storage, bytes: &[u8], hash: &str, dek: Option<&[u8; 32]>) -> String {
+        let flavors = ClipboardFlavors::default();
+        storage
+            .create_entry(
+                ContentType::Image,
+                &flavors,
+                Some(&bytes_to_base64(bytes)),
+                None,
+                None,
+                hash,
+                dek,
+            )
+            .unwrap()
+            .0
+            .id
+    }
+
+    #[test]
+    fn new_blobs_encrypt_plaintext_that_has_the_envelope_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let dek = test_dek();
+
+        let blob = b"ENCB this is ordinary binary data, not an encrypted blob";
+        let blob_id = blob_entry(&storage, blob, "prefix-blob-hash", Some(&dek));
+        let blob_hash = storage
+            .get_entry(&blob_id, Some(&dek))
+            .unwrap()
+            .unwrap()
+            .blob_hash
+            .unwrap();
+        assert!(is_valid_hash(&blob_hash));
+        let stored = std::fs::read(dir.path().join("blobs").join(&blob_hash)).unwrap();
+        assert!(crypto::is_encrypted_blob(&stored));
+        assert_eq!(crypto::decrypt_blob(&dek, &stored).unwrap(), blob);
+    }
+
+    #[test]
+    fn an_unreadable_entry_is_redacted_instead_of_failing_the_list_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let dek = test_dek();
+        let good_id = text_entry(&storage, "readable neighbour", "good-hash", Some(&dek));
+        let bad_id = text_entry(&storage, "damaged row", "bad-hash", Some(&dek));
+
+        let bad_ciphertext = format!("ENC:1:{}", bytes_to_base64(&[0u8; 64]));
+        Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entries
+                 SET text_content = ?1, text_plain = ?1, search_text = ?1
+                 WHERE id = ?2",
+                params![bad_ciphertext, bad_id],
+            )
+            .unwrap();
+
+        let (entries, total) = storage
+            .list_entries(50, 0, None, None, None, false, None, Some(&dek))
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(entries.len(), 2);
+        let bad = entries.iter().find(|entry| entry.id == bad_id).unwrap();
+        assert_eq!(bad.text_content, None);
+        assert!(bad.flavors.is_empty());
+        assert!(bad.sensitive);
+        let good = entries.iter().find(|entry| entry.id == good_id).unwrap();
+        assert_eq!(good.text_content.as_deref(), Some("readable neighbour"));
+        assert!(!good.sensitive);
+
+        // The single-entry fetch still reports the corruption instead of
+        // pretending the row is empty.
+        assert!(storage.get_entry(&bad_id, Some(&dek)).is_err());
+    }
+
+    #[test]
+    fn a_truncated_blob_at_the_final_path_is_detected_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let bytes = b"the original picture payload for this hash";
+        let hash = hash_bytes(bytes);
+        blob_entry(&storage, bytes, "first-blob-entry", None);
+        let blob_path = dir.path().join("blobs").join(&hash);
+        assert_eq!(std::fs::read(&blob_path).unwrap(), bytes);
+
+        std::fs::write(&blob_path, b"partial").unwrap();
+        // A second entry referencing the same blob bytes reaches store_blob
+        // even though the first row is different.
+        blob_entry(&storage, bytes, "second-blob-entry", None);
+        assert_eq!(std::fs::read(&blob_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn migration_encrypts_prefixed_plaintext_and_resumes_after_a_partial_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let dek = test_dek();
+        let plain_text = "ordinary plain clipboard text";
+        let prefixed_text = "ENC:1:literal text copied by a user";
+        let plain_blob = b"ordinary plain blob";
+        let magic_blob = b"ENCB plaintext blob beginning with the magic bytes";
+
+        let (plain_id, prefixed_id, blob_id) = {
+            let storage = Storage::new(dir.path()).unwrap();
+            let plain_id = text_entry(&storage, plain_text, "plain-hash", None);
+            let prefixed_id = text_entry(&storage, prefixed_text, "prefixed-hash", None);
+            let blob_id = blob_entry(&storage, magic_blob, "magic-blob-hash", None);
+            let _ = blob_entry(&storage, plain_blob, "plain-blob-hash", None);
+            storage.set_encryption_migration_pending(true).unwrap();
+            (plain_id, prefixed_id, blob_id)
+        };
+
+        // Interrupted after rows were encrypted and before blobs were touched.
+        let storage = Storage::new(dir.path()).unwrap();
+        storage.encrypt_all_entries(&dek).unwrap();
+        assert!(storage.encryption_migration_pending().unwrap());
+        drop(storage);
+
+        let storage = Storage::new(dir.path()).unwrap();
+        assert!(storage.migrate_encryption_if_pending(&dek).unwrap());
+        assert!(!storage.encryption_migration_pending().unwrap());
+        // A second call does no work.
+        assert!(!storage.migrate_encryption_if_pending(&dek).unwrap());
+
+        assert_eq!(
+            storage
+                .get_entry(&plain_id, Some(&dek))
+                .unwrap()
+                .unwrap()
+                .text_content
+                .as_deref(),
+            Some(plain_text)
+        );
+        assert_eq!(
+            storage
+                .get_entry(&prefixed_id, Some(&dek))
+                .unwrap()
+                .unwrap()
+                .text_content
+                .as_deref(),
+            Some(prefixed_text)
+        );
+
+        let entry = storage.get_entry(&blob_id, Some(&dek)).unwrap().unwrap();
+        let stored = storage
+            .get_blob(&entry.blob_hash.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(crypto::is_encrypted_blob(&stored));
+        assert_eq!(crypto::decrypt_blob(&dek, &stored).unwrap(), magic_blob);
+
+        // Both plaintext blobs on disk were encrypted, including the one that
+        // happened to start with ENCB.
+        let conn = Connection::open(dir.path().join("copywraith.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT text_content, text_plain FROM entries")
+            .unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (text_content, text_plain) in rows {
+            for value in [text_content, text_plain].into_iter().flatten() {
+                assert!(crypto::is_encrypted_text(&value));
+                assert!(crypto::decrypt_text(&dek, &value).is_ok());
+            }
+        }
+        drop(stmt);
+
+        let blob_dir = dir.path().join("blobs");
+        for item in std::fs::read_dir(&blob_dir).unwrap() {
+            let path = item.unwrap().path();
+            let data = std::fs::read(&path).unwrap();
+            assert!(crypto::is_encrypted_blob(&data), "{}", path.display());
+            assert!(crypto::decrypt_blob(&dek, &data).is_ok());
+        }
+    }
 }
 
 #[cfg(test)]

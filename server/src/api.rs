@@ -185,15 +185,20 @@ async fn auth_setup(
         ));
     }
 
+    // Record that migration is needed before auth.json makes the server
+    // active. If the process stops during or after setup, unlocking resumes
+    // from this marker instead of leaving plaintext rows behind.
+    state.storage.set_encryption_migration_pending(true)?;
     crypto.setup_password(&req.password)?;
 
-    // Encrypt any existing unencrypted entries
     let dek = crypto
         .get_dek()
         .ok_or_else(|| anyhow::anyhow!("DEK not available after setup"))?;
     drop(crypto); // release crypto lock before touching storage
 
-    migrate_existing_data(&state, &dek)?;
+    if state.storage.migrate_encryption_if_pending(&dek)? {
+        tracing::info!("Migrated existing data to encrypted storage");
+    }
 
     Ok(StatusCode::OK)
 }
@@ -214,17 +219,26 @@ async fn auth_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UnlockRequest>,
 ) -> Result<StatusCode, AppError> {
-    let mut crypto = state.crypto.lock().unwrap();
-    if !crypto.is_initialized() {
-        return Err(AppError::BadRequest("No password configured".to_string()));
+    let dek = {
+        let mut crypto = state.crypto.lock().unwrap();
+        if !crypto.is_initialized() {
+            return Err(AppError::BadRequest("No password configured".to_string()));
+        }
+
+        let ok = crypto.verify_and_unlock(&req.password)?;
+        if !ok {
+            return Err(AppError::Unauthorized);
+        }
+        crypto.get_dek()
+    };
+
+    if let Some(dek) = dek {
+        if state.storage.migrate_encryption_if_pending(&dek)? {
+            tracing::info!("Resumed and completed encrypted storage migration");
+        }
     }
 
-    let ok = crypto.verify_and_unlock(&req.password)?;
-    if ok {
-        Ok(StatusCode::OK)
-    } else {
-        Err(AppError::Unauthorized)
-    }
+    Ok(StatusCode::OK)
 }
 
 #[utoipa::path(
@@ -622,9 +636,16 @@ async fn get_blob(
     let hash = entry.blob_hash.ok_or(AppError::NotFound)?;
     let raw_data = state.storage.get_blob(&hash)?.ok_or(AppError::NotFound)?;
 
-    // Decrypt blob if encryption is active
+    // Decrypt blob if encryption is active. A plaintext blob written before
+    // the envelope-magic check existed can start with the same `ENCB` bytes;
+    // its stored content hash matches the raw bytes, while a corrupted or
+    // tampered ciphertext does not.
     let data = if let Some(ref dek) = dek {
-        crypto::decrypt_blob(dek, &raw_data)?
+        match crypto::decrypt_blob(dek, &raw_data) {
+            Ok(data) => data,
+            Err(_) if copywraith_core::content::hash_bytes(&raw_data) == hash => raw_data,
+            Err(error) => return Err(error.into()),
+        }
     } else {
         raw_data
     };
@@ -727,20 +748,29 @@ fn validate_entry_id(id: &str) -> Result<(), AppError> {
 /// Extract password from Bearer token and verify.
 /// Password must be configured; if not, returns 403 (setup required).
 fn ensure_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
-    let mut crypto = state.crypto.lock().unwrap();
+    let dek = {
+        let mut crypto = state.crypto.lock().unwrap();
 
-    if !crypto.is_initialized() {
-        return Err(AppError::SetupRequired);
-    }
+        if !crypto.is_initialized() {
+            return Err(AppError::SetupRequired);
+        }
 
-    let password = extract_bearer(headers).ok_or(AppError::Unauthorized)?;
+        let password = extract_bearer(headers).ok_or(AppError::Unauthorized)?;
 
-    let ok = crypto
-        .verify_and_unlock(password)
-        .map_err(AppError::Internal)?;
-    if !ok {
-        return Err(AppError::Unauthorized);
-    }
+        let ok = crypto
+            .verify_and_unlock(password)
+            .map_err(AppError::Internal)?;
+        if !ok {
+            return Err(AppError::Unauthorized);
+        }
+
+        crypto
+            .get_dek()
+            .ok_or_else(|| anyhow::anyhow!("DEK unavailable after authorization"))?
+    };
+
+    // Finish any migration interrupted by a crash before touching data.
+    state.storage.migrate_encryption_if_pending(&dek)?;
 
     Ok(())
 }
@@ -807,14 +837,6 @@ fn project_list_entry(
     } else {
         mask_sensitive_entry(entry)
     }
-}
-
-/// Encrypt all existing unencrypted entries and blobs in place.
-fn migrate_existing_data(state: &AppState, dek: &[u8; 32]) -> anyhow::Result<()> {
-    state.storage.encrypt_all_entries(dek)?;
-    state.storage.encrypt_all_blobs(dek)?;
-    tracing::info!("Migrated existing data to encrypted storage");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -885,6 +907,103 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn setup_encrypts_existing_plaintext_rows_and_blobs() {
+            use copywraith_core::content::bytes_to_base64;
+            use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::new(dir.path()).unwrap();
+            let text = "plain legacy clipboard text";
+            let flavors = ClipboardFlavors {
+                text_plain: Some(text.to_string()),
+                ..Default::default()
+            };
+            let (entry, _) = storage
+                .create_entry(
+                    ContentType::Text,
+                    &flavors,
+                    None,
+                    None,
+                    None,
+                    "plain-text-hash",
+                    None,
+                )
+                .unwrap();
+            let blob_bytes = b"plain legacy blob";
+            storage
+                .create_entry(
+                    ContentType::Image,
+                    &ClipboardFlavors::default(),
+                    Some(&bytes_to_base64(blob_bytes)),
+                    None,
+                    None,
+                    "plain-blob-hash",
+                    None,
+                )
+                .unwrap();
+            let blob_hash = storage
+                .get_entry(
+                    &storage
+                        .list_entries(
+                            10,
+                            0,
+                            None,
+                            None,
+                            Some(ContentType::Image),
+                            false,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                        .0[0]
+                        .id,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+                .blob_hash
+                .unwrap();
+            let state = Arc::new(AppState {
+                storage,
+                crypto: Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            });
+            let app = super::super::router().with_state(state.clone());
+
+            let status = post(
+                &app,
+                "/auth/setup",
+                None,
+                serde_json::json!({ "password": "correct horse" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!state.storage.encryption_migration_pending().unwrap());
+
+            let conn = rusqlite::Connection::open(dir.path().join("copywraith.db")).unwrap();
+            let stored_text: String = conn
+                .query_row(
+                    "SELECT text_content FROM entries WHERE id = ?1",
+                    rusqlite::params![entry.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(stored_text.starts_with("ENC:1:"));
+            assert_ne!(stored_text, text);
+            let stored_blob = std::fs::read(dir.path().join("blobs").join(&blob_hash)).unwrap();
+            assert!(stored_blob.starts_with(b"ENCB"));
+
+            let dek = state.crypto.lock().unwrap().get_dek().unwrap();
+            assert_eq!(
+                crate::crypto::decrypt_text(&dek, &stored_text).unwrap(),
+                text
+            );
+            assert_eq!(
+                crate::crypto::decrypt_blob(&dek, &stored_blob).unwrap(),
+                blob_bytes
+            );
+        }
+
+        #[tokio::test]
         async fn change_password_rejects_a_new_password_that_cannot_travel_in_a_header() {
             let (_dir, app) = app();
             let current = "correct horse";
@@ -906,6 +1025,55 @@ mod tests {
 
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_plaintext_blob_with_envelope_magic_is_served_instead_of_failing() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let blob_bytes = b"ENCB literal legacy blob bytes".to_vec();
+        let (image_entry, _) = storage
+            .create_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(&copywraith_core::content::bytes_to_base64(&blob_bytes)),
+                None,
+                None,
+                "legacy-envelope-image",
+                None,
+            )
+            .unwrap();
+
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        crypto.setup_password("fixture-password").unwrap();
+        let state = Arc::new(crate::AppState {
+            storage,
+            crypto: std::sync::Mutex::new(crypto),
+        });
+        let app = super::router().with_state(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/entries/{}/blob", image_entry.id))
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), blob_bytes.as_slice());
     }
 
     #[test]
