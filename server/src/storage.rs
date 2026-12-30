@@ -767,6 +767,31 @@ impl Storage {
         }
     }
 
+    /// Fetch one entry for an API response, reporting an unreadable row like
+    /// the list endpoint instead of returning an error.
+    pub fn get_entry_checked(
+        &self,
+        id: &str,
+        dek: Option<&[u8; 32]>,
+    ) -> anyhow::Result<Option<ListedEntry>> {
+        let Some(mut entry) = self.get_entry(id, None)? else {
+            return Ok(None);
+        };
+        let mut unreadable = false;
+        if let Some(dek) = dek {
+            if let Err(error) = decrypt_entry_text_fields(&mut entry, dek) {
+                tracing::warn!(
+                    "Entry {} could not be decrypted; hiding its text: {}",
+                    entry.id,
+                    error
+                );
+                redact_unreadable_entry(&mut entry);
+                unreadable = true;
+            }
+        }
+        Ok(Some(ListedEntry { entry, unreadable }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn list_entries(
         &self,
