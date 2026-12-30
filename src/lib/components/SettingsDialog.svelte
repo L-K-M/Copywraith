@@ -294,6 +294,19 @@
 		return backend ? `${status.message} Backend: ${backend}.` : status.message;
 	}
 
+	/** Close the dialog on top of Settings, if there is one (Android's back button). */
+	export function closeNestedDialog(): boolean {
+		if (pendingRetention) {
+			handleCancelRetention();
+			return true;
+		}
+		if (showGraveyard) {
+			showGraveyard = false;
+			return true;
+		}
+		return false;
+	}
+
 	// Android has a native screen that also lists the Maven libraries; desktop
 	// builds show the notices bundled with the frontend.
 	async function handleOpenLicenses() {

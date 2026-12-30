@@ -55,6 +55,7 @@ function createPopup() {
 	const modules = {
 		svelte: { onMount() {}, onDestroy() {} },
 		'@tauri-apps/api/window': { getCurrentWindow: () => ({}) },
+		'@tauri-apps/api/app': { onBackButtonPress: async () => ({ unregister: async () => {} }) },
 		'@tauri-apps/api/event': { listen: async () => () => {} },
 		'#lib/util/windowState.ts': { windowFocused: store },
 		'#lib/util/notifications.ts': {
@@ -64,6 +65,10 @@ function createPopup() {
 		'#lib/util/platform.ts': { platform: store, isMobile: store },
 		'#lib/util/syncStatusStore.ts': { setSyncEndpointStatus() {} },
 		'#lib/tauri.ts': { TauriService: {} },
+		'#lib/util/shareImport.ts': {
+			summarizeShareImport: () => ({ title: '', message: '', detail: '', notify: null })
+		},
+		'#lib/util/androidBack.ts': { resolveBackAction: () => 'none' },
 		'#lib/windowManager.ts': {
 			WindowManager: class {
 				subscribeActivity() {
@@ -98,6 +103,7 @@ function createPopup() {
 	const handlers = load(`${script}\nexport { handleGlobalKeydown };`, modules, {
 		$state: (value) => value,
 		$derived: (value) => value,
+		$effect: () => {},
 		$platform: 'macos',
 		$isMobile: false,
 		$filterText: '',

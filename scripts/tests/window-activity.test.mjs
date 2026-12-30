@@ -59,6 +59,7 @@ function popup(t, platformName = 'linux') {
 	};
 	const modules = {
 		'@tauri-apps/api/window': { getCurrentWindow: () => appWindow },
+		'@tauri-apps/api/app': { onBackButtonPress: async () => ({ unregister: async () => {} }) },
 		'@tauri-apps/api/event': { listen },
 		'@tauri-apps/api/core': { invoke: async (command) => {
 			assert.equal(command, 'is_window_active');
@@ -74,6 +75,7 @@ function popup(t, platformName = 'linux') {
 		'#lib/util/shareImport.ts': {
 			summarizeShareImport: () => ({ title: '', message: '', detail: '', notify: null })
 		},
+		'#lib/util/androidBack.ts': { resolveBackAction: () => 'none' },
 		svelte: { onMount: (callback) => mounts.push(callback), onDestroy: (callback) => destroys.push(callback) }
 	};
 	modules['#lib/windowManager.ts'] = load(manager, modules);

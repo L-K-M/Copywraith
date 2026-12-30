@@ -20,12 +20,14 @@
 		progressValue = 0,
 		progressTone = 'normal',
 		progressLabel = '',
+		syncDetailsOpen = $bindable(false),
 		onshortcuts
 	}: {
 		progressVisible?: boolean;
 		progressValue?: number;
 		progressTone?: 'normal' | 'success' | 'error';
 		progressLabel?: string;
+		syncDetailsOpen?: boolean;
 		onshortcuts?: () => void;
 	} = $props();
 
@@ -53,7 +55,6 @@
 			`↑/↓, Page Up/Down: move · ${mod}F: filter`
 		].join('\n')
 	);
-	let showSyncDetails = $state(false);
 	let configuredLocalUrl: string | null = $state(null);
 	let configuredVpnUrl: string | null = $state(null);
 	let settingsError: string | null = $state(null);
@@ -161,8 +162,8 @@
 	 */
 	function toggleSyncDetails(event: MouseEvent) {
 		event.stopPropagation();
-		showSyncDetails = !showSyncDetails;
-		if (showSyncDetails) {
+		syncDetailsOpen = !syncDetailsOpen;
+		if (syncDetailsOpen) {
 			void loadSyncSettings();
 			void loadRefusedPushCounts();
 		}
@@ -290,7 +291,7 @@
 				class:unauthorized={$syncEndpointStatus.state === 'unauthorized'}
 				class:checking={$syncEndpointStatus.state === 'checking'}
 				title={endpointTooltip}
-				aria-expanded={showSyncDetails}
+				aria-expanded={syncDetailsOpen}
 				onclick={toggleSyncDetails}
 			>
 				{endpointText}
@@ -300,8 +301,8 @@
 	</div>
 </div>
 
-{#if showSyncDetails}
-	<MovableDialog title="Sync Details" width="360px" onclose={() => (showSyncDetails = false)}>
+{#if syncDetailsOpen}
+	<MovableDialog title="Sync Details" width="360px" onclose={() => (syncDetailsOpen = false)}>
 		<div class="sync-details-body" class:mobile={$isMobile} role="status">
 			{#if refusedLabel}
 				<p class="sync-refused">{refusedLabel}. Sync Now tries them again.</p>

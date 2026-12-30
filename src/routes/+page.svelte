@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
+	import { onBackButtonPress } from '@tauri-apps/api/app';
 	import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { TitleBar, Notification, ErrorBanner, ModalDialog, ProgressBar, Button } from '@lkmc/system7-ui';
 	import { WindowManager, WindowActivitySource } from '#lib/windowManager.ts';
@@ -36,6 +37,7 @@
 		isTypeToFilterKey,
 		type ShortcutAction
 	} from '#lib/util/keyboard.ts';
+	import { resolveBackAction } from '#lib/util/androidBack.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { summarizeShareImport } from '#lib/util/shareImport.ts';
 	import { TauriService } from '#lib/tauri.ts';
@@ -57,8 +59,10 @@
 	let quickKeysVisible = $state(false);
 	let showSettings = $state(false);
 	let showShortcuts = $state(false);
+	let syncDetailsOpen = $state(false);
 	let errorMessage = $state('');
 	let filterBar: FilterBar | undefined = $state();
+	let settingsDialog: SettingsDialog | undefined = $state();
 	let previewEntryId: string | null = $state(null);
 	let previewEntry = $derived(
 		previewEntryId ? $entries.find((entry) => entry.id === previewEntryId) ?? null : null
@@ -233,6 +237,54 @@
 
 	async function handleWindowShade() {
 		isWindowShaded = await windowManager.toggleShade();
+	}
+
+	/*
+	 * Android's back button closes the open dialog instead of backgrounding the
+	 * app with the dialog still there. Registering the listener takes over the
+	 * system default, so it only lives while a dialog is open; otherwise the
+	 * normal back behaviour stays in place.
+	 */
+	$effect(() => {
+		if ($platform !== 'android') return;
+		if (!shareProgressAwaitingAck && !previewEntry && !showSettings && !syncDetailsOpen) return;
+
+		let cancelled = false;
+		let listener: { unregister: () => Promise<void> } | undefined;
+
+		void onBackButtonPress(() => handleAndroidBack())
+			.then((registered) => {
+				if (cancelled) {
+					void registered.unregister();
+					return;
+				}
+				listener = registered;
+			})
+			.catch((e) => {
+				console.debug('Android back button listener unavailable:', e);
+			});
+
+		return () => {
+			cancelled = true;
+			void listener?.unregister();
+		};
+	});
+
+	function handleAndroidBack() {
+		const action = resolveBackAction({
+			shareResultOpen: shareProgressAwaitingAck,
+			previewOpen: previewEntry !== null,
+			settingsOpen: showSettings,
+			syncDetailsOpen
+		});
+
+		if (action === 'close-share-result') closeShareProgress();
+		else if (action === 'close-preview') previewEntryId = null;
+		else if (action === 'close-settings') {
+			// The graveyard and the cleanup question lie on top of Settings.
+			if (!settingsDialog?.closeNestedDialog()) showSettings = false;
+		}
+		else if (action === 'close-sync-details') syncDetailsOpen = false;
 	}
 
 	function handleWindowDrag(e: MouseEvent | TouchEvent) {
@@ -692,6 +744,7 @@
 				progressTone={mobileSyncProgressTone}
 				onshortcuts={() => (showShortcuts = true)}
 				progressLabel={mobileSyncProgressLabel}
+				bind:syncDetailsOpen
 			/>
 		</main>
 	{/if}
@@ -755,7 +808,7 @@
 -->
 <div class="dialog-layer" class:s7-root={$isMobile} class:mobile={$isMobile}>
 	{#if showSettings}
-		<SettingsDialog onclose={() => (showSettings = false)} />
+		<SettingsDialog bind:this={settingsDialog} onclose={() => (showSettings = false)} />
 	{/if}
 
 	{#if previewEntry}
