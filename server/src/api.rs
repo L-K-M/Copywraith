@@ -169,34 +169,54 @@ async fn auth_setup(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SetupRequest>,
 ) -> Result<StatusCode, AppError> {
-    if req.password.len() < 8 {
-        return Err(AppError::BadRequest(
-            "Password must be at least 8 characters".to_string(),
-        ));
-    }
-    if let Some(problem) = bearer_password_problem(&req.password) {
-        return Err(AppError::BadRequest(problem.to_string()));
-    }
+    validate_password(&req.password, "Password")?;
 
-    let mut crypto = state.crypto.lock().unwrap();
-    if crypto.is_initialized() {
-        return Err(AppError::BadRequest(
-            "Password already configured".to_string(),
-        ));
+    let _auth_op = state.auth_op.lock().await;
+
+    {
+        let crypto = state.crypto.lock().unwrap();
+        if crypto.is_initialized() {
+            return Err(AppError::BadRequest(
+                "Password already configured".to_string(),
+            ));
+        }
     }
 
     // Record that migration is needed before auth.json makes the server
     // active. If the process stops during or after setup, unlocking resumes
     // from this marker instead of leaving plaintext rows behind.
     state.storage.set_encryption_migration_pending(true)?;
-    crypto.setup_password(&req.password)?;
 
-    let dek = crypto
-        .get_dek()
-        .ok_or_else(|| anyhow::anyhow!("DEK not available after setup"))?;
-    drop(crypto); // release crypto lock before touching storage
+    let password = req.password.clone();
+    let permit = state
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+    let material = tokio::task::spawn_blocking(move || {
+        let result = crypto::create_auth_material(&password);
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Password derivation task failed: {e}")))??;
+    let (config, dek) = material;
 
-    if state.storage.migrate_encryption_if_pending(&dek)? {
+    {
+        let mut crypto = state.crypto.lock().unwrap();
+        crypto.install_setup(&req.password, config, dek)?;
+    }
+
+    let state_for_migration = state.clone();
+    let migrated = tokio::task::spawn_blocking(move || {
+        state_for_migration
+            .storage
+            .migrate_encryption_if_pending(&dek)
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Migration task failed: {e}")))?;
+    if migrated? {
         tracing::info!("Migrated existing data to encrypted storage");
     }
 
@@ -219,21 +239,25 @@ async fn auth_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UnlockRequest>,
 ) -> Result<StatusCode, AppError> {
-    let dek = {
-        let mut crypto = state.crypto.lock().unwrap();
-        if !crypto.is_initialized() {
-            return Err(AppError::BadRequest("No password configured".to_string()));
+    let _auth_op = state.auth_op.lock().await;
+    let dek = match check_password(&state, &req.password).await? {
+        AuthOutcome::Uninitialized => {
+            return Err(AppError::BadRequest("No password configured".to_string()))
         }
-
-        let ok = crypto.verify_and_unlock(&req.password)?;
-        if !ok {
-            return Err(AppError::Unauthorized);
-        }
-        crypto.get_dek()
+        AuthOutcome::WrongPassword => return Err(AppError::Unauthorized),
+        AuthOutcome::Authorized(dek) => dek,
     };
 
-    if let Some(dek) = dek {
-        if state.storage.migrate_encryption_if_pending(&dek)? {
+    if state.storage.encryption_migration_pending()? {
+        let state_for_migration = state.clone();
+        let migrated = tokio::task::spawn_blocking(move || {
+            state_for_migration
+                .storage
+                .migrate_encryption_if_pending(&dek)
+        })
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Migration task failed: {e}")))?;
+        if migrated? {
             tracing::info!("Resumed and completed encrypted storage migration");
         }
     }
@@ -262,19 +286,53 @@ async fn auth_change_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let _auth_op = state.auth_op.lock().await;
 
-    if req.new_password.len() < 8 {
+    let bearer = extract_bearer(&headers)
+        .ok_or(AppError::Unauthorized)?
+        .to_string();
+    let dek = match check_password(&state, &bearer).await? {
+        AuthOutcome::Uninitialized => return Err(AppError::SetupRequired),
+        AuthOutcome::WrongPassword => return Err(AppError::Unauthorized),
+        AuthOutcome::Authorized(dek) => dek,
+    };
+
+    validate_password(&req.new_password, "New password")?;
+    if req.old_password != bearer {
         return Err(AppError::BadRequest(
-            "New password must be at least 8 characters".to_string(),
+            "Old password is incorrect".to_string(),
         ));
     }
-    if let Some(problem) = bearer_password_problem(&req.new_password) {
-        return Err(AppError::BadRequest(problem.to_string()));
-    }
 
-    let mut crypto = state.crypto.lock().unwrap();
-    crypto.change_password(&req.old_password, &req.new_password)?;
+    let config_snapshot = state
+        .crypto
+        .lock()
+        .unwrap()
+        .auth_config_snapshot()
+        .ok_or_else(|| anyhow::anyhow!("No password configured"))?;
+
+    let new_password = req.new_password.clone();
+    let permit = state
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+    let new_config = tokio::task::spawn_blocking(move || {
+        let result = crypto::rewrap_auth_config(&dek, &new_password);
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Password derivation task failed: {e}")))??;
+
+    {
+        let mut crypto = state.crypto.lock().unwrap();
+        if crypto.auth_config_snapshot().as_ref() != Some(&config_snapshot) {
+            return Err(AppError::Unauthorized);
+        }
+        crypto.install_changed_password(&req.new_password, new_config, dek)?;
+    }
     Ok(StatusCode::OK)
 }
 
@@ -296,7 +354,7 @@ async fn auth_lock(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    authenticate_request(&state, &headers).await?;
     let mut crypto = state.crypto.lock().unwrap();
     crypto.lock();
     Ok(StatusCode::OK)
@@ -315,8 +373,9 @@ async fn auth_lock(
     )
 )]
 async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<HealthResponse> {
-    // Only include entry count when the caller is authenticated
-    let entries_count = if is_authorized(state.as_ref(), &headers) {
+    // Only include entry count when the caller is authenticated. Password
+    // verification runs on a blocking worker, never under the crypto lock.
+    let entries_count = if is_authorized_async(&state, &headers).await {
         Some(state.storage.count_entries().unwrap_or(0))
     } else {
         None
@@ -350,7 +409,7 @@ async fn create_entry(
     headers: HeaderMap,
     Json(req): Json<CreateEntryRequest>,
 ) -> Result<(StatusCode, Json<CreateEntryResponse>), AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
 
     // Cap individual text fields. The global body limit
     // (COPYWRAITH_MAX_BODY_BYTES) bounds the whole request, but without a
@@ -363,7 +422,6 @@ async fn create_entry(
         check_text_field_len("text_rtf", flavors.text_rtf.as_deref())?;
     }
 
-    let dek = get_dek(&state);
     let flavors = req
         .flavors
         .clone()
@@ -377,7 +435,7 @@ async fn create_entry(
         req.source_app.as_deref(),
         req.starred,
         &req.content_hash,
-        dek.as_ref(),
+        Some(&dek),
     )?;
 
     let blob_url = entry
@@ -424,7 +482,7 @@ async fn list_entries(
     headers: HeaderMap,
     Query(params): Query<ListEntriesParams>,
 ) -> Result<Json<ListEntriesResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
 
     if params.before_id.is_some() && params.before_updated_at.is_none() {
         return Err(AppError::BadRequest(
@@ -432,7 +490,6 @@ async fn list_entries(
         ));
     }
 
-    let dek = get_dek(&state);
     let limit = copywraith_core::api_types::clamp_limit(params.limit);
     let before_updated_at = params.before_updated_at.as_deref();
     let before_id = params.before_id.as_deref();
@@ -450,7 +507,7 @@ async fn list_entries(
         params.content_type,
         params.starred_only,
         params.search.as_deref(),
-        dek.as_ref(),
+        Some(&dek),
     )?;
 
     let has_more = (effective_offset + limit) < total as u32;
@@ -498,13 +555,12 @@ async fn get_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<EntryResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
-    let dek = get_dek(&state);
     let entry = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry(&id, Some(&dek))?
         .ok_or(AppError::NotFound)?;
 
     let blob_url = entry
@@ -543,17 +599,16 @@ async fn update_entry(
     Path(id): Path<String>,
     Json(req): Json<UpdateEntryRequest>,
 ) -> Result<Json<EntryResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
     if let Some(starred) = req.starred {
         state.storage.update_entry_starred(&id, starred)?;
     }
 
-    let dek = get_dek(&state);
     let entry = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry(&id, Some(&dek))?
         .ok_or(AppError::NotFound)?;
 
     let blob_url = entry
@@ -590,7 +645,7 @@ async fn delete_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let _dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
     let deleted = state.storage.delete_entry(&id)?;
@@ -624,30 +679,25 @@ async fn get_blob(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
-    let dek = get_dek(&state);
     let entry = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry(&id, Some(&dek))?
         .ok_or(AppError::NotFound)?;
 
     let hash = entry.blob_hash.ok_or(AppError::NotFound)?;
     let raw_data = state.storage.get_blob(&hash)?.ok_or(AppError::NotFound)?;
 
-    // Decrypt blob if encryption is active. A plaintext blob written before
-    // the envelope-magic check existed can start with the same `ENCB` bytes;
-    // its stored content hash matches the raw bytes, while a corrupted or
-    // tampered ciphertext does not.
-    let data = if let Some(ref dek) = dek {
-        match crypto::decrypt_blob(dek, &raw_data) {
-            Ok(data) => data,
-            Err(_) if copywraith_core::content::hash_bytes(&raw_data) == hash => raw_data,
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        raw_data
+    // Decrypt the blob. A plaintext blob written before the envelope-magic
+    // check existed can start with the same `ENCB` bytes; its stored content
+    // hash matches the raw bytes, while a corrupted or tampered ciphertext
+    // does not.
+    let data = match crypto::decrypt_blob(&dek, &raw_data) {
+        Ok(data) => data,
+        Err(_) if copywraith_core::content::hash_bytes(&raw_data) == hash => raw_data,
+        Err(error) => return Err(error.into()),
     };
 
     let content_type = match entry.content_type {
@@ -721,6 +771,27 @@ impl IntoResponse for AppError {
 /// Maximum size of a single text flavor on a created entry (10 MiB).
 const MAX_TEXT_FIELD_BYTES: usize = 10 * 1024 * 1024;
 
+const MIN_PASSWORD_BYTES: usize = 8;
+const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// Validate a new password before spending Argon2id memory on it.
+fn validate_password(password: &str, label: &str) -> Result<(), AppError> {
+    if password.len() < MIN_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "{label} must be at least {MIN_PASSWORD_BYTES} characters"
+        )));
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "{label} must be at most {MAX_PASSWORD_BYTES} bytes"
+        )));
+    }
+    if let Some(problem) = bearer_password_problem(password) {
+        return Err(AppError::BadRequest(problem.to_string()));
+    }
+    Ok(())
+}
+
 /// Reject an oversized text field before it is encrypted and indexed.
 fn check_text_field_len(field: &str, value: Option<&str>) -> Result<(), AppError> {
     if let Some(value) = value {
@@ -745,48 +816,102 @@ fn validate_entry_id(id: &str) -> Result<(), AppError> {
 // Auth helpers
 // ---------------------------------------------------------------------------
 
-/// Extract password from Bearer token and verify.
-/// Password must be configured; if not, returns 403 (setup required).
-fn ensure_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
-    let dek = {
-        let mut crypto = state.crypto.lock().unwrap();
-
-        if !crypto.is_initialized() {
-            return Err(AppError::SetupRequired);
-        }
-
-        let password = extract_bearer(headers).ok_or(AppError::Unauthorized)?;
-
-        let ok = crypto
-            .verify_and_unlock(password)
-            .map_err(AppError::Internal)?;
-        if !ok {
-            return Err(AppError::Unauthorized);
-        }
-
-        crypto
-            .get_dek()
-            .ok_or_else(|| anyhow::anyhow!("DEK unavailable after authorization"))?
-    };
-
-    // Finish any migration interrupted by a crash before touching data.
-    state.storage.migrate_encryption_if_pending(&dek)?;
-
-    Ok(())
+enum AuthOutcome {
+    Uninitialized,
+    WrongPassword,
+    Authorized([u8; 32]),
 }
 
-/// Non-failing auth check: returns true only when password is configured,
-/// a valid Bearer token is present, and the password verifies.
-fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    let mut crypto = state.crypto.lock().unwrap();
-    if !crypto.is_initialized() {
-        return false;
+/// Check a password against the current auth config. The expensive Argon2id
+/// derivation runs on a bounded blocking worker, never on an async worker and
+/// never while holding the crypto mutex.
+async fn check_password(state: &Arc<AppState>, password: &str) -> Result<AuthOutcome, AppError> {
+    let plan = { state.crypto.lock().unwrap().plan_verify(password) };
+    match plan {
+        crypto::VerifyPlan::Uninitialized => Ok(AuthOutcome::Uninitialized),
+        crypto::VerifyPlan::Verified { dek } => Ok(AuthOutcome::Authorized(dek)),
+        crypto::VerifyPlan::Derive { config, generation } => {
+            let permit = state
+                .password_checks
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+            let config_for_task = config.clone();
+            let password_owned = password.to_string();
+            let derived = tokio::task::spawn_blocking(move || {
+                let result = crypto::verify_password(&config_for_task, &password_owned);
+                drop(permit);
+                result
+            })
+            .await
+            .map_err(|e| {
+                AppError::Internal(anyhow::anyhow!("Password verification task failed: {e}"))
+            })?;
+
+            match derived? {
+                None => Ok(AuthOutcome::WrongPassword),
+                Some(dek) => {
+                    let accepted = {
+                        state
+                            .crypto
+                            .lock()
+                            .unwrap()
+                            .finish_derived_verify(&config, generation, password, dek)
+                    };
+                    if accepted {
+                        Ok(AuthOutcome::Authorized(dek))
+                    } else {
+                        Ok(AuthOutcome::WrongPassword)
+                    }
+                }
+            }
+        }
     }
-    let password = match extract_bearer(headers) {
-        Some(p) => p,
-        None => return false,
+}
+
+/// Authenticate a bearer request and return the per-request key snapshot.
+async fn authenticate_request(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Result<[u8; 32], AppError> {
+    let password = extract_bearer(headers).ok_or(AppError::Unauthorized)?;
+    match check_password(state, password).await? {
+        AuthOutcome::Uninitialized => Err(AppError::SetupRequired),
+        AuthOutcome::WrongPassword => Err(AppError::Unauthorized),
+        AuthOutcome::Authorized(dek) => Ok(dek),
+    }
+}
+
+/// Authenticate a data request, resume any pending migration off the async
+/// executor, and return the key snapshot that must be used for this request.
+async fn authorize_data(state: &Arc<AppState>, headers: &HeaderMap) -> Result<[u8; 32], AppError> {
+    let dek = authenticate_request(state, headers).await?;
+
+    if state.storage.encryption_migration_pending()? {
+        let state_for_migration = state.clone();
+        let migrated = tokio::task::spawn_blocking(move || {
+            state_for_migration
+                .storage
+                .migrate_encryption_if_pending(&dek)
+        })
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Migration task failed: {e}")))?;
+        migrated?;
+    }
+
+    Ok(dek)
+}
+
+/// Non-failing auth check for the health endpoint.
+async fn is_authorized_async(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    let Some(password) = extract_bearer(headers) else {
+        return false;
     };
-    crypto.verify_and_unlock(password).unwrap_or(false)
+    matches!(
+        check_password(state, password).await,
+        Ok(AuthOutcome::Authorized(_))
+    )
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -797,12 +922,6 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
             h.strip_prefix("Bearer ")
                 .or_else(|| h.strip_prefix("bearer "))
         })
-}
-
-/// Get the DEK. Returns `Some` after `ensure_authorized` has succeeded.
-fn get_dek(state: &AppState) -> Option<[u8; 32]> {
-    let crypto = state.crypto.lock().unwrap();
-    crypto.get_dek()
 }
 
 /// Mask text payloads on sensitive entries so the server never sends
@@ -857,10 +976,10 @@ mod tests {
 
         fn app() -> (tempfile::TempDir, axum::Router) {
             let dir = tempfile::tempdir().unwrap();
-            let state = Arc::new(AppState {
-                storage: Storage::new(dir.path()).unwrap(),
-                crypto: Mutex::new(CryptoState::load(dir.path()).unwrap()),
-            });
+            let state = Arc::new(AppState::new(
+                Storage::new(dir.path()).unwrap(),
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
             (dir, super::super::router().with_state(state))
         }
 
@@ -963,10 +1082,10 @@ mod tests {
                 .unwrap()
                 .blob_hash
                 .unwrap();
-            let state = Arc::new(AppState {
+            let state = Arc::new(AppState::new(
                 storage,
-                crypto: Mutex::new(CryptoState::load(dir.path()).unwrap()),
-            });
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
             let app = super::super::router().with_state(state.clone());
 
             let status = post(
@@ -1000,6 +1119,204 @@ mod tests {
             assert_eq!(
                 crate::crypto::decrypt_blob(&dek, &stored_blob).unwrap(),
                 blob_bytes
+            );
+        }
+
+        fn app_with_state() -> (tempfile::TempDir, axum::Router, Arc<AppState>) {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new(
+                Storage::new(dir.path()).unwrap(),
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
+            let app = super::super::router().with_state(state.clone());
+            (dir, app, state)
+        }
+
+        #[tokio::test]
+        async fn wrong_old_password_is_a_bad_request_and_new_password_takes_effect() {
+            let (_dir, app, _state) = app_with_state();
+            let current = "correct horse";
+            let next = "battery staple";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            let wrong_old = post(
+                &app,
+                "/auth/change-password",
+                Some(current),
+                serde_json::json!({ "old_password": "not the old password", "new_password": next }),
+            )
+            .await;
+            assert_eq!(wrong_old, StatusCode::BAD_REQUEST);
+
+            let changed = post(
+                &app,
+                "/auth/change-password",
+                Some(current),
+                serde_json::json!({ "old_password": current, "new_password": next }),
+            )
+            .await;
+            assert_eq!(changed, StatusCode::OK);
+
+            let with_old = app
+                .clone()
+                .oneshot(
+                    Request::get("/entries")
+                        .header(header::AUTHORIZATION, format!("Bearer {current}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(with_old, StatusCode::UNAUTHORIZED);
+
+            let with_new = app
+                .oneshot(
+                    Request::get("/entries")
+                        .header(header::AUTHORIZATION, format!("Bearer {next}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(with_new, StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn passwords_have_a_maximum_length() {
+            let (_dir, app, _state) = app_with_state();
+            let huge = "a".repeat(super::super::MAX_PASSWORD_BYTES + 1);
+            let status = post(
+                &app,
+                "/auth/setup",
+                None,
+                serde_json::json!({ "password": huge }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        #[tokio::test]
+        async fn lock_after_authorization_does_not_make_the_request_write_plaintext() {
+            use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+            let (dir, app, state) = app_with_state();
+            let current = "correct horse";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {current}").parse().unwrap(),
+            );
+            let dek = super::super::authorize_data(&state, &headers)
+                .await
+                .unwrap();
+
+            // Simulate /auth/lock winning the race after authorization.
+            {
+                let mut crypto = state.crypto.lock().unwrap();
+                crypto.lock();
+                assert!(crypto.get_dek().is_none());
+            }
+
+            let flavors = ClipboardFlavors {
+                text_plain: Some("written after lock".to_string()),
+                ..Default::default()
+            };
+            let (entry, _) = state
+                .storage
+                .create_entry(
+                    ContentType::Text,
+                    &flavors,
+                    None,
+                    None,
+                    None,
+                    "lock-race-hash",
+                    Some(&dek),
+                )
+                .unwrap();
+            let raw: String = rusqlite::Connection::open(dir.path().join("copywraith.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT text_content FROM entries WHERE id = ?1",
+                    rusqlite::params![entry.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(raw.starts_with("ENC:1:"));
+            assert_eq!(
+                crate::crypto::decrypt_text(&dek, &raw).unwrap(),
+                "written after lock"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+        async fn a_wrong_password_check_does_not_block_status_requests() {
+            use std::time::{Duration, Instant};
+
+            let (_dir, app, _state) = app_with_state();
+            let current = "correct horse";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            let wrong_app = app.clone();
+            let wrong = tokio::spawn(async move {
+                wrong_app
+                    .oneshot(
+                        Request::post("/auth/unlock")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({ "password": "wrong password" }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            });
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let start = Instant::now();
+            let status = app
+                .oneshot(Request::get("/auth/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status();
+            let status_elapsed = start.elapsed();
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(wrong.await.unwrap(), StatusCode::UNAUTHORIZED);
+            assert!(
+                status_elapsed < Duration::from_millis(150),
+                "status waited {status_elapsed:?} behind a password derivation"
             );
         }
 
@@ -1053,10 +1370,7 @@ mod tests {
 
         let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
         crypto.setup_password("fixture-password").unwrap();
-        let state = Arc::new(crate::AppState {
-            storage,
-            crypto: std::sync::Mutex::new(crypto),
-        });
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
         let app = super::router().with_state(state);
 
         let response = app

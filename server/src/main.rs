@@ -42,9 +42,29 @@ const SWAGGER_UI_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
+/// Bounds concurrent Argon2id derivations (64 MiB each) so a burst of stale
+/// passwords cannot exhaust memory or CPU while still running off the async
+/// workers.
+pub const MAX_CONCURRENT_PASSWORD_CHECKS: usize = 2;
+
 pub struct AppState {
     pub storage: Storage,
     pub crypto: SharedCryptoState,
+    /// Serialises password setup and change-password operations.
+    pub auth_op: tokio::sync::Mutex<()>,
+    /// Limits simultaneous Argon2id derivations.
+    pub password_checks: Arc<tokio::sync::Semaphore>,
+}
+
+impl AppState {
+    pub fn new(storage: Storage, crypto: SharedCryptoState) -> Self {
+        Self {
+            storage,
+            crypto,
+            auth_op: tokio::sync::Mutex::new(()),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PASSWORD_CHECKS)),
+        }
+    }
 }
 
 #[tokio::main]
@@ -72,10 +92,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("No password configured -- password setup required before use");
     }
 
-    let state = Arc::new(AppState {
-        storage,
-        crypto: Mutex::new(crypto_state),
-    });
+    let state = Arc::new(AppState::new(storage, Mutex::new(crypto_state)));
 
     // Resolve UI dist directory: check env var, then common relative paths
     let ui_dir = resolve_ui_dir();
@@ -192,10 +209,10 @@ mod tests {
 
     fn test_app() -> (tempfile::TempDir, Router) {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState {
-            storage: Storage::new(dir.path()).unwrap(),
-            crypto: Mutex::new(CryptoState::load(dir.path()).unwrap()),
-        });
+        let state = Arc::new(AppState::new(
+            Storage::new(dir.path()).unwrap(),
+            Mutex::new(CryptoState::load(dir.path()).unwrap()),
+        ));
         (dir, build_app(state, None))
     }
 
