@@ -114,7 +114,8 @@ fn export_entry_record(entry: ClipboardEntry, local_only: bool) -> ExportEntryRe
         .flavors
         .clone()
         .merge_legacy(content_type, entry.text_content.as_deref());
-    let sensitive = entry.sensitive || resolved.contains_sensitive_data();
+    // The entry comes from row_to_entry, which has checked the text already.
+    let sensitive = entry.sensitive;
     ExportEntryRecord {
         record_type: "entry".to_string(),
         id: entry.id,
@@ -818,7 +819,7 @@ impl LocalStorage {
                     "0"
                 };
                 let sql = format!(
-                    "SELECT {}, {}, rowid FROM entries
+                    "SELECT {}, {} AS export_local_only, rowid AS export_rowid FROM entries
                      WHERE rowid > ?1{} ORDER BY rowid ASC LIMIT ?2",
                     ENTRY_SELECT_COLUMNS, local_only_expr, active_filter
                 );
@@ -827,8 +828,11 @@ impl LocalStorage {
                     params![last_rowid, HISTORY_EXPORT_PAGE_SIZE as i64],
                     |row| {
                         let entry = row_to_entry(row)?;
-                        let local_only = row.get::<_, Option<i32>>(13)?.unwrap_or(0) != 0;
-                        let rowid = row.get::<_, i64>(14)?;
+                        // By name, because the shared column list can grow. A
+                        // wrong rowid here would never reach the last page.
+                        let local_only =
+                            row.get::<_, Option<i32>>("export_local_only")?.unwrap_or(0) != 0;
+                        let rowid = row.get::<_, i64>("export_rowid")?;
                         Ok((rowid, entry, local_only))
                     },
                 )?;
