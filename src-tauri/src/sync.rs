@@ -1108,9 +1108,9 @@ fn remote_entry_has_content(entry: &ClipboardEntry, flavors: &ClipboardFlavors) 
         .file_list
         .as_ref()
         .is_some_and(|files| !files.is_empty());
-    let has_picture = entry.content_type == ContentType::Image
-        && (entry.blob_hash.is_some() || entry.blob_size.is_some());
-    has_text || has_files || has_picture
+    let has_blob = entry.blob_hash.is_some()
+        || (entry.content_type == ContentType::Image && entry.blob_size.is_some());
+    has_text || has_files || has_blob
 }
 
 /// Whether two settings point at different sets of servers.
@@ -1889,5 +1889,60 @@ mod timeout_tests {
         };
 
         assert_eq!(push_payload_bytes(&req), 150);
+    }
+}
+
+#[cfg(test)]
+mod remote_content_tests {
+    use super::*;
+
+    #[test]
+    fn any_type_with_a_blob_counts_as_content_but_blob_size_only_for_images() {
+        let empty = ClipboardEntry::new_text(String::new());
+        assert!(!remote_entry_has_content(
+            &empty,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut file_with_blob = ClipboardEntry::new_text("x".to_string());
+        file_with_blob.content_type = ContentType::File;
+        file_with_blob.flavors = ClipboardFlavors::default();
+        file_with_blob.text_content = None;
+        file_with_blob.blob_hash = Some("a".repeat(64));
+        assert!(remote_entry_has_content(
+            &file_with_blob,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut text_with_blob = file_with_blob.clone();
+        text_with_blob.content_type = ContentType::Text;
+        assert!(remote_entry_has_content(
+            &text_with_blob,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut image_size_only = ClipboardEntry::new_text("x".to_string());
+        image_size_only.content_type = ContentType::Image;
+        image_size_only.flavors = ClipboardFlavors::default();
+        image_size_only.text_content = None;
+        image_size_only.blob_hash = None;
+        image_size_only.blob_size = Some(0);
+        assert!(remote_entry_has_content(
+            &image_size_only,
+            &ClipboardFlavors::default()
+        ));
+
+        let mut text_size_only = image_size_only.clone();
+        text_size_only.content_type = ContentType::Text;
+        assert!(!remote_entry_has_content(
+            &text_size_only,
+            &ClipboardFlavors::default()
+        ));
+
+        let files = ClipboardFlavors {
+            file_list: Some(vec!["/invented/note.txt".to_string()]),
+            ..ClipboardFlavors::default()
+        };
+        assert!(remote_entry_has_content(&empty, &files));
     }
 }
