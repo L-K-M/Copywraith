@@ -34,23 +34,48 @@ describe('blob cache', () => {
 		expect(create).toHaveBeenCalledTimes(2);
 	});
 
-	it('reuses downloaded bytes for a later download without creating another object URL', async () => {
+	it('reuses loaded bytes for a download without storing bytes fetched only for a download', async () => {
 		vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x');
 		vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
 		const fetchBlob = vi.fn().mockResolvedValue(new Blob(['bytes'], { type: 'image/png' }));
 		const cache = createBlobCache(fetchBlob);
+
+		// A download first borrows without an existing entry; nothing is retained.
+		const first = await cache.borrowBlob('/api/entries/b/blob');
+		expect(await first.text()).toBe('bytes');
+		const again = await cache.borrowBlob('/api/entries/b/blob');
+		expect(await again.text()).toBe('bytes');
+		expect(fetchBlob).toHaveBeenCalledTimes(2);
+
+		// Once a row has loaded the blob, the download reuses that promise.
 		await cache.acquireObjectUrl('/api/entries/b/blob');
-		const direct = await cache.getBlob('/api/entries/b/blob');
-		expect(await direct.text()).toBe('bytes');
-		expect(fetchBlob).toHaveBeenCalledOnce();
+		const reused = await cache.borrowBlob('/api/entries/b/blob');
+		expect(await reused.text()).toBe('bytes');
+		expect(fetchBlob).toHaveBeenCalledTimes(3);
 	});
 
 	it('drops a failed fetch so a later attempt tries again', async () => {
 		const fetchBlob = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(new Blob(['ok']));
 		const cache = createBlobCache(fetchBlob);
 		await expect(cache.acquireObjectUrl('/api/entries/c/blob')).rejects.toThrow('offline');
-		const blob = await cache.getBlob('/api/entries/c/blob');
+		const blob = await cache.borrowBlob('/api/entries/c/blob');
 		expect(await blob.text()).toBe('ok');
 		expect(fetchBlob).toHaveBeenCalledTimes(2);
+	});
+
+	it('clear revokes every shared object URL and empties the cache', async () => {
+		const create = vi.spyOn(URL, 'createObjectURL').mockReturnValueOnce('blob:a').mockReturnValueOnce('blob:b');
+		const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+		const fetchBlob = vi.fn().mockResolvedValue(new Blob(['img']));
+		const cache = createBlobCache(fetchBlob);
+		await cache.acquireObjectUrl('/api/entries/d/blob');
+		await cache.acquireObjectUrl('/api/entries/e/blob');
+		expect(create).toHaveBeenCalledTimes(2);
+
+		cache.clear();
+		expect(revoke.mock.calls.map(([url]) => url)).toEqual(['blob:a', 'blob:b']);
+
+		await cache.acquireObjectUrl('/api/entries/d/blob');
+		expect(fetchBlob).toHaveBeenCalledTimes(3);
 	});
 });

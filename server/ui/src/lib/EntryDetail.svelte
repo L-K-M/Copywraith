@@ -150,7 +150,7 @@
 			{:else if entry.content_type === 'file'}
 				{#if fileList.length}
 					<ul class="file-list">
-						{#each fileList as file (file)}
+						{#each fileList as file}
 							<li>{file}</li>
 						{/each}
 					</ul>
@@ -159,13 +159,12 @@
 				{/if}
 			{:else if viewText}
 				{#if views.length > 1}
-					<div class="view-tabs" role="tablist" aria-label="Text format">
+					<div class="view-tabs" role="group" aria-label="Text format">
 						{#each views as view (view.id)}
 							<button
 								type="button"
-								role="tab"
 								class="view-tab"
-								aria-selected={selectedView?.id === view.id}
+								aria-pressed={selectedView?.id === view.id}
 								onclick={() => selectView(view.id)}
 							>
 								{view.label}
@@ -259,7 +258,7 @@
 		cursor: pointer;
 	}
 
-	.view-tab[aria-selected='true'] {
+	.view-tab[aria-pressed='true'] {
 		background: #000;
 		color: #fff;
 	}
