@@ -164,3 +164,19 @@ it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN])('clears the session after a lock re
 	else await expect(result).rejects.toThrow(new Error(`HTTP ${status}`));
 	expect(api.getSessionPassword()).toBeNull();
 });
+
+it('clears the session before a lock request that fails at the network level', async () => {
+	fetchMock.mockRejectedValue(new TypeError('Network unavailable'));
+	const result = api.lockServer();
+	// The request still carries the session password captured before it was cleared.
+	expect(api.getSessionPassword()).toBeNull();
+	await expect(result).rejects.toThrow(new TypeError('Network unavailable'));
+	expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: `Bearer ${PASSWORD}` });
+	expect(api.getSessionPassword()).toBeNull();
+});
+
+it('clears the session when changing a password with an expired session', async () => {
+	fetchMock.mockResolvedValue(new Response(null, { status: HTTP.UNAUTHORIZED }));
+	await expect(api.changePassword(PASSWORD, 'replacement password')).rejects.toThrow(new Error('Unauthorized'));
+	expect(api.getSessionPassword()).toBeNull();
+});

@@ -130,11 +130,15 @@ export async function unlockServer(password: string): Promise<void> {
 }
 
 export async function lockServer(): Promise<void> {
+	// Capture the header before clearing the local session: a failed request must
+	// never leave the password in this browser. Even when the server cannot be
+	// reached, reloading the page has to show the unlock screen again.
+	const headers = buildHeaders();
+	clearSession();
 	const resp = await fetch(apiUrl('/auth/lock'), {
 		method: 'POST',
-		headers: buildHeaders()
+		headers
 	});
-	clearSession();
 	if (!resp.ok && resp.status !== 401) throw new Error(`HTTP ${resp.status}`);
 }
 
@@ -145,6 +149,10 @@ export async function changePassword(oldPassword: string, newPassword: string): 
 		body: JSON.stringify({ old_password: oldPassword, new_password: newPassword })
 	});
 	if (!resp.ok) {
+		if (resp.status === 401) {
+			clearSession();
+			throw new Error('Unauthorized');
+		}
 		const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
 		throw new Error(data.error || `HTTP ${resp.status}`);
 	}
