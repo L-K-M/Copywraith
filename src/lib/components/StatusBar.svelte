@@ -437,7 +437,7 @@
 
 	.status-bar.mobile .status-endpoint {
 		max-width: 60vw;
-		min-height: 32px;
+		min-height: 44px;
 		padding: 4px 8px;
 		font-size: 16px;
 	}

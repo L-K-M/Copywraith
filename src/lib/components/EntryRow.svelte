@@ -232,6 +232,8 @@
 			onmousedown={stopRowClick}
 			onclick={handleStarClick}
 			title={entry.starred ? 'Unstar' : 'Star'}
+			aria-label={entry.starred ? 'Unstar' : 'Star'}
+			aria-pressed={entry.starred}
 		>
 			{entry.starred ? '\u2605' : '\u2606'}
 		</button>
@@ -272,7 +274,9 @@
 	<td class="col-time">
 		{#if $isMobile}
 			<!-- Balloon help needs hover; the preview dialog shows the full date. -->
-			<span class="time">{relativeTime}</span>
+			<span class="time" aria-label={`${relativeTime}, ${new Date(entry.updated_at).toLocaleString()}`}>
+				{relativeTime}
+			</span>
 		{:else}
 			<BalloonHelp message={new Date(entry.updated_at).toLocaleString()} delay={600}>
 				<span class="time">{relativeTime}</span>

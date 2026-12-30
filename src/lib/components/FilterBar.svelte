@@ -176,20 +176,22 @@
 	 * library, hence :global; the label stays the tap target it already is.
 	 */
 	.filter-bar.mobile .filter-input {
-		min-height: 40px;
+		min-height: 44px;
+		padding-right: 64px;
 	}
 
 	.filter-bar.mobile .clear-filter-btn {
-		height: 32px;
+		height: 44px;
+		min-width: 52px;
 		font-size: 16px;
 	}
 
 	.filter-bar.mobile :global(.sys7-checkbox) {
-		min-height: 40px;
+		min-height: 44px;
 	}
 
 	.filter-bar.mobile :global(.sys7-btn) {
-		min-height: 36px;
+		min-height: 44px;
 	}
 
 	@media (max-width: 520px) {
