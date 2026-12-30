@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use chrono::Utc;
@@ -14,6 +14,9 @@ use crate::crypto;
 pub struct Storage {
     db: Mutex<Connection>,
     blob_dir: PathBuf,
+    /// Unfiltered row count, kept in step with inserts and deletes so list and
+    /// health requests do not run COUNT(*) over the whole history.
+    entry_count: AtomicU64,
     migration_lock: Mutex<()>,
     rows_encrypted: AtomicBool,
     blobs_encrypted: AtomicBool,
@@ -32,6 +35,16 @@ const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
 
 type StoredTextFields = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+type FlavorBackfillRow = (
+    String,
     String,
     Option<String>,
     Option<String>,
@@ -105,71 +118,85 @@ fn backfill_flavor_columns(conn: &Connection) -> anyhow::Result<()> {
         [],
     )?;
 
-    let mut stmt = conn.prepare(
-        "SELECT id, content_type, text_content, text_plain, text_html, text_rtf, search_text FROM entries",
-    )?;
-
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    for (id, content_type_raw, text_content, text_plain, text_html, text_rtf, search_text) in rows {
-        let content_type = content_type_raw
-            .parse::<ContentType>()
-            .unwrap_or(ContentType::Text);
-
-        let prev_text_plain = text_plain.clone();
-        let prev_text_html = text_html.clone();
-        let prev_text_rtf = text_rtf.clone();
-
-        let flavors = ClipboardFlavors {
-            text_plain,
-            text_html,
-            text_rtf,
-            file_list: None,
-        }
-        .merge_legacy(content_type, text_content.as_deref());
-
-        let next_text_content = flavors.to_legacy_text_content(content_type);
-        let next_search_text = flavors.best_plain_text();
-        let next_text_plain = flavors.text_plain.clone();
-        let next_text_html = flavors.text_html.clone();
-        let next_text_rtf = flavors.text_rtf.clone();
-
-        if text_content != next_text_content
-            || search_text != next_search_text
-            || prev_text_plain != next_text_plain
-            || prev_text_html != next_text_html
-            || prev_text_rtf != next_text_rtf
-        {
-            conn.execute(
-                "UPDATE entries
-                 SET text_content = ?1,
-                     text_plain = ?2,
-                     text_html = ?3,
-                     text_rtf = ?4,
-                     search_text = ?5
-                 WHERE id = ?6",
-                params![
-                    next_text_content,
-                    next_text_plain,
-                    next_text_html,
-                    next_text_rtf,
-                    next_search_text,
-                    id
-                ],
+    let mut last_id = String::new();
+    loop {
+        let rows: Vec<FlavorBackfillRow> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, content_type, text_content, text_plain, text_html, text_rtf, search_text
+                 FROM entries
+                 WHERE id > ?1
+                 ORDER BY id
+                 LIMIT 500",
             )?;
+            let rows = stmt
+                .query_map(params![last_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if rows.is_empty() {
+            break;
+        }
+
+        for (id, content_type_raw, text_content, text_plain, text_html, text_rtf, search_text) in
+            rows
+        {
+            last_id = id.clone();
+            let content_type = content_type_raw
+                .parse::<ContentType>()
+                .unwrap_or(ContentType::Text);
+
+            let prev_text_plain = text_plain.clone();
+            let prev_text_html = text_html.clone();
+            let prev_text_rtf = text_rtf.clone();
+
+            let flavors = ClipboardFlavors {
+                text_plain,
+                text_html,
+                text_rtf,
+                file_list: None,
+            }
+            .merge_legacy(content_type, text_content.as_deref());
+
+            let next_text_content = flavors.to_legacy_text_content(content_type);
+            let next_search_text = flavors.best_plain_text();
+            let next_text_plain = flavors.text_plain.clone();
+            let next_text_html = flavors.text_html.clone();
+            let next_text_rtf = flavors.text_rtf.clone();
+
+            if text_content != next_text_content
+                || search_text != next_search_text
+                || prev_text_plain != next_text_plain
+                || prev_text_html != next_text_html
+                || prev_text_rtf != next_text_rtf
+            {
+                conn.execute(
+                    "UPDATE entries
+                     SET text_content = ?1,
+                         text_plain = ?2,
+                         text_html = ?3,
+                         text_rtf = ?4,
+                         search_text = ?5
+                     WHERE id = ?6",
+                    params![
+                        next_text_content,
+                        next_text_plain,
+                        next_text_html,
+                        next_text_rtf,
+                        next_search_text,
+                        id
+                    ],
+                )?;
+            }
         }
     }
 
@@ -442,6 +469,26 @@ fn cleanup_stale_blob_temp_files(blob_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Case-insensitive substring check. ASCII needles avoid allocating a
+/// lowercased copy of every scanned entry; Unicode needles fall back to the
+/// full Unicode lowercase mapping.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let haystack = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if haystack.len() < needle.len() {
+            return false;
+        }
+        return haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 impl Storage {
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
         let db_path = data_dir.join("copywraith.db");
@@ -493,10 +540,11 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_entries_created_at ON entries(created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_entries_updated_at ON entries(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_entries_starred ON entries(starred) WHERE starred = 1;
             CREATE INDEX IF NOT EXISTS idx_entries_content_type ON entries(content_type);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_content_hash ON entries(content_hash);
+            CREATE INDEX IF NOT EXISTS idx_entries_updated_at_id ON entries(updated_at DESC, id DESC);
+            DROP INDEX IF EXISTS idx_entries_updated_at;
 
             CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
                 search_text,
@@ -547,10 +595,14 @@ impl Storage {
         };
         let rows_encrypted = version_marker(ENCRYPTED_ROWS_VERSION_KEY)?;
         let blobs_encrypted = version_marker(ENCRYPTED_BLOBS_VERSION_KEY)?;
+        let entry_count: u64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |row| {
+            row.get::<_, i64>(0).map(|count| count as u64)
+        })?;
 
         Ok(Self {
             db: Mutex::new(conn),
             blob_dir,
+            entry_count: AtomicU64::new(entry_count),
             migration_lock: Mutex::new(()),
             rows_encrypted: AtomicBool::new(rows_encrypted),
             blobs_encrypted: AtomicBool::new(blobs_encrypted),
@@ -673,6 +725,7 @@ impl Storage {
                 now.to_rfc3339(),
             ],
         )?;
+        self.entry_count.fetch_add(1, Ordering::Relaxed);
 
         let entry = ClipboardEntry {
             id,
@@ -842,70 +895,87 @@ impl Storage {
         };
 
         if memory_search {
-            // Encrypted search: load all matching entries, decrypt, filter, paginate in memory
+            // Encrypted search: stream rows and decrypt only the search text.
+            // Count every match for `total`, but keep only the requested page's
+            // ids before loading and decrypting those entries.
+            let dek = dek.unwrap(); // safe: memory_search implies dek.is_some()
+            let needle = search_term.as_deref().unwrap_or("");
             let query_sql = format!(
-                "SELECT {}
+                "SELECT e.id, e.search_text
                  FROM entries e {} {}
                  ORDER BY e.updated_at DESC, e.id DESC",
-                ENTRY_SELECT_COLUMNS, fts_join, where_clause,
+                fts_join, where_clause,
             );
 
             let mut stmt = db.prepare(&query_sql)?;
             let param_refs: Vec<&dyn rusqlite::types::ToSql> =
                 params_vec.iter().map(|p| p.as_ref()).collect();
+            let mut rows = stmt.query(param_refs.as_slice())?;
 
-            let all_entries = stmt
-                .query_map(param_refs.as_slice(), row_to_entry)?
-                .collect::<Result<Vec<_>, _>>()?;
+            let start = effective_offset as u64;
+            let limit = limit as u64;
+            let mut total: u64 = 0;
+            let mut page_ids: Vec<String> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let stored_search: Option<String> = row.get(1)?;
+                let Some(stored_search) = stored_search else {
+                    continue;
+                };
+                let plain = match decrypt_optional_text(dek, Some(stored_search)) {
+                    Ok(Some(plain)) => plain,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            "Entry {} could not be decrypted during search; skipping it: {}",
+                            id,
+                            error
+                        );
+                        continue;
+                    }
+                };
+                if contains_case_insensitive(&plain, needle) {
+                    if total >= start && (page_ids.len() as u64) < limit {
+                        page_ids.push(id);
+                    }
+                    total += 1;
+                }
+            }
+            drop(rows);
+            drop(stmt);
 
-            let dek = dek.unwrap(); // safe: memory_search implies dek.is_some()
-            let mut filtered: Vec<ListedEntry> = Vec::new();
-            for mut entry in all_entries {
+            let mut page = Vec::with_capacity(page_ids.len());
+            let fetch_sql = format!("SELECT {} FROM entries WHERE id = ?1", ENTRY_SELECT_COLUMNS);
+            let mut fetch = db.prepare(&fetch_sql)?;
+            for id in page_ids {
+                let mut entry = fetch.query_row(params![id], row_to_entry)?;
+                let mut unreadable = false;
                 if let Err(error) = decrypt_entry_text_fields(&mut entry, dek) {
                     tracing::warn!(
-                        "Entry {} could not be decrypted during search; skipping it: {}",
+                        "Entry {} could not be decrypted during search; hiding its text: {}",
                         entry.id,
                         error
                     );
-                    continue;
+                    redact_unreadable_entry(&mut entry);
+                    unreadable = true;
                 }
-
-                if let Some(plain) = entry.best_plain_text() {
-                    if plain
-                        .to_lowercase()
-                        .contains(search_term.as_deref().unwrap_or(""))
-                    {
-                        filtered.push(ListedEntry {
-                            entry,
-                            unreadable: false,
-                        });
-                    }
-                }
+                page.push(ListedEntry { entry, unreadable });
             }
-
-            let total = filtered.len() as u64;
-            let start = effective_offset as usize;
-            let end = (start + limit as usize).min(filtered.len());
-            let page: Vec<ListedEntry> = if start < filtered.len() {
-                filtered[start..end]
-                    .iter()
-                    .map(|listed| ListedEntry {
-                        entry: listed.entry.clone(),
-                        unreadable: listed.unreadable,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
 
             Ok((page, total))
         } else {
             // Normal path (plaintext FTS or no search)
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM entries e {} {}",
-                fts_join, where_clause
-            );
-            let total: u64 = {
+            let unfiltered = content_type.is_none()
+                && !starred_only
+                && search.is_none()
+                && before_updated_at.is_none();
+            let total: u64 = if unfiltered {
+                self.entry_count.load(Ordering::Relaxed)
+            } else {
+                let count_sql = format!(
+                    "SELECT COUNT(*) FROM entries e {} {}",
+                    fts_join, where_clause
+                );
                 let mut stmt = db.prepare(&count_sql)?;
                 let param_refs: Vec<&dyn rusqlite::types::ToSql> =
                     params_vec.iter().map(|p| p.as_ref()).collect();
@@ -1130,6 +1200,13 @@ impl Storage {
             .flatten();
 
         let rows = db.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+        if rows > 0 {
+            let _ = self
+                .entry_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    count.checked_sub(1)
+                });
+        }
 
         // Clean up blob file if no other entries reference it
         if let Some(hash) = blob_hash {
@@ -1161,9 +1238,7 @@ impl Storage {
     }
 
     pub fn count_entries(&self) -> anyhow::Result<u64> {
-        let db = self.db.lock().unwrap();
-        let count: i64 = db.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
-        Ok(count as u64)
+        Ok(self.entry_count.load(Ordering::Relaxed))
     }
 
     // -----------------------------------------------------------------------
@@ -2027,5 +2102,151 @@ mod encryption_tests {
         add(&storage, "plain", Some(&DEK));
 
         assert_eq!(texts(&storage, None), ["ENC:1:hello", "plain"]);
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    const DEK: [u8; 32] = [9; 32];
+
+    fn add_text(storage: &Storage, text: &str, dek: Option<&[u8; 32]>) -> String {
+        let flavors = ClipboardFlavors {
+            text_plain: Some(text.to_string()),
+            ..Default::default()
+        };
+        let hash = hash_bytes(format!("{text}-{}-{}", text.len(), rand_suffix()).as_bytes());
+        storage
+            .create_entry(ContentType::Text, &flavors, None, None, None, &hash, dek)
+            .unwrap()
+            .0
+            .id
+    }
+
+    fn rand_suffix() -> String {
+        ulid::Ulid::generate().to_string()
+    }
+
+    #[test]
+    fn encrypted_search_is_case_insensitive_and_paginates() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        add_text(&storage, "Grüezi aus Zürich am See", Some(&DEK));
+        add_text(&storage, "Meeting notes about the ferry", Some(&DEK));
+        add_text(&storage, "Another note about the ferry", Some(&DEK));
+        add_text(&storage, "Der Zug nach Murten fährt um 7:42", Some(&DEK));
+
+        let (page, total) = storage
+            .list_entries(50, 0, None, None, None, false, Some("GRÜEZI"), Some(&DEK))
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(
+            page[0].text_content.as_deref(),
+            Some("Grüezi aus Zürich am See")
+        );
+
+        let (page, total) = storage
+            .list_entries(50, 0, None, None, None, false, Some("ZÜRICH"), Some(&DEK))
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(
+            page[0].text_content.as_deref(),
+            Some("Grüezi aus Zürich am See")
+        );
+
+        let (first, total) = storage
+            .list_entries(1, 0, None, None, None, false, Some("ferry"), Some(&DEK))
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(first.len(), 1);
+        let (second, total) = storage
+            .list_entries(1, 1, None, None, None, false, Some("ferry"), Some(&DEK))
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(second.len(), 1);
+        assert_ne!(first[0].id, second[0].id);
+        let (beyond, total) = storage
+            .list_entries(1, 2, None, None, None, false, Some("ferry"), Some(&DEK))
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(beyond.is_empty());
+    }
+
+    #[test]
+    fn unfiltered_list_and_count_follow_inserts_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        assert_eq!(storage.count_entries().unwrap(), 0);
+        assert_eq!(
+            storage
+                .list_entries(50, 0, None, None, None, false, None, None)
+                .unwrap()
+                .1,
+            0
+        );
+
+        let ids = [
+            add_text(&storage, "one", None),
+            add_text(&storage, "two", None),
+            add_text(&storage, "three", None),
+        ];
+        assert_eq!(storage.count_entries().unwrap(), 3);
+        assert_eq!(
+            storage
+                .list_entries(50, 0, None, None, None, false, None, None)
+                .unwrap()
+                .1,
+            3
+        );
+
+        assert!(storage.delete_entry(&ids[0]).unwrap());
+        assert!(!storage.delete_entry("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap());
+        assert_eq!(storage.count_entries().unwrap(), 2);
+        let (entries, total) = storage
+            .list_entries(50, 0, None, None, None, false, None, None)
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(entries.len(), 2);
+    }
+    #[test]
+    fn a_search_page_marks_a_damaged_entry_unreadable_and_returns_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let good_id = add_text(&storage, "needle in the good entry", Some(&DEK));
+        let bad_id = add_text(&storage, "needle in the damaged entry", Some(&DEK));
+        let bad_ciphertext = format!(
+            "ENC:1:{}",
+            copywraith_core::content::bytes_to_base64(&[0u8; 64])
+        );
+        Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entries SET text_html = ?1 WHERE id = ?2",
+                params![bad_ciphertext, bad_id],
+            )
+            .unwrap();
+
+        let (page, total) = storage
+            .list_entries_checked(50, 0, None, None, None, false, Some("needle"), Some(&DEK))
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 2);
+        let bad = page
+            .iter()
+            .find(|listed| listed.entry.id == bad_id)
+            .unwrap();
+        assert!(bad.unreadable);
+        assert_eq!(bad.entry.text_content, None);
+        assert!(bad.entry.sensitive);
+        let good = page
+            .iter()
+            .find(|listed| listed.entry.id == good_id)
+            .unwrap();
+        assert!(!good.unreadable);
+        assert_eq!(
+            good.entry.text_content.as_deref(),
+            Some("needle in the good entry")
+        );
     }
 }
