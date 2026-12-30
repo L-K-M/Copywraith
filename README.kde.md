@@ -86,7 +86,8 @@ Copywraith** to assign or disable them:
 
 New actions start unbound to avoid desktop conflicts. Existing KDE assignments,
 including disabled actions, survive registration and daemon restarts. KDE owns
-these bindings; Copywraith's accelerator fields apply to other desktops.
+these bindings; the shortcut fields of Copywraith's Settings apply to other
+desktops.
 Copywraith Settings shows connection status and a **Refresh status** button.
 It retries automatically if the service disconnects.
 

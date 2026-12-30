@@ -116,7 +116,10 @@ Inside the list:
 - `Space` on a focused row: open entry preview dialog
 - `Enter` on a focused row: paste
 
-Shortcuts can be changed in Settings.
+To change them, open Settings with `Cmd+,`, click a shortcut and press the keys
+you want. The close box next to it turns the shortcut off. A key needs Command,
+Control or Option next to it, and the keys must be free: when another app
+already uses them, Settings says so and the previous shortcut keeps working.
 
 ## Clipboard And Paste Behavior
 

@@ -1,5 +1,5 @@
 import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/core';
-import type { ClipboardEntry, Settings, ShortcutStatus } from './types';
+import type { ClipboardEntry, Settings, ShortcutStatus, UpdateSettingsResult } from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
 
@@ -96,10 +96,16 @@ export class TauriService {
 		return await invoke('get_settings');
 	}
 
-	static async updateSettings(settings: Settings): Promise<void> {
-		await invoke('update_settings', { settings });
+	/**
+	 * Save the settings. On the desktop this also registers the shortcuts; the
+	 * answer names the ones the system refused, whose earlier keys are kept.
+	 */
+	static async updateSettings(settings: Settings): Promise<UpdateSettingsResult> {
+		const result: UpdateSettingsResult | null = await invoke('update_settings', { settings });
+		return result ?? { kept_shortcuts: [] };
 	}
 
+	/** Register the stored shortcuts again, without saving anything. */
 	static async reregisterShortcuts(): Promise<void> {
 		await invoke('reregister_shortcuts');
 	}

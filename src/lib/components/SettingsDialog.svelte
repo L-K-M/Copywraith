@@ -1,11 +1,18 @@
 <script lang="ts">
 	import { Button, MovableDialog } from '@lkmc/system7-ui';
 	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
+	import ShortcutField from './ShortcutField.svelte';
 	import { TauriService } from '#lib/tauri.ts';
-	import { isMobile } from '#lib/util/platform.ts';
+	import { isMobile, platform } from '#lib/util/platform.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { onMount } from 'svelte';
-	import type { ShortcutStatus } from '#lib/types.ts';
+	import type { ShortcutActionId, ShortcutProblem, ShortcutStatus } from '#lib/types.ts';
+	import {
+		SHORTCUT_ACTIONS,
+		formatAccelerator,
+		localShortcutProblem,
+		shortcutProblemSentence
+	} from '#lib/util/shortcut.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
@@ -29,6 +36,12 @@
 	// How the backend actually bound the shortcuts. Only interesting when it is
 	// not the usual in-process grab (i.e. on a Wayland session).
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
+	// What a save says about a shortcut the system refused, by action.
+	let keptAfterRefusal = $state<Partial<Record<ShortcutActionId, string>>>({});
+	// Actions whose keys changed since the last registration said something about them.
+	let changedSinceRegistration = $state<Partial<Record<ShortcutActionId, boolean>>>({});
+	// Said under the fields when a save went through except for some shortcuts.
+	let saveNote = $state('');
 	let showLicenses = $state(false);
 
 	onMount(() => {
@@ -47,6 +60,9 @@
 			shortcutStarredPopup = settings.shortcut_starred_popup;
 			shortcutPastePlaintext = settings.shortcut_paste_plaintext;
 			shizukuClipboardEnabled = settings.shizuku_clipboard_enabled;
+			keptAfterRefusal = {};
+			changedSinceRegistration = {};
+			saveNote = '';
 			if ($isMobile) {
 				void refreshShizukuStatus();
 			} else {
@@ -72,13 +88,13 @@
 			apiKey && apiKey.length < 8
 				? 'Server passwords have at least 8 characters.'
 				: (bearerPasswordProblem(apiKey) ?? '');
-		if (primaryUrlError || fallbackUrlError || apiKeyError) {
+		if (primaryUrlError || fallbackUrlError || apiKeyError || hasShortcutProblem) {
 			notify('error', 'Please fix the highlighted fields before saving.');
 			return;
 		}
 		isSaving = true;
 		try {
-			await TauriService.updateSettings({
+			const saved = await TauriService.updateSettings({
 				server_url_primary: normalizeServerUrl(primaryServerUrl),
 				server_url_fallback: normalizeServerUrl(fallbackServerUrl),
 				api_key: apiKey,
@@ -88,8 +104,22 @@
 				shizuku_clipboard_enabled: shizukuClipboardEnabled
 			});
 			if (!$isMobile) {
-				await TauriService.reregisterShortcuts();
+				// Saving registers the shortcuts. The keys of one the system
+				// refused went back to the ones that worked before.
+				const refused: Partial<Record<ShortcutActionId, string>> = {};
+				for (const kept of saved.kept_shortcuts) {
+					setShortcutValue(kept.action, kept.kept);
+					refused[kept.action] = sentenceForKeptShortcut(kept.refused, kept.kept);
+				}
+				keptAfterRefusal = refused;
+				changedSinceRegistration = {};
 				await refreshShortcutStatus();
+				// The dialog stays open so the notes under the fields can be read;
+				// a toast would cover its buttons.
+				if (saved.kept_shortcuts.length > 0 || SHORTCUT_ACTIONS.some((action) => statusSentence(action.id))) {
+					saveNote = 'Saved, but some shortcuts are not in use. The notes under them say why.';
+					return;
+				}
 				// On Wayland the app cannot grab keys itself, so say where the
 				// shortcuts actually ended up before the dialog closes.
 				if (shortcutStatus && shortcutStatus.mechanism !== 'in_process') {
@@ -120,6 +150,73 @@
 			shortcutStatus = null;
 		}
 	}
+
+	function shortcutValue(action: ShortcutActionId): string {
+		switch (action) {
+			case 'toggle_popup':
+				return shortcutTogglePopup;
+			case 'starred_popup':
+				return shortcutStarredPopup;
+			case 'paste_plaintext':
+				return shortcutPastePlaintext;
+		}
+	}
+
+	function setShortcutValue(action: ShortcutActionId, accelerator: string) {
+		switch (action) {
+			case 'toggle_popup':
+				shortcutTogglePopup = accelerator;
+				break;
+			case 'starred_popup':
+				shortcutStarredPopup = accelerator;
+				break;
+			case 'paste_plaintext':
+				shortcutPastePlaintext = accelerator;
+				break;
+		}
+	}
+
+	function recorded(action: ShortcutActionId, accelerator: string) {
+		setShortcutValue(action, accelerator);
+		saveNote = '';
+		changedSinceRegistration[action] = true;
+		delete keptAfterRefusal[action];
+	}
+
+	/** What is wrong with the keys in the fields, before they are saved. */
+	function fieldProblem(action: ShortcutActionId): ShortcutProblem | null {
+		const index = SHORTCUT_ACTIONS.findIndex((candidate) => candidate.id === action);
+		const earlier = SHORTCUT_ACTIONS.slice(0, index).map((candidate) => ({
+			action: candidate.id,
+			accelerator: shortcutValue(candidate.id)
+		}));
+		return localShortcutProblem(shortcutValue(action), $platform, earlier);
+	}
+
+	/** What the last registration says about a stored shortcut. */
+	function statusSentence(action: ShortcutActionId): string | undefined {
+		const problem = shortcutStatus?.bindings?.find((binding) => binding.action === action)?.problem;
+		return problem ? shortcutProblemSentence(problem, $platform) : undefined;
+	}
+
+	function sentenceForKeptShortcut(refused: string, kept: string): string {
+		const taken = formatAccelerator(refused, $platform);
+		if (kept === '') return `${taken} is already in use by another app, so this shortcut is off.`;
+		return `${taken} is already in use by another app. ${formatAccelerator(kept, $platform)} is kept.`;
+	}
+
+	/** The sentence under one field: what is wrong with its keys now, or what the last save said. */
+	function shortcutSentence(action: ShortcutActionId): string | undefined {
+		const problem = fieldProblem(action);
+		if (problem) return shortcutProblemSentence(problem, $platform);
+		if (keptAfterRefusal[action]) return keptAfterRefusal[action];
+		if (!changedSinceRegistration[action]) return statusSentence(action);
+		return undefined;
+	}
+
+	let hasShortcutProblem = $derived(
+		!$isMobile && SHORTCUT_ACTIONS.some((action) => fieldProblem(action.id) !== null)
+	);
 
 	async function refreshShizukuStatus() {
 		try {
@@ -310,54 +407,50 @@
 			<div class="section-divider"></div>
 			<div class="section-label">Keyboard Shortcuts</div>
 
-			{#if !shortcutStatus?.mechanism.startsWith('kde')}
-				<div class="s7-form-group">
-					<label for="shortcut-toggle">Toggle Popup</label>
-					<input
-						id="shortcut-toggle"
-						type="text"
-						class="s7-input"
-						placeholder="CmdOrCtrl+Shift+V"
-						bind:value={shortcutTogglePopup}
-					/>
-				</div>
-
-				<div class="s7-form-group">
-					<label for="shortcut-starred">Starred Popup</label>
-					<input
-						id="shortcut-starred"
-						type="text"
-						class="s7-input"
-						placeholder="CmdOrCtrl+Shift+B"
-						bind:value={shortcutStarredPopup}
-					/>
-				</div>
-
-				<div class="s7-form-group">
-					<label for="shortcut-plaintext">Paste as Plaintext</label>
-					<input
-						id="shortcut-plaintext"
-						type="text"
-						class="s7-input"
-						placeholder="CmdOrCtrl+Shift+Alt+V"
-						bind:value={shortcutPastePlaintext}
-					/>
-				</div>
-
-			{/if}
-
-			<div class="shortcut-hint">
-				{#if shortcutStatus?.mechanism.startsWith('kde')}
+			{#if shortcutStatus?.mechanism.startsWith('kde')}
+				<div class="shortcut-hint">
 					{#if shortcutStatus.mechanism === 'kde_unavailable'}
 						KDE shortcuts are unavailable. Use the commands below and check the status for recovery steps.
 					{:else}
 						KDE manages these shortcuts. Assign or disable them in System Settings.
 					{/if}
 					<button class="s7-button" type="button" onclick={refreshShortcutStatus}>Refresh status</button>
-				{:else}
-					Use format: CmdOrCtrl+Shift+Key. Leave empty to disable.
-				{/if}
-			</div>
+				</div>
+			{:else}
+				<div class="shortcut-fields">
+					<ShortcutField
+						id="shortcut-toggle"
+						label="Toggle Popup"
+						value={shortcutTogglePopup}
+						problem={shortcutSentence('toggle_popup')}
+						hintId="shortcut-hint"
+						onrecord={(accelerator) => recorded('toggle_popup', accelerator)}
+					/>
+					<ShortcutField
+						id="shortcut-starred"
+						label="Starred Popup"
+						value={shortcutStarredPopup}
+						problem={shortcutSentence('starred_popup')}
+						hintId="shortcut-hint"
+						onrecord={(accelerator) => recorded('starred_popup', accelerator)}
+					/>
+					<ShortcutField
+						id="shortcut-plaintext"
+						label="Paste as Plaintext"
+						value={shortcutPastePlaintext}
+						problem={shortcutSentence('paste_plaintext')}
+						hintId="shortcut-hint"
+						onrecord={(accelerator) => recorded('paste_plaintext', accelerator)}
+					/>
+				</div>
+				<div class="shortcut-hint" id="shortcut-hint">
+					{#if saveNote}
+						<span class="shortcut-note" role="status">{saveNote}</span>
+					{:else}
+						Click a shortcut, then press the keys you want. The close box turns it off.
+					{/if}
+				</div>
+			{/if}
 
 			{#if shortcutStatus && shortcutStatus.mechanism !== 'in_process'}
 				<div
@@ -395,7 +488,7 @@
 
 		<div class="settings-actions s7-actions">
 			<Button onclick={onclose}>Cancel</Button>
-			<Button variant="primary" onclick={handleSave} disabled={isSaving}>
+			<Button variant="primary" onclick={handleSave} disabled={isSaving || hasShortcutProblem}>
 				{isSaving ? 'Saving...' : 'Save'}
 			</Button>
 		</div>
@@ -455,6 +548,16 @@
 		font-size: 12px;
 		font-weight: bold;
 		color: #333;
+	}
+
+	.shortcut-fields {
+		display: grid;
+		gap: 7px;
+	}
+
+	.shortcut-note {
+		color: #a01717;
+		font-weight: bold;
 	}
 
 	.shortcut-hint {

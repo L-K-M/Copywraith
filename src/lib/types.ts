@@ -34,10 +34,42 @@ export interface ShortcutCommand {
 	command: string;
 }
 
+/** An action a global shortcut can trigger. */
+export type ShortcutActionId = 'toggle_popup' | 'starred_popup' | 'paste_plaintext';
+
+/** Why the accelerator Settings holds for an action is not in effect. */
+export type ShortcutProblem =
+	| { kind: 'invalid' }
+	| { kind: 'bare_key' }
+	| { kind: 'duplicate_of'; action: ShortcutActionId }
+	| { kind: 'refused' };
+
+/** The accelerator Settings holds for one action, and whether it works. */
+export interface ShortcutBinding {
+	action: ShortcutActionId;
+	/** The stored accelerator; empty when the action has no shortcut. */
+	accelerator: string;
+	problem: ShortcutProblem | null;
+}
+
 /** How the global shortcuts ended up bound (Linux has more than one answer). */
 export interface ShortcutStatus {
 	/** `in_process`, `gnome`, `kde`, `kde_connecting`, `kde_unavailable`, `manual`, or `unsupported`. */
 	mechanism: string;
 	message: string;
 	commands: ShortcutCommand[];
+	/** What became of each accelerator Copywraith registered itself. */
+	bindings?: ShortcutBinding[];
+}
+
+/** A shortcut the system refused; the accelerator that worked before is kept. */
+export interface KeptShortcut {
+	action: ShortcutActionId;
+	refused: string;
+	kept: string;
+}
+
+/** The answer of `update_settings`. */
+export interface UpdateSettingsResult {
+	kept_shortcuts: KeptShortcut[];
 }

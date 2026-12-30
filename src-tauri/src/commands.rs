@@ -993,7 +993,11 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 }
 
 #[tauri::command]
-pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
+pub async fn update_settings(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<crate::models::UpdateSettingsResult, String> {
     let previous = state.storage.get_settings();
     state
         .storage
@@ -1011,9 +1015,18 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
         state.sync_client.reset_pull_cursor(&state.storage);
     }
 
-    Ok(())
+    // The desktop registers the new shortcuts here, so that one the system
+    // refuses can be replaced before this call answers.
+    #[cfg(desktop)]
+    return crate::shortcuts::register_saved(&app, &state.storage, &settings, &previous);
+
+    #[cfg(mobile)]
+    Ok(crate::models::UpdateSettingsResult::default())
 }
 
+/// Register the saved shortcuts again. `update_settings` already does this
+/// after it saves, so this is only needed after the stored Settings changed
+/// some other way.
 #[tauri::command]
 pub async fn reregister_shortcuts(
     #[allow(unused_variables)] app: tauri::AppHandle,
