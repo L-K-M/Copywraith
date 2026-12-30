@@ -75,6 +75,11 @@ and running setup again.
   sync clients can request original payloads from `GET /api/entries` with
   `include_sensitive=true`; callers must protect both transport and output.
 - Blob payloads are fetched separately with `/api/entries/{id}/blob`.
+- An entry whose stored ciphertext cannot be decrypted is still returned by
+  both `GET /api/entries` and `GET /api/entries/{id}` with its metadata and its
+  text fields withheld, plus `"unreadable": true` on that response item. The
+  field is omitted for normal entries. Clients should skip syncing such an
+  item; it can still be viewed and deleted by id.
 - `GET /api/entries` supports pagination and filtering via query params (`limit`, `offset`, `content_type`, `starred_only`, `search`, `include_sensitive`).
 - For stable sync pagination on mutable datasets, it also supports cursor params `before_updated_at` + `before_id` (descending by `(updated_at, id)`).
 - Responses are gzip-compressed when the request sends `Accept-Encoding: gzip`

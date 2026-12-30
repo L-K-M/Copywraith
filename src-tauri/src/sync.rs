@@ -1397,6 +1397,11 @@ impl SyncClient {
         remote: &EntryResponse,
         storage: &LocalStorage,
     ) -> anyhow::Result<IngestOutcome> {
+        if remote.unreadable {
+            log::warn!("Skipping unreadable remote entry {}", remote.entry.id);
+            return Ok(IngestOutcome::Gone);
+        }
+
         let mut blob_data: Option<Vec<u8>> = None;
         let remote_flavors = resolved_remote_flavors(&remote.entry);
         if !remote_entry_has_content(&remote.entry, &remote_flavors) {
@@ -2228,18 +2233,18 @@ mod probe_tests {
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
-    /// A fake server holding `history` (newest first) that pages it the way
+    /// A fake server holding `entries` (newest first) that pages them the way
     /// the real server does, and records each requested page size.
-    async fn history_server(history: Vec<ClipboardEntry>) -> (String, Arc<Mutex<Vec<u32>>>) {
+    async fn entries_server(entries: Vec<EntryResponse>) -> (String, Arc<Mutex<Vec<u32>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let limits = Arc::new(Mutex::new(Vec::new()));
         let recorded = limits.clone();
-        let history = Arc::new(history);
+        let entries = Arc::new(entries);
 
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let history = history.clone();
+                let entries = entries.clone();
                 let recorded = recorded.clone();
                 tokio::spawn(async move {
                     let head = read_request(&mut socket).await;
@@ -2259,11 +2264,12 @@ mod probe_tests {
                             .with_timezone(&Utc);
                         (updated_at, query("before_id").unwrap())
                     });
-                    let older: Vec<&ClipboardEntry> = history
+                    let older: Vec<&EntryResponse> = entries
                         .iter()
-                        .filter(|entry| match &cursor {
+                        .filter(|remote| match &cursor {
                             Some((updated_at, id)) => {
-                                (entry.updated_at, entry.id.as_str()) < (*updated_at, id.as_str())
+                                (remote.entry.updated_at, remote.entry.id.as_str())
+                                    < (*updated_at, id.as_str())
                             }
                             None => true,
                         })
@@ -2272,12 +2278,16 @@ mod probe_tests {
                         entries: older
                             .iter()
                             .take(limit as usize)
-                            .map(|entry| EntryResponse {
-                                entry: (*entry).clone(),
-                                blob_url: None,
+                            .map(|remote| {
+                                let remote = *remote;
+                                EntryResponse {
+                                    entry: remote.entry.clone(),
+                                    blob_url: remote.blob_url.clone(),
+                                    unreadable: remote.unreadable,
+                                }
                             })
                             .collect(),
-                        total: history.len() as u64,
+                        total: entries.len() as u64,
                         has_more: older.len() > limit as usize,
                     };
                     let response = json_response("200 OK", &serde_json::to_string(&page).unwrap());
@@ -2288,6 +2298,20 @@ mod probe_tests {
         });
 
         (base, limits)
+    }
+
+    async fn history_server(history: Vec<ClipboardEntry>) -> (String, Arc<Mutex<Vec<u32>>>) {
+        entries_server(
+            history
+                .into_iter()
+                .map(|entry| EntryResponse {
+                    entry,
+                    blob_url: None,
+                    unreadable: false,
+                })
+                .collect(),
+        )
+        .await
     }
 
     type RecordedPulls = Arc<Mutex<Vec<(u32, Option<(String, String)>)>>>;
@@ -2379,6 +2403,7 @@ mod probe_tests {
                             .map(|entry| EntryResponse {
                                 entry: (*entry).clone(),
                                 blob_url: None,
+                                unreadable: false,
                             })
                             .collect(),
                         total: history.len() as u64,
@@ -2501,6 +2526,43 @@ mod probe_tests {
             stored[0].resolved_flavors().text_plain.as_deref(),
             Some("entry 0")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_entry_is_skipped_and_the_watermark_moves_on() {
+        let history = history(2);
+        let unreadable = history[0].clone();
+        let normal = history[1].clone();
+        let (url, limits) = entries_server(vec![
+            EntryResponse {
+                entry: unreadable.clone(),
+                blob_url: None,
+                unreadable: true,
+            },
+            EntryResponse {
+                entry: normal.clone(),
+                blob_url: None,
+                unreadable: false,
+            },
+        ])
+        .await;
+        let (_dir, storage) = storage_for(&url, None);
+        let client = SyncClient::new(&storage);
+
+        let first = client.pull_new_entries(&storage).await.unwrap();
+        assert_eq!(first.pulled, 1);
+        let stored = storage.get_entries(10, 0, false, None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, normal.id);
+        assert_eq!(
+            storage.get_sync_watermark(),
+            Some((unreadable.updated_at.to_rfc3339(), unreadable.id.clone()))
+        );
+
+        let second = client.pull_new_entries(&storage).await.unwrap();
+        assert_eq!(second.pulled, 0);
+        assert_eq!(storage.get_entries(10, 0, false, None).unwrap().len(), 1);
+        assert_eq!(*limits.lock().unwrap(), [PAGE_SIZE, PROBE_PAGE_SIZE]);
     }
 
     #[tokio::test]
@@ -2762,6 +2824,7 @@ mod partial_failure_tests {
                                 .map(|entry| EntryResponse {
                                     entry: (*entry).clone(),
                                     blob_url: None,
+                                    unreadable: false,
                                 })
                                 .collect(),
                             total: snapshot.len() as u64,
@@ -2867,6 +2930,7 @@ mod partial_failure_tests {
                             let reply = EntryResponse {
                                 entry,
                                 blob_url: None,
+                                unreadable: false,
                             };
                             let response =
                                 json_response("200 OK", &serde_json::to_string(&reply).unwrap());
@@ -3567,6 +3631,7 @@ mod cursor_reset_tests {
                 entries: vec![EntryResponse {
                     entry: ClipboardEntry::new_text("from the old server".to_string()),
                     blob_url: None,
+                    unreadable: false,
                 }],
                 total: 1,
                 has_more: false,
@@ -3614,6 +3679,7 @@ mod cursor_reset_tests {
         let response = EntryResponse {
             entry: ClipboardEntry::new_text("remembered failed clip".to_string()),
             blob_url: None,
+            unreadable: false,
         };
         client
             .remember_failed_entry(&storage, 0, &response, "HTTP 500")
