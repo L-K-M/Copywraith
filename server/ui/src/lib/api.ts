@@ -150,28 +150,16 @@ export async function unlockServer(password: string): Promise<void> {
 	setSessionPassword(password);
 }
 
-export function lockServer(): Promise<void> {
-	// Capture the header before clearing the local session: a failed request must
-	// never leave the password in this browser. Even when the server cannot be
-	// reached, reloading the page has to show the unlock screen again.
+export async function lockServer(): Promise<void> {
 	const headers = buildHeaders();
+	// Clear before the request so a network error cannot leave the password in
+	// the tab. Reloading must not silently return to the unlocked list.
 	clearSession();
-	// Let the caller paint the unlock screen before the request leaves the
-	// browser; the header is already captured above.
-	return new Promise((resolve, reject) => {
-		setTimeout(() => {
-			fetch(apiUrl('/auth/lock'), {
-				method: 'POST',
-				headers
-			}).then(
-				(resp) => {
-					if (!resp.ok && resp.status !== 401) reject(new Error(`HTTP ${resp.status}`));
-					else resolve();
-				},
-				reject
-			);
-		}, 0);
+	const resp = await fetch(apiUrl('/auth/lock'), {
+		method: 'POST',
+		headers
 	});
+	if (!resp.ok && resp.status !== 401) throw new Error(`HTTP ${resp.status}`);
 }
 
 export async function changePassword(oldPassword: string, newPassword: string): Promise<void> {
