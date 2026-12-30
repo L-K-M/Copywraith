@@ -260,7 +260,7 @@ fn looks_like_code_expression(value: &str) -> bool {
     // Trailing commas, semicolons and question marks appear around struct
     // fields, calls and TypeScript annotations; they do not make a value a
     // password.
-    let trimmed = value.trim_end_matches(|c| matches!(c, ',' | ';' | '?'));
+    let trimmed = value.trim_end_matches([',', ';', '?']);
     let lower = trimmed.to_lowercase();
 
     // `Option<String>`, `Vec<u8>`, etc.
@@ -458,8 +458,8 @@ fn is_mnemonic_phrase(phrase: &str, bare: bool) -> bool {
 fn parse_mnemonic_words(phrase: &str) -> Option<Vec<&str>> {
     let trimmed = phrase
         .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-        .trim_end_matches(|c| matches!(c, '.' | ',' | ';'));
+        .trim_matches(['"', '\'', '`'])
+        .trim_end_matches(['.', ',', ';']);
     let tokens: Vec<&str> = trimmed.split_whitespace().take(48).collect();
     if tokens.is_empty() {
         return None;
@@ -491,7 +491,7 @@ fn parse_mnemonic_words(phrase: &str) -> Option<Vec<&str>> {
 }
 
 fn list_number(token: &str) -> Option<usize> {
-    let digits = token.trim_end_matches(|c| matches!(c, '.' | ')' | ':' | '．'));
+    let digits = token.trim_end_matches(['.', ')', ':', '．']);
     if digits.len() == token.len()
         || digits.is_empty()
         || digits.len() > 2
