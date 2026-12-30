@@ -1,10 +1,11 @@
 <script lang="ts">
 	import type { ClipboardEntry } from '#lib/types.ts';
-	import { toggleStar, pasteEntry, pasteEntryPlaintext, deleteEntry } from '#lib/util/clipboardStore.ts';
+	import { toggleStar, pasteEntry, pasteEntryPlaintext, deleteEntry, filterText } from '#lib/util/clipboardStore.ts';
 	import { isMobile } from '#lib/util/platform.ts';
 	import { BalloonHelp } from '@lkmc/system7-ui';
 	import { TauriService } from '#lib/tauri.ts';
 	import { now, formatRelativeTime, imageMimeFromBase64, RelativeTimeStyle } from '#lib/util/clock.ts';
+	import { buildRowPreview } from '#lib/util/searchMatch.ts';
 
 	/**
 	 * Start fetching a row's image this far outside the viewport.
@@ -61,6 +62,9 @@
 	);
 	let imageSrc = $derived(
 		imageData ? `data:${imageMimeFromBase64(imageData)};base64,${imageData}` : null
+	);
+	let rowPreview = $derived(
+		entry.has_image ? null : buildRowPreview(entry.preview, entry.full_text, $filterText, entry.sensitive)
 	);
 
 	// Only fetch a row's image once the row is on (or near) screen. Loading every
@@ -232,39 +236,50 @@
 			onmousedown={stopRowClick}
 			onclick={handleStarClick}
 			title={entry.starred ? 'Unstar' : 'Star'}
+			aria-label={entry.starred ? 'Unstar' : 'Star'}
+			aria-pressed={entry.starred}
 		>
 			{entry.starred ? '\u2605' : '\u2606'}
 		</button>
 	</td>
 	<td class="col-content">
-		{#if quickKey !== null}
-			<span class="quick-key" aria-hidden="true">{quickKey}</span>
-		{/if}
-		{#if entry.has_image && imageSrc}
-			<div class="image-preview">
-				<!--
-					A blob can be truncated, corrupt, or in a format this WebView
-					cannot decode. Without onerror the cell would show a broken
-					image icon forever, even though the fallback text state below
-					already exists.
-				-->
-				<img
-					src={imageSrc}
-					alt="Copied screenshot"
-					onerror={handleImageDecodeError}
-				/>
-			</div>
-		{:else if entry.has_image && imageLoading}
-			<div class="text-preview muted">[Loading image...]</div>
-		{:else if entry.has_image && imageFailed}
-			<div class="text-preview muted">[Image unavailable]</div>
-		{:else if entry.has_image}
-			<div class="text-preview muted">[Image]</div>
-		{:else}
-			<div class="text-preview" class:sensitive-content={entry.sensitive}>
-				{entry.preview}
-			</div>
-		{/if}
+		<div class="content-line">
+			{#if quickKey !== null}
+				<span class="quick-key" aria-hidden="true">{quickKey}</span>
+			{/if}
+			{#if entry.has_image && imageSrc}
+				<div class="image-preview">
+					<!--
+						A blob can be truncated, corrupt, or in a format this WebView
+						cannot decode. Without onerror the cell would show a broken
+						image icon forever, even though the fallback text state below
+						already exists.
+					-->
+					<img
+						src={imageSrc}
+						alt="Copied screenshot"
+						onerror={handleImageDecodeError}
+					/>
+				</div>
+			{:else if entry.has_image && imageLoading}
+				<div class="text-preview muted">[Loading image...]</div>
+			{:else if entry.has_image && imageFailed}
+				<div class="text-preview muted">[Image unavailable]</div>
+			{:else if entry.has_image}
+				<div class="text-preview muted">[Image]</div>
+			{:else if rowPreview}
+				<div
+					class="text-preview"
+					class:sensitive-content={entry.sensitive}
+					dir="auto"
+					title={rowPreview.matchHidden ? 'The match is later in this clip' : undefined}
+				>
+					{#each rowPreview.segments as segment}
+						{#if segment.match}<mark class="search-match">{segment.text}</mark>{:else}{segment.text}{/if}
+					{/each}
+				</div>
+			{/if}
+		</div>
 	</td>
 	<td class="col-type">
 		<span class="type-badge">{getTypeLabel(entry.content_type)}</span>
@@ -315,15 +330,13 @@
 	/*
 	 * Keep keyboard focus visible over selection and hover. Touch browsers
 	 * keep :hover on the last tapped row, so hover styling needs a real hover.
+	 * Selection is the full inversion; hover is a quiet grey shade so the two
+	 * never look like two selected rows.
 	 */
 	@media (hover: hover) {
-		.entry-row:hover {
-			background: var(--system7-color-highlight, #000);
-			color: var(--system7-color-highlight-text, #fff);
-		}
-
-		.entry-row:hover .star-btn.starred {
-			color: #ffd700;
+		.entry-row:not(.selected):hover {
+			background: #e4e4e4;
+			color: var(--system7-color-ink, #000);
 		}
 	}
 
@@ -368,16 +381,21 @@
 	.col-content {
 		max-width: 0;
 		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 		padding: 3px 6px;
+	}
+
+	.content-line {
+		display: flex;
+		align-items: flex-start;
+		gap: 6px;
+		min-width: 0;
 	}
 
 	/* A System 7 style keycap in front of the first nine rows. */
 	.quick-key {
-		float: left;
+		flex: 0 0 auto;
 		min-width: 14px;
-		margin: 5px 6px 0 0;
+		margin-top: 2px;
 		padding: 0 2px;
 		border: 1px solid currentColor;
 		border-radius: 3px;
@@ -387,11 +405,33 @@
 		text-align: center;
 	}
 
+	/*
+	 * A fixed line box keeps rows with emoji on the same rhythm as plain
+	 * text. On normal desktop widths long clips may use two lines; small
+	 * windows and phones keep one so more rows stay visible.
+	 */
 	.text-preview {
+		flex: 1;
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		font-size: 24px;
+		line-height: 22px;
+		height: 22px;
+	}
+
+	@media (min-width: 460px) {
+		.entry-row:not(.mobile) .text-preview {
+			display: -webkit-box;
+			-webkit-box-orient: vertical;
+			-webkit-line-clamp: 2;
+			line-clamp: 2;
+			white-space: pre-line;
+			overflow-wrap: anywhere;
+			height: auto;
+			max-height: 44px;
+		}
 	}
 
 	.text-preview.muted {
@@ -401,6 +441,16 @@
 	.sensitive-content {
 		font-style: italic;
 		opacity: 0.6;
+	}
+
+	.search-match {
+		background: var(--system7-color-ink, #000);
+		color: var(--system7-color-paper, #fff);
+	}
+
+	.entry-row.selected .search-match {
+		background: var(--system7-color-highlight-text, #fff);
+		color: var(--system7-color-highlight, #000);
 	}
 
 	.image-preview {
@@ -571,6 +621,8 @@
 
 	.entry-row.mobile .text-preview {
 		font-size: 24px;
+		line-height: 22px;
+		height: 22px;
 	}
 
 	.entry-row.mobile .image-preview {
