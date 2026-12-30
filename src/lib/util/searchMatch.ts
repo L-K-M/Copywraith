@@ -22,8 +22,13 @@ export interface RowPreview {
 	matchHidden: boolean;
 }
 
-const SNIPPET_CONTEXT_BEFORE = 60;
+// A one-line row at 400px shows roughly a dozen characters before its end,
+// so start a snippet shortly before the match instead of 60 characters back.
+const SNIPPET_CONTEXT_BEFORE = 10;
 const SNIPPET_CONTEXT_AFTER = 90;
+// A preview match starting later than this is likely clipped by the narrow
+// window, so trim the preview to a snippet around it.
+const PREVIEW_VISIBLE_START_CHARS = 12;
 
 function plain(text: string): RowPreview {
 	return {
@@ -131,7 +136,11 @@ export function buildRowPreview(
 ): RowPreview {
 	if (!query || sensitive) return plain(preview);
 
-	if (findInsensitive(preview, query)) {
+	const previewMatch = findInsensitive(preview, query);
+	if (previewMatch) {
+		if (previewMatch.index > PREVIEW_VISIBLE_START_CHARS) {
+			return snippetAround(preview, previewMatch.index, previewMatch.length, query);
+		}
 		return {
 			segments: splitMatches(preview, query),
 			isSnippet: false,

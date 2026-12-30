@@ -97,3 +97,25 @@ test('regular-expression characters in the query match literally', () => {
 	assert.equal(metachar.matchHidden, true);
 	assert.deepEqual(matches(metachar), []);
 });
+
+test('a preview match past the visible start is trimmed to a short snippet', () => {
+	const preview = `${'a'.repeat(100)} ferry ${'b'.repeat(60)}`;
+	const result = buildRowPreview(preview, preview, 'ferry');
+	assert.equal(result.isSnippet, true);
+	assert.equal(result.matchHidden, false);
+	assert.deepEqual(matches(result), ['ferry']);
+	assert.ok(text(result).startsWith('…'));
+	assert.ok(!text(result).startsWith('a'.repeat(30)));
+	assert.ok(text(result).length < 120, text(result));
+	const mark = result.segments.findIndex((segment) => segment.match);
+	const before = result.segments.slice(0, mark).map((segment) => segment.text).join('');
+	assert.ok(before.length <= 12, `only a little context before the match: ${JSON.stringify(before)}`);
+});
+
+test('an early preview match keeps the full preview text', () => {
+	const preview = 'Meet the ferry at eight';
+	const result = buildRowPreview(preview, preview, 'ferry');
+	assert.equal(result.isSnippet, false);
+	assert.equal(text(result), preview);
+	assert.deepEqual(matches(result), ['ferry']);
+});
