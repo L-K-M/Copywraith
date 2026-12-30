@@ -23,9 +23,8 @@ finish-args:
   # Shortcuts on KDE, which the user assigns in System Settings. GNOME's cannot
   # be reached from a sandbox; Settings shows the commands to bind instead.
   - --talk-name=org.kde.kglobalaccel
-  # "Start at login" writes the entry for the desktop, changes it when it names
-  # a program that moved, and removes it when the setting is turned off.
-  - --filesystem=xdg-config/autostart
+  # "Start at login" writes an entry for the desktop.
+  - --filesystem=xdg-config/autostart:create
 modules:
   # The tray library. Copywraith loads it when it starts, and the runtime does
   # not have it. The recipe follows Flathub's shared-modules.
