@@ -267,12 +267,6 @@ fn checking_status_for_endpoint(
     }
 }
 
-pub fn checking_status(storage: &LocalStorage, message: impl Into<String>) -> SyncEndpointStatus {
-    let settings = storage.get_settings();
-    let server_urls = configured_server_urls(&settings);
-    checking_status_for_endpoint(server_urls.first(), message)
-}
-
 pub fn first_configured_endpoint(storage: &LocalStorage) -> Option<ServerEndpoint> {
     let settings = storage.get_settings();
     configured_server_urls(&settings).into_iter().next()

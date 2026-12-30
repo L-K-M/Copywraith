@@ -658,6 +658,7 @@
 				progressValue={mobileSyncProgressValue}
 				progressTone={mobileSyncProgressTone}
 				onshortcuts={() => (showShortcuts = true)}
+				progressLabel={mobileSyncProgressLabel}
 			/>
 		</main>
 	{/if}
@@ -741,9 +742,9 @@
 					value={shareProgressValue}
 					max={100}
 					height={16}
-					ariaLabel="Shared item import progress"
+					ariaLabel={shareProgressTitle}
 				/>
-				<div class="progress-message">{shareProgressMessage}</div>
+				<div class="progress-message" role="status" aria-live="polite">{shareProgressMessage}</div>
 				{#if shareProgressDetail}
 					<div class="progress-detail">{shareProgressDetail}</div>
 				{/if}
