@@ -69,6 +69,10 @@ function createPopup() {
 			summarizeShareImport: () => ({ title: '', message: '', detail: '', notify: null })
 		},
 		'#lib/util/androidBack.ts': { resolveBackAction: () => 'none' },
+		'#lib/util/mobileRefresh.ts': {
+			planMobileRefresh: () => 'full',
+			nextMobileRefreshFinishedAt: (_previous, _plan, _endpointState, now) => now
+		},
 		'#lib/windowManager.ts': {
 			WindowManager: class {
 				subscribeActivity() {
