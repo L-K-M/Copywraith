@@ -1,7 +1,6 @@
 package ch.lkmc.copywraith.share
 
 import android.content.ClipData
-import android.content.ClipDescription
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -193,9 +192,6 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
 
     return try {
       val clip = getPrimaryClip(service) ?: return null
-      // Android 13+ marks password-manager and other secret clips. They belong
-      // in the same skip path as the desktop clipboard privacy markers.
-      if (isSensitiveClip(clip)) return null
       val item = if (clip.itemCount > 0) clip.getItemAt(0) else return null
       item.text?.toString()?.takeIf { it.isNotBlank() }
         ?: item.coerceToText(null)?.toString()?.takeIf { it.isNotBlank() }
@@ -204,12 +200,6 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
       Log.d(TAG, "Failed to read clipboard", e)
       null
     }
-  }
-
-  private fun isSensitiveClip(clip: ClipData): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
-    val extras = clip.description.extras ?: return false
-    return extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)
   }
 
   private fun getPrimaryClip(service: IBinder): ClipData? {
