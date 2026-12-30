@@ -71,6 +71,9 @@ function popup(t, platformName = 'linux') {
 		'#lib/util/syncStatusStore.ts': { setSyncEndpointStatus() {} },
 		'#lib/util/clipboardStore.ts': { loadEntries: async () => {} },
 		'#lib/util/notifications.ts': { notify() {} },
+		'#lib/util/shareImport.ts': {
+			summarizeShareImport: () => ({ title: '', message: '', detail: '', notify: null })
+		},
 		svelte: { onMount: (callback) => mounts.push(callback), onDestroy: (callback) => destroys.push(callback) }
 	};
 	modules['#lib/windowManager.ts'] = load(manager, modules);
@@ -78,6 +81,7 @@ function popup(t, platformName = 'linux') {
 	const handlers = load(`${script}\nexport { handleWindowDrag };`, modules, {
 		$state: (value) => value,
 		$derived: (value) => value,
+		$effect: () => {},
 		$platform: platformName
 	});
 	t.after(async () => {

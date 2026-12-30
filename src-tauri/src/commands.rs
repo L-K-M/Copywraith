@@ -520,14 +520,16 @@ pub async fn capture_clipboard(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug, serde::Deserialize)]
 struct PendingShareBatch {
     #[serde(default)]
     items: Vec<PendingShareItem>,
+    #[serde(default)]
+    rejected: Vec<RejectedShareItem>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug, serde::Deserialize)]
 struct PendingShareItem {
     #[serde(rename = "type")]
@@ -544,10 +546,28 @@ struct PendingShareItem {
     source_app: Option<String>,
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, serde::Deserialize)]
+struct RejectedShareItem {
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// A shared file the Android plugin could not stage, shown to the user after
+/// importing the rest of the batch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RejectedShare {
+    pub file_name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct ImportPendingSharesResult {
     pub imported: usize,
     pub skipped: usize,
+    pub rejected: Vec<RejectedShare>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -601,6 +621,7 @@ pub async fn import_pending_shares(
         Ok(ImportPendingSharesResult {
             imported: 0,
             skipped: 0,
+            rejected: Vec::new(),
         })
     }
 
@@ -636,28 +657,28 @@ pub async fn import_pending_shares(
 
         let mut imported = 0usize;
         let mut skipped = 0usize;
+        let mut rejected = Vec::new();
 
-        let entries = match std::fs::read_dir(&pending_dir) {
-            Ok(entries) => entries,
+        let paths = match pending_share_batch_paths(&pending_dir) {
+            Ok(paths) => paths,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ImportPendingSharesResult { imported, skipped });
+                return Ok(ImportPendingSharesResult {
+                    imported,
+                    skipped,
+                    rejected,
+                });
             }
             Err(e) => return Err(e.to_string()),
         };
 
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-
+        for path in paths {
             match import_pending_share_file(&app, &state, &path) {
-                Ok((new_imports, new_skips, had_item_error)) => {
-                    imported += new_imports;
-                    skipped += new_skips;
+                Ok(result) => {
+                    imported += result.imported;
+                    skipped += result.skipped;
+                    rejected.extend(result.rejected);
 
-                    if had_item_error {
+                    if result.had_item_error {
                         move_failed_share_batch(&path, &failed_dir);
                     } else if let Err(e) = std::fs::remove_file(&path) {
                         // Leave it pending so cleanup is retried. Re-import is
@@ -677,7 +698,11 @@ pub async fn import_pending_shares(
             let _ = app.emit("clipboard-updated", ());
         }
 
-        Ok(ImportPendingSharesResult { imported, skipped })
+        Ok(ImportPendingSharesResult {
+            imported,
+            skipped,
+            rejected,
+        })
     }
 }
 
@@ -732,17 +757,75 @@ pub async fn has_pending_shares(
     }
 }
 
+/// Share batch files in the order they were staged. Batch names start with
+/// the staging timestamp, so sorting by name keeps separate shares in order
+/// instead of the filesystem's `read_dir` order.
+#[cfg(any(target_os = "android", test))]
+fn pending_share_batch_paths(
+    pending_dir: &std::path::Path,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(pending_dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(paths)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_pending_share_batch(data: &str) -> anyhow::Result<PendingShareBatch> {
+    Ok(serde_json::from_str(data)?)
+}
+
+/// Normalise rejected entries from a staged batch before showing them. The
+/// names come from the sending app's provider, so they go through the same
+/// final-component sanitising as imported file names; unknown reasons fall
+/// back to a generic one instead of reaching the UI verbatim.
+#[cfg(any(target_os = "android", test))]
+fn normalize_rejected_shares(items: &[RejectedShareItem]) -> Vec<RejectedShare> {
+    items
+        .iter()
+        .map(|item| {
+            let file_name = shared_file_display_name(
+                item.file_name.as_deref(),
+                std::path::Path::new("shared-file"),
+            );
+            let reason = match item.reason.as_deref() {
+                Some("too_large") => "too_large",
+                Some("unreadable") => "unreadable",
+                _ => "unknown",
+            };
+            RejectedShare {
+                file_name,
+                reason: reason.to_string(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+struct PendingShareImport {
+    imported: usize,
+    skipped: usize,
+    had_item_error: bool,
+    rejected: Vec<RejectedShare>,
+}
+
 #[cfg(target_os = "android")]
 fn import_pending_share_file(
     app: &tauri::AppHandle,
     state: &State<'_, AppState>,
     path: &std::path::Path,
-) -> anyhow::Result<(usize, usize, bool)> {
+) -> anyhow::Result<PendingShareImport> {
     let data = std::fs::read_to_string(path)?;
-    let batch: PendingShareBatch = serde_json::from_str(&data)?;
+    let batch = parse_pending_share_batch(&data)?;
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut had_item_error = false;
+    let rejected = normalize_rejected_shares(&batch.rejected);
 
     for item in batch.items {
         match import_pending_share_item(state, &item) {
@@ -764,7 +847,12 @@ fn import_pending_share_file(
         }
     }
 
-    Ok((imported, skipped, had_item_error))
+    Ok(PendingShareImport {
+        imported,
+        skipped,
+        had_item_error,
+        rejected,
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -1483,7 +1571,10 @@ fn set_capture_pause(
 
 #[cfg(test)]
 mod tests {
-    use super::{project_entry, truncate_chars, LIST_FULL_TEXT_CHARS, LIST_PREVIEW_CHARS};
+    use super::{
+        normalize_rejected_shares, parse_pending_share_batch, pending_share_batch_paths,
+        project_entry, truncate_chars, RejectedShare, LIST_FULL_TEXT_CHARS, LIST_PREVIEW_CHARS,
+    };
     use copywraith_core::models::ClipboardEntry;
 
     fn char_len(text: &str) -> usize {
@@ -1610,6 +1701,102 @@ mod tests {
         assert_eq!(projected.preview, "[Image]");
         assert!(projected.full_text.is_none());
         assert!(!projected.full_text_truncated);
+    }
+
+    #[test]
+    fn share_batches_written_before_rejected_entries_still_parse() {
+        let batch = parse_pending_share_batch(
+            r#"{"items":[{"type":"file","text":"a note","mime_type":"text/plain","file_name":"notes.txt","stored_path":"/data/notes.txt","source_app":"Notes"}],"created_at":123}"#,
+        )
+        .unwrap();
+
+        assert_eq!(batch.items.len(), 1);
+        let item = &batch.items[0];
+        assert_eq!(item.item_type, "file");
+        assert_eq!(item.text.as_deref(), Some("a note"));
+        assert_eq!(item.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(item.file_name.as_deref(), Some("notes.txt"));
+        assert_eq!(item.stored_path.as_deref(), Some("/data/notes.txt"));
+        assert_eq!(item.source_app.as_deref(), Some("Notes"));
+        assert!(batch.rejected.is_empty());
+    }
+
+    #[test]
+    fn batches_with_rejected_entries_still_read_in_the_previous_batch_shape() {
+        // The release before skipped-file reporting only knew `items`; serde
+        // ignores unknown fields, so a new batch still imports its items there.
+        #[derive(serde::Deserialize)]
+        struct PreviousPendingShareBatch {
+            #[serde(default)]
+            items: Vec<PreviousPendingShareItem>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PreviousPendingShareItem {
+            #[serde(rename = "type")]
+            item_type: String,
+            #[serde(default)]
+            text: Option<String>,
+        }
+
+        let previous: PreviousPendingShareBatch = serde_json::from_str(
+            r#"{"items":[{"type":"text","text":"kept"}],"rejected":[{"file_name":"big.mov","reason":"too_large"}],"created_at":1}"#,
+        )
+        .unwrap();
+
+        assert_eq!(previous.items.len(), 1);
+        assert_eq!(previous.items[0].item_type, "text");
+        assert_eq!(previous.items[0].text.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn rejected_share_entries_are_sanitised_and_known_reasons_kept() {
+        let batch = parse_pending_share_batch(
+            r#"{"items":[],"rejected":[
+                {"file_name":"holiday.mp4","reason":"too_large"},
+                {"file_name":"/Users/alice/secret/notes.txt","reason":"unreadable"},
+                {"file_name":"photo\u202Egpj.exe","reason":"something_new"},
+                {"reason":""}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalize_rejected_shares(&batch.rejected),
+            vec![
+                RejectedShare {
+                    file_name: "holiday.mp4".to_string(),
+                    reason: "too_large".to_string(),
+                },
+                RejectedShare {
+                    file_name: "notes.txt".to_string(),
+                    reason: "unreadable".to_string(),
+                },
+                RejectedShare {
+                    file_name: "shared-file".to_string(),
+                    reason: "unknown".to_string(),
+                },
+                RejectedShare {
+                    file_name: "shared-file".to_string(),
+                    reason: "unknown".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_share_batches_import_in_staged_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["200-b.json", "100-a.json", "notes.txt", "300-c.json"] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+
+        let names: Vec<String> = pending_share_batch_paths(dir.path())
+            .unwrap()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(names, vec!["100-a.json", "200-b.json", "300-c.json"]);
     }
 
     #[cfg(desktop)]
