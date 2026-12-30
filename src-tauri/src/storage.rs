@@ -34,6 +34,14 @@ pub struct RemoteEntryIdentity<'a> {
     pub updated_at: chrono::DateTime<Utc>,
 }
 
+/// Result of a history search, including whether the rows came from the
+/// one-edit typo fallback rather than an exact substring match.
+#[derive(Debug, Clone)]
+pub struct EntrySearchResult {
+    pub entries: Vec<ClipboardEntry>,
+    pub approximate_search: bool,
+}
+
 /// Parse a SQLite row (with the standard entry SELECT columns) into a ClipboardEntry.
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
     let content_type = row
@@ -81,13 +89,41 @@ fn escape_like_pattern(query: &str) -> String {
 
 /// Shortest query that gets a one-edit typo fallback. Shorter terms would
 /// match too much of the history to be useful.
-const FUZZY_SEARCH_MIN_CHARS: usize = 4;
+const FUZZY_SEARCH_MIN_CHARS: usize = 6;
 /// Cap the number of generated LIKE branches for a pasted paragraph.
 const FUZZY_SEARCH_MAX_CHARS: usize = 40;
 
 /// Build LIKE patterns for the query with one edit (an extra character, a
 /// wrong character, a missing character or two adjacent characters swapped).
 /// Wildcards are escaped except for the single `_` introduced by an edit.
+fn escaped_like_literal(chars: &[char]) -> String {
+    chars
+        .iter()
+        .map(|character| escape_like_pattern(&character.to_string()))
+        .collect()
+}
+
+/// Cheap literal conditions that must hold before the full edit patterns run.
+/// With one edit, one half of the query is always intact; a transposition
+/// across the middle breaks both halves, so include the middle-swapped order.
+fn fuzzy_prefilter_patterns(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    if chars.len() < FUZZY_SEARCH_MIN_CHARS || chars.len() > FUZZY_SEARCH_MAX_CHARS {
+        return Vec::new();
+    }
+
+    let split = chars.len() / 2;
+    let mut patterns = std::collections::BTreeSet::new();
+    patterns.insert(escaped_like_literal(&chars[..split]));
+    patterns.insert(escaped_like_literal(&chars[split..]));
+    if split > 0 && split < chars.len() && chars[split - 1] != chars[split] {
+        let mut swapped = chars.clone();
+        swapped.swap(split - 1, split);
+        patterns.insert(escaped_like_literal(&swapped));
+    }
+    patterns.into_iter().collect()
+}
+
 fn fuzzy_like_patterns(query: &str) -> Vec<String> {
     let chars: Vec<char> = query.chars().collect();
     if chars.len() < FUZZY_SEARCH_MIN_CHARS || chars.len() > FUZZY_SEARCH_MAX_CHARS {
@@ -550,6 +586,18 @@ impl LocalStorage {
         starred_only: bool,
         search: Option<&str>,
     ) -> anyhow::Result<Vec<ClipboardEntry>> {
+        Ok(self
+            .get_entries_with_search(limit, offset, starred_only, search)?
+            .entries)
+    }
+
+    pub fn get_entries_with_search(
+        &self,
+        limit: u32,
+        offset: u32,
+        starred_only: bool,
+        search: Option<&str>,
+    ) -> anyhow::Result<EntrySearchResult> {
         let db = self.db.lock().unwrap();
 
         let mut base_conditions = Vec::new();
@@ -558,7 +606,11 @@ impl LocalStorage {
         }
 
         let Some(query) = search.filter(|q| !q.is_empty()) else {
-            return query_entries(&db, limit, offset, &base_conditions, Vec::new());
+            let entries = query_entries(&db, limit, offset, &base_conditions, Vec::new())?;
+            return Ok(EntrySearchResult {
+                entries,
+                approximate_search: false,
+            });
         };
 
         let exact_params = || {
@@ -571,7 +623,10 @@ impl LocalStorage {
 
         let entries = query_entries(&db, limit, offset, &exact_conditions, exact_params())?;
         if !entries.is_empty() {
-            return Ok(entries);
+            return Ok(EntrySearchResult {
+                entries,
+                approximate_search: false,
+            });
         }
 
         // An offset past the end of exact matches must stay empty instead of
@@ -579,17 +634,33 @@ impl LocalStorage {
         if offset > 0 {
             let exact_first = query_entries(&db, 1, 0, &exact_conditions, exact_params())?;
             if !exact_first.is_empty() {
-                return Ok(entries);
+                return Ok(EntrySearchResult {
+                    entries,
+                    approximate_search: false,
+                });
             }
         }
 
         let patterns = fuzzy_like_patterns(query);
-        if patterns.is_empty() {
-            return Ok(entries);
+        let prefilter_patterns = fuzzy_prefilter_patterns(query);
+        if patterns.is_empty() || prefilter_patterns.is_empty() {
+            return Ok(EntrySearchResult {
+                entries,
+                approximate_search: false,
+            });
         }
 
         let mut fuzzy_conditions = base_conditions;
         let mut fuzzy_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+
+        let mut prefilter_branches = Vec::with_capacity(prefilter_patterns.len());
+        for pattern in prefilter_patterns {
+            let index = fuzzy_params.len() + 1;
+            prefilter_branches.push(format!("search_text LIKE ?{} ESCAPE '\\'", index));
+            fuzzy_params.push(Box::new(format!("%{}%", pattern)));
+        }
+        fuzzy_conditions.push(format!("({})", prefilter_branches.join(" OR ")));
+
         let mut branches = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             let index = fuzzy_params.len() + 1;
@@ -598,7 +669,11 @@ impl LocalStorage {
         }
         fuzzy_conditions.push(format!("({})", branches.join(" OR ")));
 
-        query_entries(&db, limit, offset, &fuzzy_conditions, fuzzy_params)
+        let entries = query_entries(&db, limit, offset, &fuzzy_conditions, fuzzy_params)?;
+        Ok(EntrySearchResult {
+            entries,
+            approximate_search: true,
+        })
     }
 
     pub fn get_entry(&self, id: &str) -> anyhow::Result<Option<ClipboardEntry>> {
@@ -1000,39 +1075,77 @@ mod tests {
             .collect()
     }
 
+    fn search_result_texts(
+        storage: &LocalStorage,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> (Vec<String>, bool) {
+        let result = storage
+            .get_entries_with_search(limit, offset, false, Some(query))
+            .unwrap();
+        let texts = result
+            .entries
+            .iter()
+            .map(|entry| entry.best_plain_text().unwrap_or_default())
+            .collect();
+        (texts, result.approximate_search)
+    }
+
     #[test]
     fn search_finds_one_edit_typos_only_when_exact_matches_are_empty() {
         let (_dir, storage) = temp_storage();
-        insert_text(&storage, "ferry leaves at eight");
+        insert_text(&storage, "ferries leave at eight");
 
-        for typo in ["ferrry", "farry", "fery", "feryr"] {
+        for typo in ["ferriess", "farries", "feries", "ferreis"] {
+            let (texts, approximate) = search_result_texts(&storage, typo, 10, 0);
+            assert!(
+                approximate,
+                "query {typo} should report approximate results"
+            );
             assert_eq!(
-                search_texts(&storage, typo, 10, 0),
-                vec!["ferry leaves at eight".to_string()],
+                texts,
+                vec!["ferries leave at eight".to_string()],
                 "query {typo}"
             );
         }
 
         // Exact matches win; a similar word is not mixed into them.
         insert_text(&storage, "furry friend");
-        assert_eq!(
-            search_texts(&storage, "ferry", 10, 0),
-            vec!["ferry leaves at eight".to_string()]
-        );
-        assert_eq!(
-            search_texts(&storage, "furry", 10, 0),
-            vec!["furry friend".to_string()]
-        );
+        let (texts, approximate) = search_result_texts(&storage, "ferries", 10, 0);
+        assert!(!approximate);
+        assert_eq!(texts, vec!["ferries leave at eight".to_string()]);
+        let (texts, approximate) = search_result_texts(&storage, "furry", 10, 0);
+        assert!(!approximate);
+        assert_eq!(texts, vec!["furry friend".to_string()]);
+    }
+
+    #[test]
+    fn typo_search_prefilter_keeps_a_transposition_across_the_middle() {
+        let (_dir, storage) = temp_storage();
+        insert_text(&storage, "garden gate");
+        // Middle split of "gadren" is gad/ren, neither in the clip; swapping
+        // the boundary letters back gives garden, which the prefilter allows.
+        let (texts, approximate) = search_result_texts(&storage, "gadren", 10, 0);
+        assert!(approximate);
+        assert_eq!(texts, vec!["garden gate".to_string()]);
     }
 
     #[test]
     fn typo_search_ignores_short_queries_and_wildcards_stay_literal() {
         let (_dir, storage) = temp_storage();
-        insert_text(&storage, "ferry leaves at eight");
+        insert_text(&storage, "garden gate");
         insert_text(&storage, "100% off");
         insert_text(&storage, "under_score");
 
         assert!(search_texts(&storage, "abc", 10, 0).is_empty());
+        // A five-letter missing-letter typo is below the fallback threshold.
+        assert!(search_texts(&storage, "gardn", 10, 0).is_empty());
+        // Six letters is enough for a swapped pair.
+        assert_eq!(
+            search_texts(&storage, "gardne", 10, 0),
+            vec!["garden gate".to_string()]
+        );
         assert_eq!(
             search_texts(&storage, "100%", 10, 0),
             vec!["100% off".to_string()]
@@ -1050,8 +1163,8 @@ mod tests {
     #[test]
     fn typo_search_pages_through_fuzzy_matches() {
         let (_dir, storage) = temp_storage();
-        let first = insert_text(&storage, "ferry leaves at eight");
-        let second = insert_text(&storage, "ferry waits at nine");
+        let first = insert_text(&storage, "ferries leave at eight");
+        let second = insert_text(&storage, "ferries wait at nine");
         // Ensure a deterministic newest-first order across fast inserts.
         let db = storage.db.lock().unwrap();
         db.execute(
@@ -1066,31 +1179,40 @@ mod tests {
         .unwrap();
         drop(db);
 
+        let (texts, approximate) = search_result_texts(&storage, "ferriess", 10, 0);
+        assert!(approximate);
         assert_eq!(
-            search_texts(&storage, "ferri", 10, 0),
+            texts,
             vec![
-                "ferry leaves at eight".to_string(),
-                "ferry waits at nine".to_string()
+                "ferries leave at eight".to_string(),
+                "ferries wait at nine".to_string()
             ]
         );
-        assert_eq!(
-            search_texts(&storage, "ferri", 1, 1),
-            vec!["ferry waits at nine".to_string()]
-        );
+        let (texts, approximate) = search_result_texts(&storage, "ferriess", 1, 1);
+        assert!(approximate);
+        assert_eq!(texts, vec!["ferries wait at nine".to_string()]);
+
+        // An offset past exact matches stays empty and not approximate.
+        let (texts, approximate) = search_result_texts(&storage, "ferries leave", 1, 1);
+        assert!(!approximate);
+        assert!(texts.is_empty());
     }
 
     #[test]
     fn typo_search_respects_starred_only() {
         let (_dir, storage) = temp_storage();
-        let starred = insert_text(&storage, "ferry leaves at eight");
-        insert_text(&storage, "ferry waits at nine");
+        let starred = insert_text(&storage, "ferries leave at eight");
+        insert_text(&storage, "ferries wait at nine");
         storage.toggle_star(&starred.id).unwrap();
 
-        let entries = storage.get_entries(10, 0, true, Some("ferri")).unwrap();
-        assert_eq!(entries.len(), 1);
+        let result = storage
+            .get_entries_with_search(10, 0, true, Some("ferriess"))
+            .unwrap();
+        assert!(result.approximate_search);
+        assert_eq!(result.entries.len(), 1);
         assert_eq!(
-            entries[0].best_plain_text().as_deref(),
-            Some("ferry leaves at eight")
+            result.entries[0].best_plain_text().as_deref(),
+            Some("ferries leave at eight")
         );
     }
 

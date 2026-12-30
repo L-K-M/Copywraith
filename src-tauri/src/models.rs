@@ -19,6 +19,10 @@ pub struct EntryForFrontend {
     pub created_at: String,
     pub updated_at: String,
     pub source_app: Option<String>,
+    /// True when these rows came from the one-edit search fallback rather
+    /// than an exact substring match.
+    #[serde(default)]
+    pub approximate_search: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

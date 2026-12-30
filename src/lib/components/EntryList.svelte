@@ -52,6 +52,9 @@
 	];
 
 	let columns = $derived($isMobile ? mobileColumns : desktopColumns);
+	let approximateSearch = $derived(
+		$entries.some((entry) => entry.approximate_search === true)
+	);
 
 	const BOTTOM_LOAD_THRESHOLD_PX = 48;
 	let entryListElement: HTMLDivElement | null = null;
@@ -115,6 +118,11 @@
 		empty={$entries.length === 0 && !$isLoading}
 		emptyText="No clipboard entries"
 	>
+		{#if approximateSearch}
+			<tr class="search-notice-row">
+				<td colspan={columns.length}>No exact match. Showing similar clips.</td>
+			</tr>
+		{/if}
 		{#each $entries as entry, index (entry.id)}
 			<EntryRow
 				{entry}
@@ -193,5 +201,19 @@
 		font-size: 12px;
 		font-style: italic;
 		color: #666;
+	}
+
+	.entry-list :global(.search-notice-row td) {
+		padding: 4px 8px;
+		text-align: center;
+		font-size: 11px;
+		font-style: italic;
+		color: #333;
+		border-bottom: 1px solid #000;
+	}
+
+	.entry-list.mobile :global(.search-notice-row td) {
+		font-size: 16px;
+		line-height: 20px;
 	}
 </style>
