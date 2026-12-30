@@ -34,6 +34,21 @@ pub struct RemoteEntryIdentity<'a> {
     pub updated_at: chrono::DateTime<Utc>,
 }
 
+/// Progress through a descending walk of the server's history.
+///
+/// A walk can take several requests and is cancelled when the app exits or a
+/// manual sync stops waiting. Saving the newest key of the walk (`top`) next to
+/// the boundary of the last finished page (`before`) lets the next attempt
+/// continue where this one stopped instead of starting over. `top` becomes the
+/// pull watermark once the walk reaches the watermark or the end of history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPull {
+    pub top_updated_at: String,
+    pub top_id: String,
+    pub before_updated_at: String,
+    pub before_id: String,
+}
+
 /// Parse a SQLite row (with the standard entry SELECT columns) into a ClipboardEntry.
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
     let content_type = row
@@ -830,10 +845,57 @@ impl LocalStorage {
         Ok(())
     }
 
+    /// Progress of a pull walk that has not reached its end yet.
+    pub fn get_pending_pull(&self) -> Option<PendingPull> {
+        let db = self.db.lock().unwrap();
+        let value = |key: &str| -> Option<String> {
+            db.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|value| !value.is_empty())
+        };
+        Some(PendingPull {
+            top_updated_at: value("sync_pending_top_updated_at")?,
+            top_id: value("sync_pending_top_id")?,
+            before_updated_at: value("sync_pending_before_updated_at")?,
+            before_id: value("sync_pending_before_id")?,
+        })
+    }
+
+    pub fn save_pending_pull(&self, pending: &PendingPull) -> anyhow::Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        for (key, value) in [
+            ("sync_pending_top_updated_at", &pending.top_updated_at),
+            ("sync_pending_top_id", &pending.top_id),
+            ("sync_pending_before_updated_at", &pending.before_updated_at),
+            ("sync_pending_before_id", &pending.before_id),
+        ] {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_pending_pull(&self) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM settings WHERE key IN ('sync_pending_top_updated_at', 'sync_pending_top_id', 'sync_pending_before_updated_at', 'sync_pending_before_id')",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_sync_watermark(&self) -> anyhow::Result<()> {
         let db = self.db.lock().unwrap();
         db.execute(
-            "DELETE FROM settings WHERE key IN ('sync_watermark_updated_at', 'sync_watermark_id', 'sync_last_seen_server_id')",
+            "DELETE FROM settings WHERE key IN ('sync_watermark_updated_at', 'sync_watermark_id', 'sync_last_seen_server_id', 'sync_pending_top_updated_at', 'sync_pending_top_id', 'sync_pending_before_updated_at', 'sync_pending_before_id')",
             [],
         )?;
         Ok(())
@@ -1250,5 +1312,38 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn pending_pull_progress_survives_reopening_and_clears_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingPull {
+            top_updated_at: "2026-09-05T11:01:39.148659308+00:00".to_string(),
+            top_id: "01M1RKPBQ7JNSQ9DWFTYZT8QYZ".to_string(),
+            before_updated_at: "2026-09-04T09:00:00+00:00".to_string(),
+            before_id: "01M1RKPBQ7JNSQ9DWFTYZT8QYY".to_string(),
+        };
+        {
+            let storage = LocalStorage::new(dir.path()).unwrap();
+            assert_eq!(storage.get_pending_pull(), None);
+            storage.save_pending_pull(&pending).unwrap();
+        }
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        assert_eq!(storage.get_pending_pull(), Some(pending.clone()));
+        storage
+            .save_sync_watermark("2026-09-05T11:01:39.148659308+00:00", &pending.top_id)
+            .unwrap();
+
+        storage.clear_pending_pull().unwrap();
+        assert_eq!(storage.get_pending_pull(), None);
+        assert!(
+            storage.get_sync_watermark().is_some(),
+            "the watermark stays"
+        );
+
+        storage.save_pending_pull(&pending).unwrap();
+        storage.clear_sync_watermark().unwrap();
+        assert_eq!(storage.get_pending_pull(), None);
+        assert_eq!(storage.get_sync_watermark(), None);
     }
 }

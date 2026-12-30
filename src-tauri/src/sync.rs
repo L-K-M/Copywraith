@@ -291,6 +291,20 @@ struct PullState {
     /// key are considered already synced. Comparing the full key (rather than a
     /// single id) keeps the cursor stable when an entry's `updated_at` changes.
     watermark: Option<(DateTime<Utc>, String)>,
+    /// A descending walk that has finished some pages but not yet reached the
+    /// watermark or the end of history. It is persisted so a restarted or
+    /// cancelled pull continues from the last finished page.
+    pending: Option<PendingWalk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingWalk {
+    /// Newest key observed when this walk began. It becomes the watermark once
+    /// the walk finishes without a blocking error.
+    top: (DateTime<Utc>, String),
+    /// Last key of the newest page that was completely handled. The next
+    /// request asks for entries older than this key.
+    before: (DateTime<Utc>, String),
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +347,14 @@ impl SyncClient {
                 .ok()
                 .map(|dt| (dt.with_timezone(&Utc), id))
         });
+        let pending = storage.get_pending_pull().and_then(|pending| {
+            let top = DateTime::parse_from_rfc3339(&pending.top_updated_at).ok()?;
+            let before = DateTime::parse_from_rfc3339(&pending.before_updated_at).ok()?;
+            Some(PendingWalk {
+                top: (top.with_timezone(&Utc), pending.top_id),
+                before: (before.with_timezone(&Utc), pending.before_id),
+            })
+        });
         // The client-wide deadline is only a default: pushes, pages and blob
         // downloads each set their own, sized to what they transfer (see
         // `transfer_timeout`), and a per-request timeout replaces this one.
@@ -351,6 +373,7 @@ impl SyncClient {
                 generation: 0,
                 initialized: watermark.is_some(),
                 watermark,
+                pending,
             }),
             pull_lock: tokio::sync::Mutex::new(()),
             last_responding_endpoint: Mutex::new(None),
@@ -384,6 +407,7 @@ impl SyncClient {
         state.generation += 1;
         state.initialized = false;
         state.watermark = None;
+        state.pending = None;
 
         // Cleared under the lock so an in-flight pull cannot persist its
         // watermark between the in-memory reset and this delete.
@@ -512,6 +536,27 @@ impl SyncClient {
         outcome
     }
 
+    /// Persist progress through a pull walk, unless a reset happened while the
+    /// page was being handled.
+    fn remember_pending(&self, storage: &LocalStorage, generation: u64, walk: PendingWalk) {
+        let mut state = self.pull_state.lock().unwrap();
+        if state.generation != generation {
+            return;
+        }
+        let stored = crate::storage::PendingPull {
+            top_updated_at: walk.top.0.to_rfc3339(),
+            top_id: walk.top.1.clone(),
+            before_updated_at: walk.before.0.to_rfc3339(),
+            before_id: walk.before.1.clone(),
+        };
+        // Persisted under the lock so a concurrent reset cannot interleave
+        // with this write.
+        if let Err(e) = storage.save_pending_pull(&stored) {
+            log::warn!("Failed to persist pull progress: {}", e);
+        }
+        state.pending = Some(walk);
+    }
+
     pub async fn pull_new_entries(&self, storage: &LocalStorage) -> anyhow::Result<PullSyncResult> {
         let _pull_guard = self.pull_lock.lock().await;
 
@@ -529,21 +574,32 @@ impl SyncClient {
 
         let api_key = settings.api_key;
 
-        let (initialized, watermark) = {
+        let (initialized, watermark, pending) = {
             let state = self.pull_state.lock().unwrap();
-            (state.initialized, state.watermark.clone())
+            (
+                state.initialized,
+                state.watermark.clone(),
+                state.pending.clone(),
+            )
         };
 
-        let mut before_cursor: Option<(String, String)> = None;
-        let mut page_size = if initialized && watermark.is_some() {
+        let mut before_cursor: Option<(String, String)> = pending
+            .as_ref()
+            .map(|walk| (walk.before.0.to_rfc3339(), walk.before.1.clone()));
+        let mut page_size = if pending.is_some() {
+            PAGE_SIZE
+        } else if initialized && watermark.is_some() {
             PROBE_PAGE_SIZE
         } else {
             PAGE_SIZE
         };
         let mut pulled = 0usize;
-        // Newest (updated_at, id) observed this pass. Promoted to the watermark
-        // once the pass finishes without a blocking ingest error.
-        let mut newest_seen: Option<(DateTime<Utc>, String)> = None;
+        // Newest (updated_at, id) observed this pass. When resuming a walk it
+        // is the saved top; otherwise it is the first entry of the first page.
+        // Promoted to the watermark once the walk finishes without a blocking
+        // ingest error.
+        let mut newest_seen: Option<(DateTime<Utc>, String)> =
+            pending.as_ref().map(|walk| walk.top.clone());
         let mut had_ingest_error = false;
         let mut active_endpoint: Option<ServerEndpoint> = None;
 
@@ -609,6 +665,7 @@ impl SyncClient {
             }
 
             let mut reached_watermark = false;
+            let mut page_had_error = false;
 
             for remote in &page.entries {
                 if initialized {
@@ -633,11 +690,15 @@ impl SyncClient {
                     Err(e) => {
                         log::warn!("Failed to ingest remote entry {}: {}", remote.entry.id, e);
                         had_ingest_error = true;
+                        page_had_error = true;
+                        // Do not move the page boundary past an entry that was
+                        // not handled; the next attempt retries this page.
+                        break;
                     }
                 }
             }
 
-            if reached_watermark || !page.has_more {
+            if page_had_error || reached_watermark || !page.has_more {
                 break;
             }
 
@@ -645,18 +706,25 @@ impl SyncClient {
                 break;
             };
 
-            before_cursor = Some((
-                last_entry.entry.updated_at.to_rfc3339(),
-                last_entry.entry.id.clone(),
-            ));
+            let before = (last_entry.entry.updated_at, last_entry.entry.id.clone());
+            let Some(top) = newest_seen.clone() else {
+                break;
+            };
+            let walk = PendingWalk {
+                top,
+                before: before.clone(),
+            };
+            self.remember_pending(storage, generation, walk);
+            before_cursor = Some((before.0.to_rfc3339(), before.1));
             // The probe found something new; fetch the rest in full pages.
             page_size = PAGE_SIZE;
         }
 
         // Advance the watermark to the newest entry we saw, but only when the
-        // pass had no blocking ingest error (so a transient failure is retried
+        // walk had no blocking ingest error (so a transient failure is retried
         // next time) and only forward (never move the watermark backwards, e.g.
-        // if the previous newest entry was deleted on the server).
+        // if the previous newest entry was deleted on the server). A finished
+        // walk also clears its pending progress.
         if let Some((updated_at, id)) = newest_seen.filter(|_| !had_ingest_error) {
             let mut state = self.pull_state.lock().unwrap();
             // A reset during this pass (e.g. the server URL changed) wins.
@@ -673,6 +741,11 @@ impl SyncClient {
                     // interleave with this write.
                     if let Err(e) = storage.save_sync_watermark(&updated_at.to_rfc3339(), &id) {
                         log::warn!("Failed to persist sync watermark: {}", e);
+                    }
+                }
+                if state.pending.take().is_some() {
+                    if let Err(e) = storage.clear_pending_pull() {
+                        log::warn!("Failed to clear pull progress: {}", e);
                     }
                 }
                 state.initialized = true;
@@ -1501,6 +1574,7 @@ mod tests {
 mod probe_tests {
     use super::test_support::{json_response, read_request, storage_with_servers};
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
@@ -1564,6 +1638,112 @@ mod probe_tests {
         });
 
         (base, limits)
+    }
+
+    type RecordedPulls = Arc<Mutex<Vec<(u32, Option<(String, String)>)>>>;
+
+    /// Like `history_server`, but records each request's limit and cursor and
+    /// can hold one request (`gate_at`, 1-based) or answer one with HTTP 500
+    /// (`fail_at`, 1-based).
+    async fn scripted_history_server(
+        history: Vec<ClipboardEntry>,
+        gate_at: Option<usize>,
+        fail_at: Option<usize>,
+    ) -> (
+        String,
+        RecordedPulls,
+        Option<tokio::sync::oneshot::Receiver<()>>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: RecordedPulls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let history = Arc::new(history);
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let gate = Arc::new(Mutex::new(gate_at.map(|at| (at, arrived_tx, release_rx))));
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let history = history.clone();
+                let recorded = recorded.clone();
+                let count = count.clone();
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let head = read_request(&mut socket).await;
+                    let target = head.split_whitespace().nth(1).unwrap();
+                    let url = reqwest::Url::parse(&format!("http://fake{target}")).unwrap();
+                    let query = |name: &str| {
+                        url.query_pairs()
+                            .find(|(key, _)| key == name)
+                            .map(|(_, value)| value.into_owned())
+                    };
+                    let limit: u32 = query("limit").unwrap().parse().unwrap();
+                    let before = query("before_updated_at")
+                        .map(|updated_at| (updated_at, query("before_id").unwrap_or_default()));
+                    let index = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    recorded.lock().unwrap().push((limit, before));
+
+                    if fail_at == Some(index) {
+                        let response =
+                            json_response("500 Internal Server Error", r#"{"error":"boom"}"#);
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    let waiting = {
+                        let mut guard = gate.lock().unwrap();
+                        match guard.as_ref() {
+                            Some((at, _, _)) if *at == index => guard.take(),
+                            _ => None,
+                        }
+                    };
+                    if let Some((_, arrived, release)) = waiting {
+                        let _ = arrived.send(());
+                        let _ = release.await;
+                    }
+
+                    let cursor = query("before_updated_at").map(|updated_at| {
+                        let updated_at = DateTime::parse_from_rfc3339(&updated_at)
+                            .unwrap()
+                            .with_timezone(&Utc);
+                        (updated_at, query("before_id").unwrap())
+                    });
+                    let older: Vec<&ClipboardEntry> = history
+                        .iter()
+                        .filter(|entry| match &cursor {
+                            Some((updated_at, id)) => {
+                                (entry.updated_at, entry.id.as_str()) < (*updated_at, id.as_str())
+                            }
+                            None => true,
+                        })
+                        .collect();
+                    let page = ListEntriesResponse {
+                        entries: older
+                            .iter()
+                            .take(limit as usize)
+                            .map(|entry| EntryResponse {
+                                entry: (*entry).clone(),
+                                blob_url: None,
+                            })
+                            .collect(),
+                        total: history.len() as u64,
+                        has_more: older.len() > limit as usize,
+                    };
+                    let response = json_response("200 OK", &serde_json::to_string(&page).unwrap());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let arrived = gate_at.map(|_| arrived_rx);
+        let release = gate_at.map(|_| release_tx);
+        (base, requests, arrived, release)
     }
 
     /// `count` text entries, newest first, one minute apart.
@@ -1663,6 +1843,120 @@ mod probe_tests {
             [PAGE_SIZE, PAGE_SIZE, PROBE_PAGE_SIZE]
         );
     }
+
+    #[tokio::test]
+    async fn an_interrupted_walk_resumes_at_the_last_finished_page() {
+        let entries = history(250);
+        let (url, requests, arrived, release) =
+            scripted_history_server(entries.clone(), Some(2), None).await;
+        let arrived = arrived.unwrap();
+        let release = release.unwrap();
+        let (_dir, storage) = storage_for(&url, None);
+
+        {
+            let client = SyncClient::new(&storage);
+            let pull = client.pull_new_entries(&storage);
+            tokio::pin!(pull);
+            tokio::select! {
+                result = &mut pull => panic!("pull finished before the held page: {result:?}"),
+                _ = arrived => {}
+            }
+            // Dropping the future cancels the pull while the second page is in
+            // flight, like a process exit or a signalled timeout.
+        }
+        let _ = release.send(());
+
+        let pending = storage
+            .get_pending_pull()
+            .expect("the finished page saved its boundary");
+        assert_eq!(pending.top_id, entries[0].id);
+        assert_eq!(pending.before_id, entries[99].id);
+        assert!(storage.get_sync_watermark().is_none());
+
+        let result = SyncClient::new(&storage)
+            .pull_new_entries(&storage)
+            .await
+            .unwrap();
+
+        assert_eq!(result.pulled, 150, "only the remaining pages are ingested");
+        assert_eq!(
+            storage.get_entries(1000, 0, false, None).unwrap().len(),
+            250
+        );
+        assert!(storage.get_pending_pull().is_none(), "progress is cleared");
+        assert!(storage.get_sync_watermark().is_some());
+
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let cursor_after_first_page = (entries[99].updated_at.to_rfc3339(), entries[99].id.clone());
+        assert_eq!(seen[0], (PAGE_SIZE, None));
+        assert_eq!(seen[1], (PAGE_SIZE, Some(cursor_after_first_page.clone())));
+        assert_eq!(
+            seen[2],
+            (PAGE_SIZE, Some(cursor_after_first_page)),
+            "the resumed walk asks for the page that was interrupted, not page 1"
+        );
+        assert_eq!(
+            seen[3],
+            (
+                PAGE_SIZE,
+                Some((
+                    entries[199].updated_at.to_rfc3339(),
+                    entries[199].id.clone()
+                ))
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_keeps_progress_and_is_retried_on_the_next_pull() {
+        let entries = history(250);
+        let (url, requests, _, _) = scripted_history_server(entries.clone(), None, Some(2)).await;
+        let (_dir, storage) = storage_for(&url, None);
+
+        let first = SyncClient::new(&storage)
+            .pull_new_entries(&storage)
+            .await
+            .unwrap();
+        assert_eq!(first.pulled, 100);
+        assert_eq!(first.endpoint_status.state, SyncState::Error);
+        assert!(storage.get_pending_pull().is_some());
+        assert!(storage.get_sync_watermark().is_none());
+
+        let second = SyncClient::new(&storage)
+            .pull_new_entries(&storage)
+            .await
+            .unwrap();
+        assert_eq!(second.pulled, 150);
+        assert_eq!(second.endpoint_status.state, SyncState::Online);
+        assert_eq!(
+            storage.get_entries(1000, 0, false, None).unwrap().len(),
+            250
+        );
+        assert!(storage.get_pending_pull().is_none());
+
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let cursor_after_first_page = (entries[99].updated_at.to_rfc3339(), entries[99].id.clone());
+        assert_eq!(seen[1].1, Some(cursor_after_first_page.clone()));
+        assert_eq!(seen[2].1, Some(cursor_after_first_page));
+    }
+
+    #[tokio::test]
+    async fn an_idle_probe_does_not_write_pull_progress() {
+        let entries = history(150);
+        let newest = entries[0].clone();
+        let (url, _) = history_server(entries).await;
+        let (_dir, storage) = storage_for(&url, Some(&newest));
+
+        let result = SyncClient::new(&storage)
+            .pull_new_entries(&storage)
+            .await
+            .unwrap();
+
+        assert_eq!(result.pulled, 0);
+        assert!(storage.get_pending_pull().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1756,6 +2050,35 @@ mod cursor_reset_tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         url
+    }
+
+    #[test]
+    fn a_reset_drops_pending_pull_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        let client = SyncClient::new(&storage);
+        let walk = PendingWalk {
+            top: (
+                DateTime::parse_from_rfc3339("2026-09-05T11:01:39Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                "01M1RKPBQ7JNSQ9DWFTYZT8QYZ".to_string(),
+            ),
+            before: (
+                DateTime::parse_from_rfc3339("2026-09-04T09:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                "01M1RKPBQ7JNSQ9DWFTYZT8QYY".to_string(),
+            ),
+        };
+        client.remember_pending(&storage, 0, walk);
+        assert!(storage.get_pending_pull().is_some());
+        assert!(client.pull_state.lock().unwrap().pending.is_some());
+
+        client.reset_pull_cursor(&storage);
+
+        assert!(storage.get_pending_pull().is_none());
+        assert!(client.pull_state.lock().unwrap().pending.is_none());
     }
 
     #[tokio::test]
