@@ -305,9 +305,12 @@ fn write_to_clipboard_mobile(
         return Err("This entry has no text that Android can copy".to_string());
     };
 
-    app.clipboard()
-        .write_text(text)
-        .map_err(|e| format!("Failed to write to clipboard: {}", e))
+    let written = if entry.sensitive {
+        app.clipboard().write_secret(text)
+    } else {
+        app.clipboard().write_text(text)
+    };
+    written.map_err(|e| format!("Failed to write to clipboard: {}", e))
 }
 
 /// Capture the current system clipboard and save it as a new entry.
@@ -329,8 +332,26 @@ pub async fn capture_clipboard(
     #[cfg(mobile)]
     {
         use tauri::Emitter;
+        #[cfg(not(target_os = "android"))]
         use tauri_plugin_clipboard_manager::ClipboardExt;
 
+        #[cfg(target_os = "android")]
+        let text = {
+            use copywraith_share_target::ShareTargetExt;
+
+            let read = app
+                .share_target()
+                .read_clipboard_text()
+                .map_err(|e| format!("Failed to read clipboard: {}", e))?;
+            if read.sensitive {
+                return Ok(false);
+            }
+            if let Some(error) = read.error {
+                return Err(format!("Failed to read clipboard: {error}"));
+            }
+            read.text
+        };
+        #[cfg(not(target_os = "android"))]
         let text = app
             .clipboard()
             .read_text()

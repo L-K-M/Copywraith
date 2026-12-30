@@ -36,6 +36,32 @@ Denies the collectPendingShare command without any pre-configured scope.
 <tr>
 <td>
 
+`copywraith-share-target:allow-readClipboardText`
+
+</td>
+<td>
+
+Enables the readClipboardText command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`copywraith-share-target:deny-readClipboardText`
+
+</td>
+<td>
+
+Denies the readClipboardText command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `copywraith-share-target:allow-readShizukuClipboard`
 
 </td>

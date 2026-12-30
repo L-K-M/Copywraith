@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-readClipboardText"
+description = "Enables the readClipboardText command without any pre-configured scope."
+commands.allow = ["readClipboardText"]
+
+[[permission]]
+identifier = "deny-readClipboardText"
+description = "Denies the readClipboardText command without any pre-configured scope."
+commands.deny = ["readClipboardText"]

@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the collectPendingShare command without any pre-configured scope."
         },
         {
+          "description": "Enables the readClipboardText command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-readClipboardText",
+          "markdownDescription": "Enables the readClipboardText command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the readClipboardText command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-readClipboardText",
+          "markdownDescription": "Denies the readClipboardText command without any pre-configured scope."
+        },
+        {
           "description": "Enables the readShizukuClipboard command without any pre-configured scope.",
           "type": "string",
           "const": "allow-readShizukuClipboard",
