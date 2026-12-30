@@ -157,10 +157,18 @@ it('keeps unlock unauthorized errors distinct and retains the previous session',
 	expect(api.getSessionPassword()).toBe(PASSWORD);
 });
 
-it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN])('clears the session after a lock response, including HTTP %i', async (status) => {
+it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN, HTTP.ERROR])('clears the session after a lock response, including HTTP %i', async (status) => {
 	fetchMock.mockResolvedValue(new Response(null, { status }));
 	const result = api.lockServer();
 	if (status === HTTP.UNAUTHORIZED) await expect(result).resolves.toBeUndefined();
 	else await expect(result).rejects.toThrow(new Error(`HTTP ${status}`));
 	expect(api.getSessionPassword()).toBeNull();
+});
+
+it('clears the session even when the lock request fails before reaching the server', async () => {
+	const failure = new TypeError('Network unavailable');
+	fetchMock.mockRejectedValue(failure);
+	await expect(api.lockServer()).rejects.toBe(failure);
+	expect(api.getSessionPassword()).toBeNull();
+	expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: `Bearer ${PASSWORD}` });
 });
