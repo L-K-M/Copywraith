@@ -196,8 +196,15 @@ async fn auth_setup(
         .ok_or_else(|| anyhow::anyhow!("DEK not available after setup"))?;
     drop(crypto); // release crypto lock before touching storage
 
-    if state.storage.migrate_encryption_if_pending(&dek)? {
-        tracing::info!("Migrated existing data to encrypted storage");
+    match state.storage.migrate_encryption_if_pending(&dek) {
+        Ok(true) => tracing::info!("Migrated existing data to encrypted storage"),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry later: {}",
+                error
+            )
+        }
     }
 
     Ok(StatusCode::OK)
@@ -233,8 +240,15 @@ async fn auth_unlock(
     };
 
     if let Some(dek) = dek {
-        if state.storage.migrate_encryption_if_pending(&dek)? {
-            tracing::info!("Resumed and completed encrypted storage migration");
+        match state.storage.retry_encryption_migration(&dek) {
+            Ok(true) => tracing::info!("Resumed encrypted storage migration"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    "Encryption migration hit an error; it will retry later: {}",
+                    error
+                )
+            }
         }
     }
 
@@ -397,6 +411,7 @@ async fn create_entry(
             entry: EntryResponse {
                 blob_url,
                 entry: mask_sensitive_entry(entry),
+                unreadable: false,
             },
             created,
         }),
@@ -442,7 +457,7 @@ async fn list_entries(
         params.offset
     };
 
-    let (entries, total) = state.storage.list_entries(
+    let (entries, total) = state.storage.list_entries_checked(
         limit,
         effective_offset,
         before_updated_at,
@@ -456,14 +471,16 @@ async fn list_entries(
     let has_more = (effective_offset + limit) < total as u32;
     let entries = entries
         .into_iter()
-        .map(|e| {
-            let blob_url = e
+        .map(|listed| {
+            let blob_url = listed
+                .entry
                 .blob_hash
                 .as_ref()
-                .map(|_| format!("/api/entries/{}/blob", e.id));
+                .map(|_| format!("/api/entries/{}/blob", listed.entry.id));
             EntryResponse {
                 blob_url,
-                entry: project_list_entry(e, params.include_sensitive),
+                entry: project_list_entry(listed.entry, params.include_sensitive),
+                unreadable: listed.unreadable,
             }
         })
         .collect();
@@ -515,6 +532,7 @@ async fn get_entry(
     Ok(Json(EntryResponse {
         blob_url,
         entry: mask_sensitive_entry(entry),
+        unreadable: false,
     }))
 }
 
@@ -564,6 +582,7 @@ async fn update_entry(
     Ok(Json(EntryResponse {
         blob_url,
         entry: mask_sensitive_entry(entry),
+        unreadable: false,
     }))
 }
 
@@ -769,8 +788,19 @@ fn ensure_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), AppErr
             .ok_or_else(|| anyhow::anyhow!("DEK unavailable after authorization"))?
     };
 
-    // Finish any migration interrupted by a crash before touching data.
-    state.storage.migrate_encryption_if_pending(&dek)?;
+    // Finish any migration interrupted by a crash before touching data. A
+    // migration error is logged and retried later rather than failing this
+    // request, which can still read migrated or still-plaintext data.
+    match state.storage.migrate_encryption_if_pending(&dek) {
+        Ok(true) => tracing::info!("Resumed encrypted storage migration"),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry later: {}",
+                error
+            )
+        }
+    }
 
     Ok(())
 }
@@ -1074,6 +1104,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body.as_ref(), blob_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn list_marks_an_unreadable_entry_and_omits_the_field_otherwise() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        crypto.setup_password("fixture-password").unwrap();
+        let dek = crypto.get_dek().unwrap();
+        let flavors = ClipboardFlavors {
+            text_plain: Some("readable text".into()),
+            ..Default::default()
+        };
+        let (good, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                "good-hash",
+                Some(&dek),
+            )
+            .unwrap();
+        let (bad, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                "bad-hash",
+                Some(&dek),
+            )
+            .unwrap();
+        let bad_ciphertext = format!(
+            "ENC:1:{}",
+            copywraith_core::content::bytes_to_base64(&[0u8; 64])
+        );
+        rusqlite::Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entries SET text_content = ?1, text_plain = ?1 WHERE id = ?2",
+                rusqlite::params![bad_ciphertext, bad.id],
+            )
+            .unwrap();
+
+        let state = Arc::new(crate::AppState {
+            storage,
+            crypto: std::sync::Mutex::new(crypto),
+        });
+        let app = super::router().with_state(state);
+        let response = app
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        let bad_json = entries.iter().find(|entry| entry["id"] == bad.id).unwrap();
+        assert_eq!(bad_json["unreadable"], true);
+        assert!(bad_json.get("text_content").is_none());
+        let good_json = entries.iter().find(|entry| entry["id"] == good.id).unwrap();
+        assert!(good_json.get("unreadable").is_none());
     }
 
     #[test]
