@@ -11,6 +11,87 @@ use crate::models::Settings;
 const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
 
+/// Prefix of in-progress blob writes waiting for an atomic rename.
+const BLOB_TEMP_PREFIX: &str = ".tmp-";
+
+/// How old a leftover temporary blob must be before a new storage open deletes
+/// it. Another process may still be writing its own temporary file, so fresh
+/// files are left alone.
+const STALE_BLOB_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Write `data` through a unique temporary file in the destination directory,
+/// flush it, and rename it into place.
+///
+/// Kept as a standalone helper to match the server's `write_file_atomic` name
+/// and step order for a later shared implementation.
+fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(format!("{}{}", BLOB_TEMP_PREFIX, Ulid::generate()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // std::fs::rename replaces an existing destination on every supported
+    // platform, so a corrupt file at the final path is replaced atomically.
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // Best effort: make the new directory entry durable too. Some filesystems
+    // refuse fsync on a directory; the file itself is already flushed above.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Remove temporary blob files left behind by a crashed process. Only stale
+/// files are removed so a second process's in-flight write is never touched.
+fn remove_stale_blob_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(BLOB_TEMP_PREFIX) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > STALE_BLOB_TEMP_AGE)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct LocalStorage {
     db: Mutex<Connection>,
     blob_dir: std::path::PathBuf,
@@ -217,6 +298,7 @@ impl LocalStorage {
             std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
             std::fs::set_permissions(&blob_dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        remove_stale_blob_temp_files(&blob_dir);
 
         let conn = Connection::open(&db_path)?;
         #[cfg(unix)]
@@ -490,6 +572,12 @@ impl LocalStorage {
     ///
     /// Returns the `(hash, size)` pair to store on the entry row, or
     /// `(None, None)` when there is no blob.
+    ///
+    /// A blob already at the final path is trusted only after its length and
+    /// SHA-256 hash are checked; a truncated file left by an interrupted write
+    /// (or any corrupt file) is replaced. New bytes go to a unique temporary
+    /// file, are flushed with `sync_all`, and are renamed into place so a crash
+    /// can never leave a partial file under the final name.
     fn write_blob(
         &self,
         blob_data: Option<&[u8]>,
@@ -505,11 +593,26 @@ impl LocalStorage {
         }
 
         let blob_path = self.blob_dir.join(&hash);
-        if !blob_path.exists() {
-            std::fs::write(&blob_path, data)?;
+        if self.blob_matches(&blob_path, &hash, data.len()) {
+            return Ok((Some(hash), Some(data.len() as u64)));
         }
 
+        write_file_atomic(&blob_path, data)?;
+
         Ok((Some(hash), Some(data.len() as u64)))
+    }
+
+    /// Whether the file at `path` is a complete, uncorrupted copy of `hash`.
+    fn blob_matches(&self, path: &Path, hash: &str, expected_len: usize) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() || metadata.len() != expected_len as u64 {
+            return false;
+        }
+        std::fs::read(path)
+            .map(|bytes| copywraith_core::content::hash_bytes(&bytes) == hash)
+            .unwrap_or(false)
     }
 
     pub fn has_content_hash(&self, content_hash: &str) -> anyhow::Result<bool> {
@@ -1552,6 +1655,91 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn insert_replaces_a_truncated_blob_left_at_the_final_path() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"\x89PNG\r\n\x1a\n complete image bytes";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let blob_dir = dir.path().join("blobs");
+        let final_path = blob_dir.join(&hash);
+        // Simulate a process that died mid-write: the final name exists but
+        // holds only a prefix of the payload.
+        std::fs::write(&final_path, &bytes[..8]).unwrap();
+
+        let flavors = ClipboardFlavors::default();
+        let entry = storage
+            .insert_entry(ContentType::Image, &flavors, Some(bytes), &hash, None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(entry.blob_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(
+            storage.get_blob(&hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        let names: Vec<String> = std::fs::read_dir(&blob_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![hash]);
+    }
+
+    #[test]
+    fn insert_keeps_a_valid_existing_blob_without_leaving_temp_files() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"same picture stored twice under two rows";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let blob_dir = dir.path().join("blobs");
+        let final_path = blob_dir.join(&hash);
+        std::fs::write(&final_path, bytes).unwrap();
+
+        let flavors = ClipboardFlavors::default();
+        storage
+            .insert_entry(ContentType::Image, &flavors, Some(bytes), &hash, None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            storage.get_blob(&hash).unwrap().as_deref(),
+            Some(&bytes[..])
+        );
+        let names: Vec<String> = std::fs::read_dir(&blob_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![hash]);
+    }
+
+    #[test]
+    fn opening_storage_removes_only_stale_blob_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let stale = blob_dir.join(".tmp-stale");
+        let fresh = blob_dir.join(".tmp-fresh");
+        let real_blob = blob_dir.join("not-a-temp-file");
+        std::fs::write(&stale, b"left by a crashed write").unwrap();
+        std::fs::write(&fresh, b"another process is writing").unwrap();
+        std::fs::write(&real_blob, b"a real blob").unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - STALE_BLOB_TEMP_AGE * 2),
+        )
+        .unwrap();
+        drop(file);
+
+        let _storage = LocalStorage::new(dir.path()).unwrap();
+
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(real_blob.exists());
     }
 
     #[test]
