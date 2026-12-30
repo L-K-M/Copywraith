@@ -13,6 +13,7 @@
 	} from '@lkmc/system7-ui';
 	import * as api from './lib/api';
 	import { describeError, isAbortError, isUnauthorized } from './lib/errors';
+	import { createRequestGate } from './lib/requestGate';
 	import { bearerPasswordProblem } from './lib/password';
 	import type { EntryResponse, AuthStatusResponse } from './lib/types';
 	import EntryRow from './lib/EntryRow.svelte';
@@ -76,6 +77,8 @@
 	let listAbort: AbortController | null = null;
 	let deleteInFlight = $state(false);
 	let displayedQueryKey = $state('');
+	// Invalidated on Lock/session expiry so late action answers change nothing.
+	const gate = createRequestGate();
 
 	const typeOptions = [
 		{ value: '', label: 'All types' },
@@ -107,6 +110,8 @@
 
 	function handleSessionExpired(message = 'Your session expired. Enter your password to continue.') {
 		loadRequestId += 1;
+		gate.invalidate();
+		deleteInFlight = false;
 		listAbort?.abort();
 		listAbort = null;
 		clearDialogState();
@@ -332,9 +337,11 @@
 			focusPasswordField('confirm');
 			return;
 		}
+		const token = gate.token();
 		passwordChangeBusy = true;
 		try {
 			await api.changePassword(currentPassword, newPassword);
+			if (!gate.isCurrent(token)) return;
 			showChangePassword = false;
 			currentPassword = '';
 			newPassword = '';
@@ -344,6 +351,7 @@
 			showPassword = false;
 			statusMessage = 'Password changed. Use the new password on your other devices.';
 		} catch (e: any) {
+			if (!gate.isCurrent(token)) return;
 			if (isUnauthorized(e)) {
 				showChangePassword = false;
 				handleSessionExpired();
@@ -466,11 +474,14 @@
 	}
 
 	async function handleToggleStar(id: string, currentStarred: boolean) {
+		const token = gate.token();
 		try {
 			await api.toggleStar(id, !currentStarred);
+			if (!gate.isCurrent(token)) return;
 			errorMessage = '';
 			void loadEntries();
 		} catch (e: any) {
+			if (!gate.isCurrent(token)) return;
 			if (isUnauthorized(e)) {
 				handleSessionExpired();
 				return;
@@ -480,10 +491,13 @@
 	}
 
 	async function handleView(id: string) {
+		const token = gate.beginView();
 		try {
 			const entry = await api.fetchEntry(id);
+			if (!gate.isCurrentView(token)) return;
 			detailEntry = entry;
 		} catch (e: any) {
+			if (!gate.isCurrentView(token)) return;
 			if (isUnauthorized(e)) {
 				handleSessionExpired();
 				return;
@@ -493,10 +507,13 @@
 	}
 
 	async function handleDownloadById(id: string) {
+		const token = gate.token();
 		try {
 			const entry = await api.fetchEntry(id);
-			await triggerDownload(entry);
+			if (!gate.isCurrent(token)) return;
+			await triggerDownload(entry, token);
 		} catch (e: any) {
+			if (!gate.isCurrent(token)) return;
 			if (isUnauthorized(e)) {
 				handleSessionExpired();
 				return;
@@ -506,9 +523,11 @@
 	}
 
 	async function handleDownloadEntry(entry: EntryResponse) {
+		const token = gate.token();
 		try {
-			await triggerDownload(entry);
+			await triggerDownload(entry, token);
 		} catch (e: any) {
+			if (!gate.isCurrent(token)) return;
 			if (isUnauthorized(e)) {
 				handleSessionExpired();
 				return;
@@ -534,9 +553,11 @@
 		}
 	}
 
-	async function triggerDownload(entry: EntryResponse) {
+	async function triggerDownload(entry: EntryResponse, token = gate.token()) {
+		if (!gate.isCurrent(token)) return;
 		if (entry.content_type === 'image' && entry.blob_url) {
 			const blob = await api.fetchBlob(entry.blob_url);
+			if (!gate.isCurrent(token)) return;
 			const objectUrl = URL.createObjectURL(blob);
 			const extension = extensionFromMime(blob.type || 'image/png');
 			const a = document.createElement('a');
@@ -575,15 +596,18 @@
 	async function handleConfirmDelete() {
 		if (!pendingDeleteId || deleteInFlight) return;
 		const id = pendingDeleteId;
+		const token = gate.token();
 		deleteInFlight = true;
 		try {
 			await api.deleteEntry(id);
+			if (!gate.isCurrent(token)) return;
 			pendingDeleteId = null;
 			if (entries.length === 1 && currentOffset > 0) {
 				currentOffset = Math.max(0, currentOffset - PAGE_SIZE);
 			}
 			void loadEntries();
 		} catch (e: any) {
+			if (!gate.isCurrent(token)) return;
 			pendingDeleteId = null;
 			if (isUnauthorized(e)) {
 				handleSessionExpired();
@@ -591,7 +615,7 @@
 			}
 			errorMessage = describeError(e, "Couldn't delete entry");
 		} finally {
-			deleteInFlight = false;
+			if (gate.isCurrent(token)) deleteInFlight = false;
 		}
 	}
 
@@ -1191,13 +1215,6 @@
 		margin: 0 0 12px;
 	}
 
-	@media (max-width: 720px) {
-		.table-container :global(tr.state-row),
-		.table-container :global(tr.state-row td) {
-			display: block;
-			width: 100%;
-		}
-	}
 
 	.table-container :global(th) {
 		font-size: 18px !important;
