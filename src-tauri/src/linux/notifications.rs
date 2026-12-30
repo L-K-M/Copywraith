@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn failed_output_uses_only_the_first_line_cut_to_80_characters() {
-        let full = format!("failed to connect\nsecond line\nthird line");
+        let full = "failed to connect\nsecond line\nthird line".to_string();
         let advice = guidance(&PasteFailure::Failed(full.clone()), None);
         assert_eq!(
             advice,

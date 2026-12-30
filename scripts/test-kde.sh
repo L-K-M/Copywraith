@@ -18,6 +18,9 @@ cat > "$harness_dir/src/lib.rs" <<RUST
 mod kde;
 #[path = "$repo_dir/src-tauri/src/linux/notifications.rs"]
 mod notifications;
+#[allow(dead_code)]
+#[path = "$repo_dir/src-tauri/src/linux/ydotool.rs"]
+mod ydotool;
 RUST
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$repo_dir/target/kde-tests"}
 if [[ ${COPYWRAITH_KDE_TEST_ISOLATED:-} == 1 ]]; then
