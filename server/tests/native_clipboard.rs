@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use clipboard_rs::{
-    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, RustImageData,
+    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ContentFormat, RustImageData,
 };
 use copywraith_core::models::ClipboardFlavors;
 use native_clipboard::{ClipboardPayload, ClipboardSensitivity, MonitorStatus, NativeClipboard};
@@ -239,6 +239,27 @@ fn stored_gif_remains_decodable() {
     );
 }
 
+/// Write a PNG picture together with other representations.
+///
+/// On Windows clipboard-rs's image write reopens and clears the clipboard,
+/// dropping any text after it; the raw registered PNG format goes through
+/// `set_without_clear` like the other formats, and is close to what office
+/// apps publish.
+#[cfg(target_os = "windows")]
+fn set_clipboard_with_picture(peer: &ClipboardContext, mut contents: Vec<ClipboardContent>) {
+    contents.push(ClipboardContent::Other("PNG".into(), PNG.to_vec()));
+    peer.set(contents).unwrap();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_clipboard_with_picture(peer: &ClipboardContext, mut contents: Vec<ClipboardContent>) {
+    contents.insert(
+        0,
+        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
+    );
+    peer.set(contents).unwrap();
+}
+
 #[test]
 #[ignore = "requires an isolated native clipboard"]
 fn text_beside_a_rendering_is_captured_as_text() {
@@ -251,13 +272,16 @@ fn text_beside_a_rendering_is_captured_as_text() {
     const HTML: &str = "<table><tr><td>Region</td><td>Sales</td></tr></table>";
 
     // Spreadsheets and office apps publish a rendering beside the text.
-    // Image first so Windows' image write (which clears) keeps later formats.
-    peer.set(vec![
-        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
-        ClipboardContent::Text(PLAIN.into()),
-        ClipboardContent::Html(HTML.into()),
-    ])
-    .unwrap();
+    set_clipboard_with_picture(
+        &peer,
+        vec![
+            ClipboardContent::Text(PLAIN.into()),
+            ClipboardContent::Html(HTML.into()),
+        ],
+    );
+    assert!(peer.has(ContentFormat::Image), "picture must be published");
+    assert!(peer.has(ContentFormat::Text), "text must be published");
+    assert!(peer.has(ContentFormat::Html), "HTML must be published");
     let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
         panic!("text published with a rendering must be captured as text");
     };
@@ -268,11 +292,21 @@ fn text_beside_a_rendering_is_captured_as_text() {
         .is_some_and(|html| html.contains("Region") && html.contains("Sales")));
 
     // An image copy with only an <img> wrapper stays an image.
-    peer.set(vec![
-        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
-        ClipboardContent::Html("<img src=\"https://example.test/cat.png\">".into()),
-    ])
-    .unwrap();
+    set_clipboard_with_picture(
+        &peer,
+        vec![ClipboardContent::Html(
+            "<img src=\"https://example.test/cat.png\">".into(),
+        )],
+    );
+    assert!(peer.has(ContentFormat::Image), "picture must be published");
+    assert!(
+        peer.has(ContentFormat::Html),
+        "img wrapper must be published"
+    );
+    assert!(
+        !peer.has(ContentFormat::Text),
+        "this half must not publish plain text"
+    );
     assert!(matches!(
         adapter.read().unwrap(),
         ClipboardPayload::Image(_)
