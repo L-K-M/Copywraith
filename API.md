@@ -73,8 +73,11 @@ and running setup again.
 - Entries are deduplicated by `content_hash`. `POST /api/entries` requires the
   64-character SHA-256 hex digest of the canonical payload (see
   `ClipboardFlavors::payload_hash`), rejects invalid base64 with `400`, and
-  rejects image entries without `blob_base64` or a hash that does not match the
-  uploaded payload with `400`.
+  rejects a hash that does not match the uploaded payload with `400`. Image and
+  file entries sent without `blob_base64` are accepted when an entry with that
+  `content_hash` already exists, so a device whose blob copy is missing can
+  still update the existing entry's star and timestamp; an unknown hash without
+  its blob is `400`. Text entries still require a matching content hash.
 - Sensitive text is masked in API responses by default. Authenticated native
   sync clients can request original payloads from `GET /api/entries` with
   `include_sensitive=true`; callers must protect both transport and output.

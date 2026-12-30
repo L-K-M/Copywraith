@@ -361,12 +361,6 @@ async fn create_entry(
         ),
         None => None,
     };
-    if req.content_type == ContentType::Image && blob_bytes.is_none() {
-        return Err(AppError::BadRequest(
-            "Image entries require blob_base64".to_string(),
-        ));
-    }
-
     let dek = get_dek(&state);
     let flavors = req
         .flavors
@@ -378,9 +372,16 @@ async fn create_entry(
         .map(copywraith_core::content::hash_bytes);
     let expected_hash = flavors.payload_hash(req.content_type, blob_hash.as_deref());
     if req.content_hash != expected_hash {
-        return Err(AppError::BadRequest(
-            "content_hash does not match the uploaded payload".to_string(),
-        ));
+        // A device that no longer has a picture or file can still push a star
+        // change for the entry already on the server. Text payloads always
+        // carry their content, so a mismatched text hash stays an error.
+        let missing_blob_on_blob_type = blob_bytes.is_none()
+            && matches!(req.content_type, ContentType::Image | ContentType::File);
+        if !(missing_blob_on_blob_type && state.storage.has_content_hash(&req.content_hash)?) {
+            return Err(AppError::BadRequest(
+                "content_hash does not match the uploaded payload".to_string(),
+            ));
+        }
     }
 
     let (entry, created) = state.storage.create_entry(
@@ -966,6 +967,7 @@ mod tests {
         use tower::ServiceExt;
 
         use copywraith_core::content::{bytes_to_base64, hash_bytes, hash_text};
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
 
         use crate::crypto::CryptoState;
         use crate::storage::Storage;
@@ -1109,6 +1111,126 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::CREATED);
+        }
+
+        #[tokio::test]
+        async fn create_accepts_a_known_missing_blob_and_rejects_unknown_ones() {
+            let (_dir, app) = app();
+            let bearer = Some(setup(&app).await);
+
+            let image = b"known image bytes";
+            let image_hash = hash_bytes(image);
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": bytes_to_base64(image),
+                    "content_hash": image_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            // The picture is gone on the device; a star change still arrives.
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "starred": true,
+                    "content_hash": image_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["entry"]["starred"], true);
+            assert_eq!(body["created"], false);
+
+            let file = b"known file bytes";
+            let file_blob_hash = hash_bytes(file);
+            let file_flavors = ClipboardFlavors {
+                file_list: Some(vec!["report.pdf".to_string()]),
+                ..Default::default()
+            };
+            let file_hash = file_flavors.payload_hash(ContentType::File, Some(&file_blob_hash));
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "file",
+                    "flavors": {"file_list": ["report.pdf"]},
+                    "blob_base64": bytes_to_base64(file),
+                    "content_hash": file_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "file",
+                    "flavors": {"file_list": ["report.pdf"]},
+                    "starred": true,
+                    "content_hash": file_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["entry"]["starred"], true);
+
+            let unknown_hash = hash_text("nothing on the server with this hash");
+            for content_type in ["image", "file"] {
+                let (status, _) = send(
+                    &app,
+                    "POST",
+                    "/entries",
+                    bearer,
+                    Some(serde_json::json!({
+                        "content_type": content_type,
+                        "content_hash": unknown_hash
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}");
+            }
+
+            // A text row with a known hash but different content is still bad.
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "different text",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
         }
 
         #[tokio::test]
