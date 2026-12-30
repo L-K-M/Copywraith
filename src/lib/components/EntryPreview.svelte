@@ -3,6 +3,7 @@
 	import { pasteEntry, pasteEntryPlaintext, toggleStar, deleteEntry } from '#lib/util/clipboardStore.ts';
 	import { MovableDialog, Button } from '@lkmc/system7-ui';
 	import { TauriService } from '#lib/tauri.ts';
+	import { imageMimeFromBase64, previewTimestamps } from '#lib/util/clock.ts';
 	import { isMobile } from '#lib/util/platform.ts';
 
 	let { entry, onclose }: { entry: ClipboardEntry; onclose: () => void } = $props();
@@ -17,6 +18,10 @@
 	let imageFailed = $state(false);
 
 	let fullText = $derived(fetchedText ?? entry.full_text);
+	let imageSrc = $derived(
+		imageData ? `data:${imageMimeFromBase64(imageData)};base64,${imageData}` : null
+	);
+	let timestamps = $derived(previewTimestamps(entry.created_at, entry.updated_at));
 
 	$effect(() => {
 		const id = entry.id;
@@ -70,9 +75,9 @@
 		};
 	});
 
-	function formatDateTime(dateStr: string): string {
-		const date = new Date(dateStr);
-		return date.toLocaleString();
+	function handleImageDecodeError() {
+		imageData = null;
+		imageFailed = true;
 	}
 
 	function getTypeLabel(type: string): string {
@@ -122,9 +127,15 @@
 				<span class="meta-value">{getTypeLabel(entry.content_type)}</span>
 			</div>
 			<div class="meta-row">
-				<span class="meta-label">Created:</span>
-				<span class="meta-value">{formatDateTime(entry.created_at)}</span>
+				<span class="meta-label">First copied:</span>
+				<span class="meta-value">{timestamps.first}</span>
 			</div>
+			{#if timestamps.lastChanged}
+				<div class="meta-row">
+					<span class="meta-label">Last changed:</span>
+					<span class="meta-value">{timestamps.lastChanged}</span>
+				</div>
+			{/if}
 			{#if entry.source_app}
 				<div class="meta-row">
 					<span class="meta-label">Source:</span>
@@ -144,9 +155,9 @@
 		</div>
 
 		<div class="content-display">
-			{#if entry.has_image && imageData}
+			{#if entry.has_image && imageSrc}
 				<div class="image-container">
-					<img src="data:image/png;base64,{imageData}" alt="Clipboard preview" />
+					<img src={imageSrc} alt="Clipboard preview" onerror={handleImageDecodeError} />
 				</div>
 			{:else if entry.has_image && imageFailed}
 				<div class="empty-content failed" role="alert">
@@ -194,7 +205,7 @@
 
 	.meta-label {
 		font-weight: bold;
-		width: 60px;
+		width: 78px;
 		flex-shrink: 0;
 	}
 
@@ -269,10 +280,43 @@
 	}
 
 	.actions {
-		display: flex;
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 8px;
 		margin-top: 10px;
-		justify-content: flex-end;
+	}
+
+	.actions :global(.sys7-btn) {
+		box-sizing: border-box;
+		width: 100%;
+		padding: 4px 8px 3px;
+		white-space: nowrap;
+	}
+
+	/* Short desktop windows still need both action rows on screen. */
+	@media (max-height: 340px) {
+		.preview-content:not(.mobile) {
+			padding: 4px 8px;
+		}
+
+		.preview-content:not(.mobile) .meta-row {
+			padding: 0;
+		}
+
+		.preview-content:not(.mobile) .content-display {
+			margin-top: 4px;
+			min-height: 40px;
+			max-height: 120px;
+		}
+
+		.preview-content:not(.mobile) .actions {
+			gap: 6px;
+			margin-top: 6px;
+		}
+
+		.preview-content:not(.mobile) .actions :global(.sys7-btn) {
+			padding: 3px 6px 2px;
+		}
 	}
 
 	/*
@@ -312,6 +356,10 @@
 	.mobile .meta-label,
 	.mobile .meta-value {
 		font-size: 16px;
+	}
+
+	.mobile .meta-label {
+		width: 96px;
 	}
 
 	.mobile .meta-value {
