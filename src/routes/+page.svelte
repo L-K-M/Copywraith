@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-	import { TitleBar, Notification, ErrorBanner, ModalDialog, ProgressBar } from '@lkmc/system7-ui';
+	import { TitleBar, Notification, ErrorBanner, ModalDialog, ProgressBar, Button } from '@lkmc/system7-ui';
 	import { WindowManager, WindowActivitySource } from '#lib/windowManager.ts';
 	import { windowFocused } from '#lib/util/windowState.ts';
 	import { notifications } from '#lib/util/notifications.ts';
@@ -56,6 +56,8 @@
 	let shareProgressTitle = $state('Importing Shared Items');
 	let shareProgressMessage = $state('Preparing Android share import...');
 	let shareProgressDetail = $state('');
+	let shareProgressAwaitingAck = $state(false);
+	let shareDialogElement: HTMLDivElement | undefined = $state();
 	let mobileSyncProgressVisible = $state(false);
 	let mobileSyncProgressValue = $state(0);
 	let mobileSyncProgressLabel = $state('Preparing sync...');
@@ -260,6 +262,7 @@
 						10
 					);
 
+					let keepShareOpen = false;
 					try {
 						updateShareProgress('Importing Shared Items', 'Saving shared items locally.', 45);
 						const shareResult = await withTimeout(
@@ -268,6 +271,7 @@
 							'Android shared-item import did not respond within 10 seconds.'
 						);
 						const summary = summarizeShareImport(shareResult);
+						keepShareOpen = summary.keepOpen;
 						if (shareResult.imported > 0) {
 							updateShareProgress(
 								'Updating List',
@@ -283,10 +287,15 @@
 						updateShareProgress(summary.title, summary.message, 100, summary.detail);
 					} catch (e) {
 						hadWarning = true;
+						keepShareOpen = true;
 						console.error('Failed to import Android shared items:', e);
 						updateShareProgress('Share Import Failed', 'Could not import shared items.', 100, String(e));
 					} finally {
-						scheduleShareProgressHide();
+						if (keepShareOpen) {
+							shareProgressAwaitingAck = true;
+						} else {
+							scheduleShareProgressHide();
+						}
 					}
 				}
 			} catch (e) {
@@ -371,8 +380,28 @@
 			shareProgressHideTimer = null;
 		}
 		shareProgressVisible = true;
+		shareProgressAwaitingAck = false;
 		updateShareProgress(title, message, value, detail);
 	}
+
+	function closeShareProgress() {
+		if (shareProgressHideTimer) {
+			clearTimeout(shareProgressHideTimer);
+			shareProgressHideTimer = null;
+		}
+		shareProgressVisible = false;
+		shareProgressAwaitingAck = false;
+	}
+
+	// When something was skipped or failed, wait for OK and put focus on it so
+	// the message cannot disappear before it is read. The refresh keeps going
+	// behind the dialog; only the auto-hide waits for nothing.
+	$effect(() => {
+		if (!shareProgressVisible || !shareProgressAwaitingAck) return;
+		void tick().then(() => {
+			shareDialogElement?.querySelector<HTMLButtonElement>('button')?.focus();
+		});
+	});
 
 	function updateShareProgress(title: string, message: string, value: number, detail = '') {
 		shareProgressTitle = title;
@@ -676,7 +705,7 @@
 	{#if shareProgressVisible && $isMobile}
 		<!-- The frame adds a 32px border on each side (content-box sizing). -->
 		<ModalDialog width="min(340px, calc(100% - 64px))">
-			<div class="mobile-progress-dialog">
+			<div class="mobile-progress-dialog" bind:this={shareDialogElement}>
 				<div class="progress-title">{shareProgressTitle}</div>
 				<ProgressBar
 					value={shareProgressValue}
@@ -687,6 +716,11 @@
 				<div class="progress-message">{shareProgressMessage}</div>
 				{#if shareProgressDetail}
 					<div class="progress-detail">{shareProgressDetail}</div>
+				{/if}
+				{#if shareProgressAwaitingAck}
+					<div class="progress-actions">
+						<Button variant="primary" onclick={closeShareProgress}>OK</Button>
+					</div>
 				{/if}
 			</div>
 		</ModalDialog>
@@ -804,7 +838,8 @@
 	}
 
 	.progress-detail {
-		max-height: 72px;
+		/* Room for two long file names, with a cap for very long lists. */
+		max-height: 160px;
 		overflow: auto;
 		font-size: 16px;
 		line-height: 1.3;
@@ -812,6 +847,18 @@
 		word-break: break-word;
 		border-top: 1px solid #bbb;
 		padding-top: 6px;
+	}
+
+	.progress-actions {
+		display: flex;
+		justify-content: center;
+		padding-top: 2px;
+	}
+
+	.progress-actions :global(.sys7-btn) {
+		min-width: 88px;
+		min-height: 44px;
+		font-size: 16px;
 	}
 
 	.resize-handle {

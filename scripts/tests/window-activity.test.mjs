@@ -81,6 +81,7 @@ function popup(t, platformName = 'linux') {
 	const handlers = load(`${script}\nexport { handleWindowDrag };`, modules, {
 		$state: (value) => value,
 		$derived: (value) => value,
+		$effect: () => {},
 		$platform: platformName
 	});
 	t.after(async () => {

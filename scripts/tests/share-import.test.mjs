@@ -16,9 +16,11 @@ test('imported items alone report a complete import and a toast', () => {
     title: 'Share Import Complete',
     message: 'Imported 2 shared items.',
     detail: 'Shared items are now in local history.',
-    notify: 'Imported 2 shared items.'
+    notify: 'Imported 2 shared items.',
+    keepOpen: false
   });
   assert.equal(summarizeShareImport({ imported: 1, skipped: 0 }).notify, 'Imported 1 shared item.');
+  assert.equal(summarizeShareImport({ imported: 1, skipped: 0 }).keepOpen, false);
 });
 
 test('a skipped file next to imported items is named and keeps the import toast', () => {
@@ -31,6 +33,7 @@ test('a skipped file next to imported items is named and keeps the import toast'
   assert.equal(summary.message, 'Imported 1 shared item.');
   assert.equal(summary.detail, 'holiday.mp4 is larger than 64 MB and was not imported.');
   assert.equal(summary.notify, 'Imported 1 shared item.');
+  assert.equal(summary.keepOpen, true);
 });
 
 test('a share with only skipped files says why and does not claim nothing was waiting', () => {
@@ -43,6 +46,7 @@ test('a share with only skipped files says why and does not claim nothing was wa
   assert.equal(summary.message, 'One shared file was not imported.');
   assert.equal(summary.detail, 'clip.mov could not be read and was not imported.');
   assert.equal(summary.notify, null);
+  assert.equal(summary.keepOpen, true);
 });
 
 test('several skipped files are counted', () => {
@@ -56,6 +60,7 @@ test('several skipped files are counted', () => {
   });
   assert.equal(summary.message, '2 shared files were not imported.');
   assert.equal(summary.detail, 'a.bin is larger than 64 MB and was not imported. b.bin could not be imported.');
+  assert.equal(summary.keepOpen, true);
 });
 
 test('a duplicate share says it is already in history', () => {
@@ -63,12 +68,14 @@ test('a duplicate share says it is already in history', () => {
   assert.equal(summary.title, 'Nothing New to Import');
   assert.match(summary.message, /already in your history/);
   assert.equal(summary.notify, null);
+  assert.equal(summary.keepOpen, false);
 });
 
 test('an empty share keeps the neutral waiting message', () => {
   const summary = summarizeShareImport({ imported: 0, skipped: 0 });
   assert.equal(summary.title, 'No Shared Items Imported');
   assert.equal(summary.message, 'No new shared items were waiting.');
+  assert.equal(summary.keepOpen, false);
 });
 
 test('missing names and unknown reasons stay neutral', () => {

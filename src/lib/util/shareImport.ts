@@ -16,6 +16,8 @@ export interface ShareImportSummary {
   detail: string;
   /** Success toast text, or null when nothing was imported. */
   notify: string | null;
+  /** Keep the dialog open until the user presses OK. */
+  keepOpen: boolean;
 }
 
 /** Why a shared file was skipped, as a sentence ending in a period. */
@@ -56,7 +58,8 @@ export function summarizeShareImport(result: ShareImportResult): ShareImportSumm
       title: 'Share Import Complete',
       message: `Imported ${itemLabel}.`,
       detail: 'Shared items are now in local history.',
-      notify: `Imported ${itemLabel}.`
+      notify: `Imported ${itemLabel}.`,
+      keepOpen: false
     };
   }
 
@@ -65,7 +68,8 @@ export function summarizeShareImport(result: ShareImportResult): ShareImportSumm
       title: 'Share Import Finished with Warnings',
       message: `Imported ${itemLabel}.`,
       detail: describeRejectedShares(rejected),
-      notify: `Imported ${itemLabel}.`
+      notify: `Imported ${itemLabel}.`,
+      keepOpen: true
     };
   }
 
@@ -77,7 +81,8 @@ export function summarizeShareImport(result: ShareImportResult): ShareImportSumm
           ? 'One shared file was not imported.'
           : `${rejected.length} shared files were not imported.`,
       detail: describeRejectedShares(rejected),
-      notify: null
+      notify: null,
+      keepOpen: true
     };
   }
 
@@ -86,7 +91,8 @@ export function summarizeShareImport(result: ShareImportResult): ShareImportSumm
       title: 'Nothing New to Import',
       message: 'Shared items already in your history were kept once, not duplicated.',
       detail: '',
-      notify: null
+      notify: null,
+      keepOpen: false
     };
   }
 
@@ -94,6 +100,7 @@ export function summarizeShareImport(result: ShareImportResult): ShareImportSumm
     title: 'No Shared Items Imported',
     message: 'No new shared items were waiting.',
     detail: '',
-    notify: null
+    notify: null,
+    keepOpen: false
   };
 }
