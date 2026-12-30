@@ -23,6 +23,21 @@ pub fn contains_sensitive_data(text: &str) -> bool {
         return false;
     }
 
+    if let Some(path) = path_body(text) {
+        return contains_sensitive_path(path);
+    }
+
+    contains_sensitive_data_impl(text)
+}
+
+/// Check a file-clip path for well-known key formats only. Ordinary path
+/// names and tokens in a path are not sensitive merely because the clipboard
+/// holds a file.
+pub fn contains_sensitive_file_path(path: &str) -> bool {
+    check_api_keys(path) || check_aws_key(path) || check_jwt(path) || check_private_key(path)
+}
+
+fn contains_sensitive_data_impl(text: &str) -> bool {
     check_credit_card(text)
         || check_ssn(text)
         || check_password_assignment(text)
@@ -260,7 +275,7 @@ fn looks_like_code_expression(value: &str) -> bool {
     // Trailing commas, semicolons and question marks appear around struct
     // fields, calls and TypeScript annotations; they do not make a value a
     // password.
-    let trimmed = value.trim_end_matches(|c| matches!(c, ',' | ';' | '?'));
+    let trimmed = value.trim_end_matches([',', ';', '?']);
     let lower = trimmed.to_lowercase();
 
     // `Option<String>`, `Vec<u8>`, etc.
@@ -459,7 +474,7 @@ fn parse_mnemonic_words(phrase: &str) -> Option<Vec<&str>> {
     let trimmed = phrase
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-        .trim_end_matches(|c| matches!(c, '.' | ',' | ';'));
+        .trim_end_matches(['.', ',', ';']);
     let tokens: Vec<&str> = trimmed.split_whitespace().take(48).collect();
     if tokens.is_empty() {
         return None;
@@ -491,7 +506,7 @@ fn parse_mnemonic_words(phrase: &str) -> Option<Vec<&str>> {
 }
 
 fn list_number(token: &str) -> Option<usize> {
-    let digits = token.trim_end_matches(|c| matches!(c, '.' | ')' | ':' | '．'));
+    let digits = token.trim_end_matches(['.', ')', ':', '．']);
     if digits.len() == token.len()
         || digits.is_empty()
         || digits.len() > 2
@@ -598,6 +613,85 @@ fn unquote(text: &str) -> &str {
         }
     }
     text
+}
+
+fn strip_file_scheme(text: &str) -> Option<&str> {
+    text.get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &text[7..])
+}
+
+/// Return the path when the whole clip is a file path or `file://` URL.
+/// Base64 tokens with interior slashes do not start with one of these markers
+/// and still go through the standalone-token checks.
+fn path_body(raw: &str) -> Option<&str> {
+    let trimmed = unquote(raw.trim());
+    let separator_count = |text: &str| {
+        text.bytes()
+            .filter(|byte| matches!(byte, b'/' | b'\\'))
+            .count()
+    };
+
+    if let Some(rest) = strip_file_scheme(trimmed) {
+        return (separator_count(rest) >= 2).then_some(trimmed);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let is_unc = trimmed.starts_with("\\\\");
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let is_posix = trimmed.starts_with('/') || trimmed.starts_with("~/");
+
+    if (is_unc || is_drive || is_posix) && separator_count(trimmed) >= 2 {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Judge a path component by component. Folder names are checked as-is and a
+/// file name without its last extension, so ordinary paths are not mistaken
+/// for secrets while a generated token in one part still counts.
+fn contains_sensitive_path(path: &str) -> bool {
+    let (body, is_file_url) = match strip_file_scheme(path) {
+        Some(rest) => (rest, true),
+        None => (path, false),
+    };
+    let body = if is_file_url {
+        body.split(['?', '#']).next().unwrap_or(body)
+    } else {
+        body
+    };
+    let parts: Vec<&str> = body
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((last, folders)) = parts.split_last() else {
+        return false;
+    };
+
+    folders
+        .iter()
+        .any(|part| !is_windows_drive(part) && contains_sensitive_data_impl(part))
+        || (!is_windows_drive(last)
+            && (contains_sensitive_file_path(last) || {
+                let stem = strip_extension(last);
+                !stem.is_empty() && contains_sensitive_data_impl(stem)
+            }))
+}
+
+fn is_windows_drive(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(index) if index > 0 => &name[..index],
+        _ => name,
+    }
 }
 
 fn looks_like_url(candidate: &str) -> bool {
@@ -884,6 +978,38 @@ mod tests {
         assert!(!contains_sensitive_data("alice123@example.com"));
         // Base64 of an ordinary sentence with spaces is not a secret.
         assert!(!contains_sensitive_data("dGhlIHF1aWNrIGJyb3duIGZveA=="));
+    }
+
+    #[test]
+    fn ignores_ordinary_paths_and_checks_path_parts() {
+        for path in [
+            "/Users/example/Documents/list.txt",
+            "/Users/example/Downloads/IMG_4711.HEIC",
+            "/Users/example/Documents/My Report 2026.txt",
+            "C:\\Users\\Example\\Documents\\Report-2026.docx",
+            "/Volumes/Backup2TB/Fotos/2026/12/DSC_0042.JPG",
+            "\\\\nas\\share\\Filme\\Film2026.mkv",
+            "/tmp/a.txt",
+            "report.pdf",
+            "~/Documents/Steuer2026.pdf",
+            "/home/example/Dokumente/Übersicht.pdf",
+            "C:\\Users\\Example\\Dokumente\\Übersicht.docx",
+            "file:///Users/example/Documents/list.txt",
+            "https://example.com/Documents/Report-2026.pdf",
+        ] {
+            assert!(!contains_sensitive_data(path), "{path}");
+        }
+
+        for path in [
+            "/tmp/x7Kp2mQz9Lw4Tn8R",
+            "/tmp/x7Kp2mQz9Lw4Tn8R/Document.txt",
+            "C:\\tmp\\x7Kp2mQz9Lw4Tn8R",
+            "/tmp/sk_live_abcdefghijklmnopqrstuvwx.txt",
+            "/tmp/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+            "AbC7dEf9GhI2jKl5/MnO8pQr1StU6vWx",
+        ] {
+            assert!(contains_sensitive_data(path), "{path}");
+        }
     }
 
     #[test]

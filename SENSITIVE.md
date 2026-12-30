@@ -28,9 +28,9 @@ racing copy from reaching storage even if its payload was already fetched. The c
 
 ## What happens to a sensitive entry
 
-When an entry is created (client or server), its best plain-text representation
-is run through `contains_sensitive_data`. If it matches, the entry's `sensitive`
-flag is set, and from then on:
+When an entry is created (client or server), its representations are run
+through `contains_sensitive_data` (or `contains_sensitive_file_path` for file
+paths). If it matches, the entry's `sensitive` flag is set, and from then on:
 
 - **Previews and full text are masked** before leaving Rust: the UI never
   receives the full secret. Masking reveals the first and last four characters
@@ -44,6 +44,14 @@ flag is set, and from then on:
   flavor.
 - The entry is still stored and still syncs; only its *display* is masked. (It
   is encrypted at rest on the server like any other entry.)
+
+Detection only runs when an entry is created. Rows stored before a detection
+change keep their stored `sensitive` flag (reads combine the stored flag with a
+fresh check, never clearing it), and recopying identical content matches the
+existing row without clearing the mark. There is no in-app toggle to unmark an
+entry; deleting that history entry and copying it again creates a new capture
+judged by the current rules (old copies on other devices or on the server are
+not rewritten).
 
 ## Pasting entries from history
 
@@ -103,6 +111,17 @@ entropy/heuristic checks. Categories include:
 - **Standalone secrets**: a single high-entropy token, or a token mixing
   letters/digits/symbols, that looks generated rather than prose. Base64 that
   decodes to readable prose with spaces is left alone.
+- **File paths**: a file clip is not sensitive because of its path; only
+  well-known key formats in a path name (provider API tokens, AWS access key
+  IDs, JWTs and PEM private-key headers) mark it sensitive. A plain-text clip
+  that is only a path (`/…`, `~/…`, Windows drive, UNC network share,
+  `file://…`, with at least two separators) is checked component by component:
+  each folder name and the file name without its last extension is tested on
+  its own. Ordinary paths such as `/Users/example/Documents/list.txt` and
+  `C:\Users\Example\Documents\Report-2026.docx` are not masked, while a
+  generated token in one component (for example `/tmp/x7Kp2mQz9Lw4Tn8R`) still
+  is. A standalone base64 token that happens to contain `/` is still tested as
+  a token.
 
 The unit tests at the bottom of `sensitive.rs` document both the positive cases
 and the negatives that must *not* trip (normal numbers, short text, common
