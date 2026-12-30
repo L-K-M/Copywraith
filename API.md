@@ -70,7 +70,14 @@ and running setup again.
 
 ## Behavior notes
 
-- Entries are deduplicated by `content_hash`.
+- Entries are deduplicated by `content_hash`. `POST /api/entries` requires the
+  64-character SHA-256 hex digest of the canonical payload (see
+  `ClipboardFlavors::payload_hash`), rejects invalid base64 with `400`, and
+  rejects a hash that does not match the uploaded payload with `400`. Image and
+  file entries sent without `blob_base64` are accepted when an entry with that
+  `content_hash` already exists, so a device whose blob copy is missing can
+  still update the existing entry's star and timestamp; an unknown hash without
+  its blob is `400`. Text entries still require a matching content hash.
 - Sensitive text is masked in API responses by default. Authenticated native
   sync clients can request original payloads from `GET /api/entries` with
   `include_sensitive=true`; callers must protect both transport and output.
@@ -81,7 +88,7 @@ and running setup again.
   field is omitted for normal entries. Clients should skip syncing such an
   item; it can still be viewed and deleted by id.
 - `GET /api/entries` supports pagination and filtering via query params (`limit`, `offset`, `content_type`, `starred_only`, `search`, `include_sensitive`).
-- For stable sync pagination on mutable datasets, it also supports cursor params `before_updated_at` + `before_id` (descending by `(updated_at, id)`).
+- For stable sync pagination on mutable datasets, it also supports cursor params `before_updated_at` + `before_id` (descending by `(updated_at, id)`). `before_updated_at` accepts any RFC 3339 timestamp and is normalized to UTC before comparing; `before_id` must be a ULID. Search terms are trimmed and blank searches are ignored.
 - Responses are gzip-compressed when the request sends `Accept-Encoding: gzip`
   (the desktop and Android clients do). Images, file blobs and very small
   bodies are sent uncompressed.

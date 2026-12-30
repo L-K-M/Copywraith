@@ -744,6 +744,16 @@ impl Storage {
         Ok((entry, true))
     }
 
+    pub fn has_content_hash(&self, content_hash: &str) -> anyhow::Result<bool> {
+        let db = self.db.lock().unwrap();
+        let exists: i64 = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE content_hash = ?1)",
+            params![content_hash],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn get_entry(
         &self,
         id: &str,

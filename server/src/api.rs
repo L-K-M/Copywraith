@@ -419,11 +419,39 @@ async fn create_entry(
         check_text_field_len("text_rtf", flavors.text_rtf.as_deref())?;
     }
 
+    if !copywraith_core::content::is_valid_hash(&req.content_hash) {
+        return Err(AppError::BadRequest(
+            "content_hash must be a 64-character SHA-256 hex digest".to_string(),
+        ));
+    }
+    let blob_bytes = match req.blob_base64.as_deref() {
+        Some(encoded) => Some(
+            copywraith_core::content::base64_to_bytes(encoded)
+                .map_err(|_| AppError::BadRequest("Invalid base64 blob".to_string()))?,
+        ),
+        None => None,
+    };
     let flavors = req
         .flavors
         .clone()
         .unwrap_or_else(ClipboardFlavors::default)
         .merge_legacy(req.content_type, req.text_content.as_deref());
+    let blob_hash = blob_bytes
+        .as_deref()
+        .map(copywraith_core::content::hash_bytes);
+    let expected_hash = flavors.payload_hash(req.content_type, blob_hash.as_deref());
+    if req.content_hash != expected_hash {
+        // A device that no longer has a picture or file can still push a star
+        // change for the entry already on the server. Text payloads always
+        // carry their content, so a mismatched text hash stays an error.
+        let missing_blob_on_blob_type = blob_bytes.is_none()
+            && matches!(req.content_type, ContentType::Image | ContentType::File);
+        if !(missing_blob_on_blob_type && state.storage.has_content_hash(&req.content_hash)?) {
+            return Err(AppError::BadRequest(
+                "content_hash does not match the uploaded payload".to_string(),
+            ));
+        }
+    }
 
     let (entry, created) = state.storage.create_entry(
         req.content_type,
@@ -487,9 +515,23 @@ async fn list_entries(
             "before_id requires before_updated_at".to_string(),
         ));
     }
+    let normalized_cursor = params
+        .before_updated_at
+        .as_deref()
+        .map(normalize_cursor_timestamp)
+        .transpose()?;
+    if let Some(id) = params.before_id.as_deref() {
+        ulid::Ulid::from_string(id)
+            .map_err(|_| AppError::BadRequest("Invalid before_id".to_string()))?;
+    }
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|term| !term.is_empty());
 
     let limit = copywraith_core::api_types::clamp_limit(params.limit);
-    let before_updated_at = params.before_updated_at.as_deref();
+    let before_updated_at = normalized_cursor.as_deref();
     let before_id = params.before_id.as_deref();
     let effective_offset = if before_updated_at.is_some() {
         0
@@ -504,11 +546,11 @@ async fn list_entries(
         before_id,
         params.content_type,
         params.starred_only,
-        params.search.as_deref(),
+        search,
         Some(&dek),
     )?;
 
-    let has_more = (effective_offset + limit) < total as u32;
+    let has_more = (effective_offset as u64 + limit as u64) < total;
     let entries = entries
         .into_iter()
         .map(|listed| {
@@ -807,6 +849,14 @@ fn check_text_field_len(field: &str, value: Option<&str>) -> Result<(), AppError
         }
     }
     Ok(())
+}
+
+/// Accept any RFC 3339 cursor timestamp and normalize it to the format stored
+/// in SQLite (`+00:00`), so cursors taken from JSON (`Z`) compare correctly.
+fn normalize_cursor_timestamp(value: &str) -> Result<String, AppError> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&chrono::Utc).to_rfc3339())
+        .map_err(|_| AppError::BadRequest("Invalid before_updated_at timestamp".to_string()))
 }
 
 /// Reject path ids that are not well-formed ULIDs.
@@ -1759,5 +1809,358 @@ mod tests {
         let full = project_list_entry(entry, true);
         assert_eq!(full.text_content.as_deref(), Some(secret.as_str()));
         assert_eq!(full.flavors.text_plain.as_deref(), Some(secret.as_str()));
+    }
+
+    mod api_contract_tests {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::content::{bytes_to_base64, hash_bytes, hash_text};
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+        use crate::crypto::CryptoState;
+        use crate::storage::Storage;
+        use crate::AppState;
+
+        fn app() -> (tempfile::TempDir, axum::Router) {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new(
+                Storage::new(dir.path()).unwrap(),
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
+            (dir, super::super::router().with_state(state))
+        }
+
+        async fn send(
+            app: &axum::Router,
+            method: &str,
+            path: &str,
+            bearer: Option<&str>,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut builder = Request::builder().method(method).uri(path);
+            if let Some(password) = bearer {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {password}"));
+            }
+            let request = match body {
+                Some(body) => builder
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+                None => builder.body(Body::empty()).unwrap(),
+            };
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+
+        async fn setup(app: &axum::Router) -> &'static str {
+            let status = send(
+                app,
+                "POST",
+                "/auth/setup",
+                None,
+                Some(serde_json::json!({ "password": "correct horse" })),
+            )
+            .await
+            .0;
+            assert_eq!(status, StatusCode::OK);
+            "correct horse"
+        }
+
+        #[tokio::test]
+        async fn create_validates_hashes_blobs_and_image_payloads() {
+            let (_dir, app) = app();
+            let bearer = Some(setup(&app).await);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("different text")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": "not-a-sha256-hash"
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": "!!!not-base64!!!",
+                    "content_hash": hash_text("x")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "content_hash": hash_text("x")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let blob = b"invented image bytes";
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": bytes_to_base64(blob),
+                    "content_hash": hash_bytes(blob)
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+
+        #[tokio::test]
+        async fn create_accepts_a_known_missing_blob_and_rejects_unknown_ones() {
+            let (_dir, app) = app();
+            let bearer = Some(setup(&app).await);
+
+            let image = b"known image bytes";
+            let image_hash = hash_bytes(image);
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": bytes_to_base64(image),
+                    "content_hash": image_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            // The picture is gone on the device; a star change still arrives.
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "starred": true,
+                    "content_hash": image_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["entry"]["starred"], true);
+            assert_eq!(body["created"], false);
+
+            let file = b"known file bytes";
+            let file_blob_hash = hash_bytes(file);
+            let file_flavors = ClipboardFlavors {
+                file_list: Some(vec!["report.pdf".to_string()]),
+                ..Default::default()
+            };
+            let file_hash = file_flavors.payload_hash(ContentType::File, Some(&file_blob_hash));
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "file",
+                    "flavors": {"file_list": ["report.pdf"]},
+                    "blob_base64": bytes_to_base64(file),
+                    "content_hash": file_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "file",
+                    "flavors": {"file_list": ["report.pdf"]},
+                    "starred": true,
+                    "content_hash": file_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["entry"]["starred"], true);
+
+            let unknown_hash = hash_text("nothing on the server with this hash");
+            for content_type in ["image", "file"] {
+                let (status, _) = send(
+                    &app,
+                    "POST",
+                    "/entries",
+                    bearer,
+                    Some(serde_json::json!({
+                        "content_type": content_type,
+                        "content_hash": unknown_hash
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}");
+            }
+
+            // A text row with a known hash but different content is still bad.
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "different text",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        #[tokio::test]
+        async fn list_normalizes_cursors_trims_search_and_handles_large_offsets() {
+            let (_dir, app) = app();
+            let bearer_string = setup(&app).await;
+            let bearer = Some(bearer_string);
+
+            // Use the API and a short pause so the second is newer.
+            for (text, hash) in [
+                ("first entry", hash_text("first entry")),
+                ("second entry", hash_text("second entry")),
+            ] {
+                let (status, _) = send(
+                    &app,
+                    "POST",
+                    "/entries",
+                    bearer,
+                    Some(serde_json::json!({
+                        "content_type": "text",
+                        "text_content": text,
+                        "content_hash": hash
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            let (status, first_page) = send(&app, "GET", "/entries?limit=1", bearer, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let first = &first_page["entries"][0];
+            let first_id = first["id"].as_str().unwrap().to_string();
+            assert_eq!(first["text_content"], "second entry");
+            let cursor_ts = first["updated_at"].as_str().unwrap().replace(':', "%3A");
+
+            let path =
+                format!("/entries?limit=1&before_updated_at={cursor_ts}&before_id={first_id}");
+            let (status, second_page) = send(&app, "GET", &path, bearer, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let second_entries = second_page["entries"].as_array().unwrap();
+            assert_eq!(second_entries.len(), 1);
+            assert_ne!(second_entries[0]["id"].as_str().unwrap(), first_id);
+            assert_eq!(second_entries[0]["text_content"], "first entry");
+
+            let (status, _) = send(
+                &app,
+                "GET",
+                "/entries?before_updated_at=not-a-timestamp",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, trimmed) = send(
+                &app,
+                "GET",
+                "/entries?search=%20%20first%20%20",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(trimmed["total"], 1);
+            assert_eq!(trimmed["entries"][0]["text_content"], "first entry");
+
+            let (status, overflow) = send(
+                &app,
+                "GET",
+                "/entries?limit=200&offset=4294967295",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(overflow["entries"].as_array().unwrap().len(), 0);
+        }
     }
 }
