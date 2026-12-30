@@ -129,44 +129,50 @@
 		</div>
 	</td>
 	<td class="col-content">
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div class="preview" onclick={() => onview(entry.id)}>
-			{#if entry.content_type === 'image' && image.objectUrl}
-				<img class="img-preview" src={image.objectUrl} alt="Clipboard preview" />
-			{:else if entry.content_type === 'image'}
-				<span>{image.failed ? '[Image unavailable]' : '[Image]'}</span>
-			{:else}
-				<span class:sensitive-content={entry.sensitive}>{getPreview(entry)}</span>
-			{/if}
-		</div>
+		{#if entry.unreadable}
+			<span class="unreadable-content">This entry can't be decrypted.</span>
+		{:else}
+			<!-- svelte-ignore a11y_click_events_have_key_events -->
+			<!-- svelte-ignore a11y_no_static_element_interactions -->
+			<div class="preview" onclick={() => onview(entry.id)}>
+				{#if entry.content_type === 'image' && image.objectUrl}
+					<img class="img-preview" src={image.objectUrl} alt="Clipboard preview" />
+				{:else if entry.content_type === 'image'}
+					<span>{image.failed ? '[Image unavailable]' : '[Image]'}</span>
+				{:else}
+					<span class:sensitive-content={entry.sensitive}>{getPreview(entry)}</span>
+				{/if}
+			</div>
+		{/if}
 	</td>
 	<td class="col-date">{formatDate(entry.created_at)}</td>
 	<td class="col-actions">
 		<div class="action-group">
-			<BalloonHelp message="View entry" delay={350} position="bottom">
-				<button
-					type="button"
-					class="action-btn"
-					onclick={() => onview(entry.id)}
-					title="View"
-					aria-label="View"
-				>
-					<EditIcon size={16} alt="" />
-				</button>
-			</BalloonHelp>
-			<BalloonHelp message={downloadLabel} delay={350} position="bottom">
-				<button
-					type="button"
-					class="action-btn"
-					disabled={!downloadable}
-					onclick={() => ondownload(entry)}
-					title={downloadable ? 'Download' : 'Sensitive text is masked'}
-					aria-label={downloadLabel}
-				>
-					<DownloadIcon size={16} alt="" />
-				</button>
-			</BalloonHelp>
+			{#if !entry.unreadable}
+				<BalloonHelp message="View entry" delay={350} position="bottom">
+					<button
+						type="button"
+						class="action-btn"
+						onclick={() => onview(entry.id)}
+						title="View"
+						aria-label="View"
+					>
+						<EditIcon size={16} alt="" />
+					</button>
+				</BalloonHelp>
+				<BalloonHelp message={downloadLabel} delay={350} position="bottom">
+					<button
+						type="button"
+						class="action-btn"
+						disabled={!downloadable}
+						onclick={() => ondownload(entry)}
+						title={downloadable ? 'Download' : 'Sensitive text is masked'}
+						aria-label={downloadLabel}
+					>
+						<DownloadIcon size={16} alt="" />
+					</button>
+				</BalloonHelp>
+			{/if}
 			<BalloonHelp message="Delete entry" delay={350} position="bottom">
 				<button
 					type="button"
@@ -254,9 +260,10 @@
 		image-rendering: auto;
 	}
 
-	.sensitive-content {
+	.sensitive-content,
+	.unreadable-content {
 		font-style: italic;
-		color: #888;
+		color: #555;
 	}
 
 	.col-date {

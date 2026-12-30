@@ -14,6 +14,8 @@ const banner =
 const keepFontFiles = (file) => (/\.(?:woff2?|ttf|otf|eot)$/i.test(file) ? false : undefined);
 
 export default defineConfig({
+	// Relative asset URLs work both at the server root and under a reverse-proxy subpath.
+	base: './',
 	plugins: [svelte(), bundledModules()],
 	server: {
 		port: 4174,
