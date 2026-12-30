@@ -96,9 +96,10 @@ entropy/heuristic checks. Categories include:
 - **Credential headers and URLs**: long `Authorization: Bearer` tokens, base64
   `Basic user:password` headers and `scheme://user:password@host` URLs.
 - **Wallet recovery phrases**: labelled seed/recovery phrases in the languages
-  above, and bare 12/15/18/21/24-word lowercase alphabetic phrases with the
-  expected word shape. The full BIP39 word lists are not bundled; a normal
-  12-word lowercase sentence can still be masked (accepted by the design bias).
+  above, and bare 12/15/18/21/24-word English phrases where every word is in the
+  embedded MIT-licensed BIP-39 English wordlist (`bip39_english.txt`), including
+  wallet-style numbered lists (`1. word 2. word`). Other languages need a label;
+  their word lists are not bundled.
 - **Standalone secrets**: a single high-entropy token, or a token mixing
   letters/digits/symbols, that looks generated rather than prose. Base64 that
   decodes to readable prose with spaces is left alone.
@@ -119,8 +120,10 @@ some high-entropy non-secrets (long IDs, hashes) may be masked.
   at the first whitespace or non-word syntax.
 - The JWT and generic-secret patterns are structural, not semantic, so they can
   match innocent base64-looking data.
-- Recovery phrase detection is shape-based rather than validated against BIP39
-  word lists; 13-word typos and phrases with punctuation are not matched.
+- Unlabelled recovery phrases in languages other than English are not detected.
+  A 12-word English phrase with a typo (one word outside the BIP-39 list) is not
+  matched either; labelled phrases in any language only check word count and
+  word shape.
 - Entropy thresholds are heuristic; tuning them changes the false-positive rate.
 - There is no per-entry override yet (e.g. "treat this as not sensitive").
 </content>
