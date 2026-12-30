@@ -128,9 +128,56 @@ pub(crate) fn opens_the_popup_at_login(entry: &str) -> bool {
         })
 }
 
-/// The words of an `Exec=` command the way the desktop reads them: unquoted,
-/// with escaped characters as themselves. Field codes (`%U`) are words too.
+/// The words of an `Exec=` command the way the desktop reads them. A desktop
+/// entry escapes twice: every value of type string first undoes its own
+/// backslashes (the general rule), and the `Exec` command is then split into
+/// words with the quoting rule. Last, `%%` is a percent sign. A field code
+/// (`%U`) is a word too.
 fn exec_words(command: &str) -> Vec<String> {
+    let unescaped = unescape_value(command);
+    let mut words = split_arguments(&unescaped);
+    for word in &mut words {
+        *word = unescape_percent(word);
+    }
+    words
+}
+
+/// Undo the escaping of a value of type string: `\\` is a backslash, and
+/// `\s`, `\n`, `\t`, `\r` are the characters they name. A backslash before
+/// anything else stays, for the command's own quoting rule to read.
+fn unescape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('\\') => out.push('\\'),
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// `%%` is how a percent sign is written where `%` starts a field code.
+fn unescape_percent(word: &str) -> String {
+    word.replace("%%", "%")
+}
+
+/// Split a command whose values are unescaped into words by the quoting
+/// rule: outside quotes a backslash escapes any character; inside double
+/// quotes a backslash, a backtick, a dollar sign and the quote itself.
+fn split_arguments(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut started = false;
@@ -407,12 +454,89 @@ mod tests {
             exec_words("copywraith  --background"),
             ["copywraith", "--background"]
         );
+        // In the file: inside quotes a backslash escapes a backslash, a backtick,
+        // a dollar sign and the quote itself; outside it escapes anything.
         assert_eq!(
-            exec_words(r#""a \"b\" c" "$d" "e\\" unquoted\ escape"#),
+            exec_words(r#""a \"b\" c" "$d" "e\\\\" unquoted\ escape"#),
             ["a \"b\" c", "$d", "e\\", "unquoted escape"]
+        );
+        // The value's own escaping comes first: `\\` is one backslash.
+        assert_eq!(exec_words(r#""a\\b" copy\\ writ"#), [r"a\b", "copy writ"]);
+        // `\s` is a space in the value, and so ends the word there.
+        assert_eq!(exec_words("copy\\s writ"), ["copy", "writ"]);
+        assert_eq!(
+            exec_words("\"100%% Copy.AppImage\""),
+            ["100% Copy.AppImage"]
         );
         assert_eq!(exec_words("copywraith %U"), ["copywraith", "%U"]);
         assert_eq!(exec_words("  "), Vec::<String>::new());
         assert_eq!(exec_words("\"unterminated"), ["unterminated"]);
+    }
+
+    /// File names that exercise both levels of escaping. Windows does not
+    /// allow a quote, a backtick or a backslash in one.
+    fn tricky_names() -> Vec<String> {
+        let names = vec![
+            "plain.AppImage".to_string(),
+            "My Apps.AppImage".to_string(),
+            "100% Copy.AppImage".to_string(),
+            "a$b.AppImage".to_string(),
+        ];
+        #[cfg(not(windows))]
+        let names = {
+            let mut names = names;
+            names.extend([
+                r#"a"b.AppImage"#.to_string(),
+                "a`b.AppImage".to_string(),
+                r"a\b.AppImage".to_string(),
+            ]);
+            names
+        };
+        names
+    }
+
+    #[test]
+    fn what_the_entry_writes_reads_back_and_is_never_taken_for_a_gone_program() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in tricky_names() {
+            let file = dir.path().join(&name);
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            let path = file.to_string_lossy().into_owned();
+            let mine = vec![path.clone()];
+
+            let written = autostart_entry(&mine, "copywraith");
+            assert_eq!(
+                exec_words(&exec_of(&written)),
+                [path.as_str(), "--background"],
+                "{name}: what the entry writes reads back"
+            );
+
+            // What a version without the argument wrote for the same program.
+            let old = written.replace(" --background", "");
+            assert!(
+                old.ends_with('\n') && !old.contains("--background"),
+                "{name}"
+            );
+            let without_argument = exec_of(&old);
+
+            let same = repaired_entry(&old, &mine, false).unwrap();
+            assert_eq!(
+                exec_of(&same),
+                exec_of(&written),
+                "{name}: the same copy only gains the argument"
+            );
+            assert_eq!(
+                repaired_entry(&same, &mine, false),
+                None,
+                "{name}: a second run changes nothing"
+            );
+
+            let other = repaired_entry(&old, &deb(), false).unwrap();
+            assert_eq!(
+                exec_of(&other),
+                format!("{without_argument} --background"),
+                "{name}: another copy keeps the program and gains the argument"
+            );
+        }
     }
 }
