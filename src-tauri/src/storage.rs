@@ -103,8 +103,9 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
 
 fn row_to_deleted_entry(row: &rusqlite::Row) -> rusqlite::Result<DeletedEntry> {
     let entry = row_to_entry(row)?;
+    // By name, because the shared column list can grow.
     let deleted_at = row
-        .get::<_, String>(13)?
+        .get::<_, String>("deleted_at")?
         .parse::<chrono::DateTime<Utc>>()
         .unwrap_or_else(|_| Utc::now());
     Ok(DeletedEntry { entry, deleted_at })
