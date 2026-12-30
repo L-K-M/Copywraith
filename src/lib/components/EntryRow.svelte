@@ -573,6 +573,29 @@
 		font-size: 24px;
 	}
 
+	/*
+	 * A phone's content column is only 126-236px wide, so a 24px single line
+	 * showed about ten to sixteen characters. Two lines at Geneva's crisp 1x
+	 * size show a full sentence or path while still fitting the existing 44px
+	 * row height (two 19px lines). Wider screens and tablets keep the 24px
+	 * desktop-style line.
+	 */
+	@media (max-width: 520px) {
+		.entry-row.mobile .col-content {
+			white-space: normal;
+		}
+
+		.entry-row.mobile .text-preview {
+			display: -webkit-box;
+			-webkit-box-orient: vertical;
+			-webkit-line-clamp: 2;
+			font-size: 16px;
+			line-height: 19px;
+			white-space: normal;
+			word-break: break-word;
+		}
+	}
+
 	.entry-row.mobile .image-preview {
 		height: 56px;
 	}
