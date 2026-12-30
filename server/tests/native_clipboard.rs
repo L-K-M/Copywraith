@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use clipboard_rs::{
-    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, RustImageData,
+    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ContentFormat, RustImageData,
 };
 use copywraith_core::models::ClipboardFlavors;
 use native_clipboard::{ClipboardPayload, ClipboardSensitivity, MonitorStatus, NativeClipboard};
@@ -237,6 +237,80 @@ fn stored_gif_remains_decodable() {
         RustImageData::from_bytes(&bytes).unwrap().get_size(),
         (1, 1)
     );
+}
+
+/// Write a PNG picture together with other representations.
+///
+/// On Windows clipboard-rs's image write reopens and clears the clipboard,
+/// dropping any text after it; the raw registered PNG format goes through
+/// `set_without_clear` like the other formats, and is close to what office
+/// apps publish.
+#[cfg(target_os = "windows")]
+fn set_clipboard_with_picture(peer: &ClipboardContext, mut contents: Vec<ClipboardContent>) {
+    contents.push(ClipboardContent::Other("PNG".into(), PNG.to_vec()));
+    peer.set(contents).unwrap();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_clipboard_with_picture(peer: &ClipboardContext, mut contents: Vec<ClipboardContent>) {
+    contents.insert(
+        0,
+        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
+    );
+    peer.set(contents).unwrap();
+}
+
+#[test]
+#[ignore = "requires an isolated native clipboard"]
+fn text_beside_a_rendering_is_captured_as_text() {
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let peer = ClipboardContext::new().unwrap();
+    const PLAIN: &str = "Region\tSales";
+    const HTML: &str = "<table><tr><td>Region</td><td>Sales</td></tr></table>";
+
+    // Spreadsheets and office apps publish a rendering beside the text.
+    set_clipboard_with_picture(
+        &peer,
+        vec![
+            ClipboardContent::Text(PLAIN.into()),
+            ClipboardContent::Html(HTML.into()),
+        ],
+    );
+    assert!(peer.has(ContentFormat::Image), "picture must be published");
+    assert!(peer.has(ContentFormat::Text), "text must be published");
+    assert!(peer.has(ContentFormat::Html), "HTML must be published");
+    let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
+        panic!("text published with a rendering must be captured as text");
+    };
+    assert_eq!(flavors.text_plain.as_deref(), Some(PLAIN));
+    assert!(flavors
+        .text_html
+        .as_deref()
+        .is_some_and(|html| html.contains("Region") && html.contains("Sales")));
+
+    // An image copy with only an <img> wrapper stays an image.
+    set_clipboard_with_picture(
+        &peer,
+        vec![ClipboardContent::Html(
+            "<img src=\"https://example.test/cat.png\">".into(),
+        )],
+    );
+    assert!(peer.has(ContentFormat::Image), "picture must be published");
+    assert!(
+        peer.has(ContentFormat::Html),
+        "img wrapper must be published"
+    );
+    assert!(
+        !peer.has(ContentFormat::Text),
+        "this half must not publish plain text"
+    );
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::Image(_)
+    ));
 }
 
 /// The marker each platform's password managers actually publish.

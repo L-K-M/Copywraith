@@ -172,6 +172,15 @@ impl NativeClipboard {
         // Advertised formats can be unreadable; keep trying lower-priority data.
         let mut read_error = None;
         if context.has(ContentFormat::Image) {
+            // Spreadsheets and some office apps publish a rendering of the
+            // selection next to its text. Keep the text so history stays
+            // searchable and pastes values rather than a picture of them.
+            // File listings keep their existing priority over text and image.
+            if !context.has(ContentFormat::Files) {
+                if let Some(flavors) = text_flavors_over_image(context, &mut read_error) {
+                    return Ok((ClipboardPayload::Flavors(flavors), local_only));
+                }
+            }
             match context.get_image().and_then(|image| image.to_png()) {
                 Ok(png) => {
                     return Ok((
@@ -182,40 +191,10 @@ impl NativeClipboard {
                 Err(error) => read_error = Some(error.to_string()),
             }
         }
-        if context.has(ContentFormat::Files) {
-            match context.get_files() {
-                Ok(files) if !files.is_empty() => {
-                    return Ok((
-                        ClipboardPayload::Files(
-                            files
-                                .iter()
-                                .map(|entry| clipboard_file_path(entry))
-                                .collect(),
-                        ),
-                        local_only,
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    read_error.get_or_insert_with(|| error.to_string());
-                }
-            }
+        if let Some(files) = read_files(context, &mut read_error) {
+            return Ok((ClipboardPayload::Files(files), local_only));
         }
-        let flavors = read_text_flavors(
-            |format| {
-                if !context.has(format.clone()) {
-                    return Ok(String::new());
-                }
-                match format {
-                    ContentFormat::Text => context.get_text(),
-                    ContentFormat::Html => context.get_html(),
-                    ContentFormat::Rtf => context.get_rich_text(),
-                    _ => unreachable!("Only text formats are requested"),
-                }
-                .map_err(|error| error.to_string())
-            },
-            &mut read_error,
-        );
+        let flavors = read_text_flavors_from_context(context, &mut read_error);
         if !flavors.is_empty() {
             return Ok((ClipboardPayload::Flavors(flavors), local_only));
         }
@@ -640,6 +619,147 @@ fn percent_encode_path(path: &str) -> String {
     encoded
 }
 
+fn read_files(context: &ClipboardContext, read_error: &mut Option<String>) -> Option<Vec<String>> {
+    if !context.has(ContentFormat::Files) {
+        return None;
+    }
+    match context.get_files() {
+        Ok(files) if !files.is_empty() => Some(
+            files
+                .iter()
+                .map(|entry| clipboard_file_path(entry))
+                .collect(),
+        ),
+        Ok(_) => None,
+        Err(error) => {
+            read_error.get_or_insert_with(|| error.to_string());
+            None
+        }
+    }
+}
+
+fn read_text_flavors_from_context(
+    context: &ClipboardContext,
+    read_error: &mut Option<String>,
+) -> ClipboardFlavors {
+    read_text_flavors(
+        |format| {
+            if !context.has(format.clone()) {
+                return Ok(String::new());
+            }
+            match format {
+                ContentFormat::Text => context.get_text(),
+                ContentFormat::Html => context.get_html(),
+                ContentFormat::Rtf => context.get_rich_text(),
+                _ => unreachable!("Only text formats are requested"),
+            }
+            .map_err(|error| error.to_string())
+        },
+        read_error,
+    )
+}
+
+/// Text representations worth keeping when the source also published an image.
+///
+/// Returns `None` for a plain screenshot or a browser "copy image" (whose
+/// markup is only an `<img>` wrapper), and for an unreadable plain flavour so
+/// the caller can still capture the picture.
+fn text_flavors_over_image(
+    context: &ClipboardContext,
+    read_error: &mut Option<String>,
+) -> Option<ClipboardFlavors> {
+    if !context.has(ContentFormat::Text) {
+        return None;
+    }
+    let plain = match context.get_text() {
+        Ok(text) => nonempty(text)?,
+        Err(error) => {
+            read_error.get_or_insert(error.to_string());
+            return None;
+        }
+    };
+    let html = if context.has(ContentFormat::Html) {
+        match context.get_html() {
+            Ok(html) => Some(html),
+            Err(_) => return None,
+        }
+    } else {
+        None
+    };
+    if !text_outweighs_image(Some(&plain), html.as_deref()) {
+        return None;
+    }
+    let rtf = if context.has(ContentFormat::Rtf) {
+        context.get_rich_text().ok().and_then(nonempty)
+    } else {
+        None
+    };
+    Some(ClipboardFlavors {
+        text_plain: Some(plain),
+        text_html: html.and_then(nonempty),
+        text_rtf: rtf,
+        file_list: None,
+    })
+}
+
+/// Whether copied text is the real content rather than a label that
+/// accompanies an image copy. Text wins unless the HTML only wraps an `<img>`,
+/// or the plain flavour is only a picture address and no HTML has visible text.
+/// WebKit publishes an image copy's URL as the string type with no HTML text;
+/// Chromium and other apps put the URL in image-only markup.
+fn text_outweighs_image(plain: Option<&str>, html: Option<&str>) -> bool {
+    let Some(plain) = plain.filter(|text| !is_blank_text_decision(text)) else {
+        return false;
+    };
+    let html_text = html.map(copywraith_core::content::strip_html);
+    let html_has_text = html_text
+        .as_deref()
+        .is_some_and(|text| !is_blank_text_decision(text));
+    if !html_has_text && (html.is_some_and(contains_img_tag) || is_single_picture_address(plain)) {
+        return false;
+    }
+    true
+}
+
+/// Characters that carry no readable text beside a picture: whitespace,
+/// zero-width and bidi formatting characters, soft hyphens, and the object
+/// replacement character a rich-text editor writes for an embedded picture.
+fn is_blank_text_decision(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{180B}'..='\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFFC}'
+            )
+    })
+}
+
+fn contains_img_tag(html: &str) -> bool {
+    html.as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"<img"))
+}
+
+fn is_single_picture_address(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    ["http:", "https:", "file:", "data:", "blob:"]
+        .iter()
+        .any(|scheme| {
+            trimmed
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })
+}
+
 // Attempt every text representation; the caller reports errors only if none work.
 fn read_text_flavors(
     mut read: impl FnMut(ContentFormat) -> Result<String>,
@@ -848,5 +968,93 @@ mod read_tests {
                 (!matches!(failed_format, ContentFormat::Rtf)).then_some("usable")
             );
         }
+    }
+
+    #[test]
+    fn copied_text_outweighs_a_rendering_published_with_it() {
+        // Spreadsheet and office copies publish rendered pictures beside text.
+        assert!(text_outweighs_image(
+            Some("Region\tSales\nNorth\t120"),
+            Some("<table><tr><td>Region</td><td>Sales</td></tr></table>")
+        ));
+        assert!(text_outweighs_image(
+            Some("plain text"),
+            Some("<p>plain <b>text</b></p>")
+        ));
+        assert!(text_outweighs_image(Some("text without html"), None));
+        assert!(text_outweighs_image(
+            Some("caption"),
+            Some("<p>caption <img src=\"https://example.test/pic.png\"></p>")
+        ));
+    }
+
+    #[test]
+    fn image_copies_keep_the_picture_over_accompanying_text() {
+        // A browser's Copy Image can publish an image with an image-only HTML
+        // wrapper and a URL as plain text (WebKit writes the address as the
+        // string type, with no HTML text). Screenshots have no text at all.
+        assert!(!text_outweighs_image(None, None));
+        assert!(!text_outweighs_image(Some("  \n "), Some("<p>x</p>")));
+        assert!(!text_outweighs_image(Some(""), None));
+        for html in [
+            "<img src=\"https://example.test/cat.png\">",
+            "<meta charset=\"utf-8\"><IMG SRC=\"cat.png\">",
+            "<!--StartFragment--><img src=\"cat.png\"><!--EndFragment-->",
+            "<style>.a { color: red; }</style><img src=\"cat.png\">",
+        ] {
+            assert!(
+                !text_outweighs_image(Some("https://example.test/cat.png"), Some(html)),
+                "{html}"
+            );
+        }
+        // A lone picture address without HTML text must not turn an image
+        // copy into a link.
+        for address in [
+            "https://example.test/cat.png",
+            "HTTP://example.test/cat.png",
+            "file:///Users/me/Desktop/cat.png",
+            "data:image/png;base64,AAAA",
+            "blob:https://example.test/1234",
+            "  https://example.test/cat.png\n",
+        ] {
+            assert!(!text_outweighs_image(Some(address), None), "{address:?}");
+            assert!(
+                !text_outweighs_image(Some(address), Some("<p> </p>")),
+                "{address:?}"
+            );
+        }
+        // Sentences containing an address, or HTML with its own visible text,
+        // are still copied text.
+        assert!(text_outweighs_image(
+            Some("See https://example.test/cat.png for the original"),
+            None
+        ));
+        assert!(text_outweighs_image(
+            Some("https://example.test/cat.png"),
+            Some("<p>A cat on a mat</p>")
+        ));
+        assert!(text_outweighs_image(
+            Some("https://example.test/cat.png"),
+            Some("<img src=\"cat.png\"><p>A cat on a mat</p>")
+        ));
+    }
+
+    #[test]
+    fn object_placeholders_and_zero_width_characters_are_blank_text() {
+        for blank in [
+            "\u{FFFC}",
+            " \u{FFFC}\u{200B}\n",
+            "\u{200C}\u{200D}\u{FEFF}\u{00AD}",
+            "\u{202E}\u{2060} \t",
+        ] {
+            assert!(
+                !text_outweighs_image(Some(blank), Some("<p>\u{FFFC}</p>")),
+                "{blank:?}"
+            );
+        }
+        assert!(text_outweighs_image(
+            Some("\u{FFFC} caption"),
+            Some("<p>\u{FFFC} caption</p>")
+        ));
     }
 }
