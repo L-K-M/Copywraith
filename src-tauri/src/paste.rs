@@ -147,6 +147,40 @@ pub(crate) fn write_and_paste_image(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MODIFIER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+#[cfg(any(target_os = "macos", test))]
+const MODIFIER_RELEASE_WAIT_STEPS: usize = 20;
+
+/// Poll until no paste modifier is held, up to `max_waits` sleeps. Returns
+/// whether the modifiers were released; callers proceed after the bound so a
+/// stuck key cannot swallow the paste.
+#[cfg(any(target_os = "macos", test))]
+fn wait_for_modifiers_released(
+    mut modifiers_held: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    max_waits: usize,
+) -> bool {
+    for _ in 0..max_waits {
+        if !modifiers_held() {
+            return true;
+        }
+        sleep(MODIFIER_POLL_INTERVAL);
+    }
+    !modifiers_held()
+}
+
+#[cfg(target_os = "macos")]
+fn modifiers_held() -> bool {
+    use tauri_nspanel::objc::{class, msg_send, sel, sel_impl};
+
+    // NSEventModifierFlagShift through NSEventModifierFlagCommand. Caps Lock
+    // and Fn do not interfere with pasting and must not block the wait.
+    const PASTE_MODIFIER_MASK: usize = 0x001E_0000;
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & PASTE_MODIFIER_MASK != 0
+}
+
 /// Simulate a paste keystroke.
 ///
 /// On macOS we use AppleScript/System Events because it is more reliable than
@@ -155,6 +189,17 @@ pub(crate) fn write_and_paste_image(
 fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
     #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
+        // The global shortcut fires on release, but its modifiers can still be
+        // down for a moment. Wait briefly so Cmd+V is not read as about Paste
+        // and Match Style or ignored by the target app.
+        if !wait_for_modifiers_released(
+            modifiers_held,
+            std::thread::sleep,
+            MODIFIER_RELEASE_WAIT_STEPS,
+        ) {
+            log::debug!("Modifiers stayed held; pasting after the bounded wait");
+        }
+
         let accessibility_trusted = is_accessibility_trusted();
 
         // Warn early if Accessibility permission is missing.  We do NOT bail
@@ -410,4 +455,43 @@ fn sanitize_target_app_name(app_name: String) -> Option<String> {
     }
 
     Some(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod modifier_wait_tests {
+    use super::*;
+
+    #[test]
+    fn modifiers_already_up_do_not_sleep() {
+        let mut sleeps = 0;
+        assert!(wait_for_modifiers_released(|| false, |_| sleeps += 1, 20));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn releases_are_observed_within_the_bound() {
+        let states = [true, true, false];
+        let mut index = 0;
+        let mut sleeps = 0;
+        assert!(wait_for_modifiers_released(
+            || {
+                let state = states[index];
+                index += 1;
+                state
+            },
+            |duration| {
+                assert_eq!(duration, MODIFIER_POLL_INTERVAL);
+                sleeps += 1;
+            },
+            20
+        ));
+        assert_eq!(sleeps, 2);
+    }
+
+    #[test]
+    fn stuck_modifiers_do_not_wait_forever() {
+        let mut sleeps = 0;
+        assert!(!wait_for_modifiers_released(|| true, |_| sleeps += 1, 3));
+        assert_eq!(sleeps, 3);
+    }
 }

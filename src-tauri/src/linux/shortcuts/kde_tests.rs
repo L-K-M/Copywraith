@@ -340,7 +340,7 @@ fn held_kf5_press_dispatches_once_until_authenticated_release() {
             );
         }
     };
-    for action in Activation::ALL {
+    for action in [Activation::Toggle, Activation::Starred] {
         for _ in 0..3 {
             mock.signals
                 .send(signal("globalShortcutPressed", action.id()))
@@ -384,6 +384,79 @@ fn held_kf5_press_dispatches_once_until_authenticated_release() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires isolated dbus-run-session"]
+fn plaintext_dispatches_on_release_and_suppresses_repeats() {
+    let mock = Mock::start();
+    let mut session = Session::connect().unwrap();
+    session.poll().unwrap();
+    let signal = |member, action| {
+        dbus::Message::new_signal("/component/copywraith", COMPONENT_INTERFACE, member)
+            .unwrap()
+            .append3(COMPONENT, action, -9_i64)
+    };
+    // Toggle is the delivery marker, mirroring the held-key test.
+    let marker = Activation::Toggle;
+    let through_marker = |session: &mut Session| {
+        mock.signals.send(signal(RELEASED, marker.id())).unwrap();
+        mock.signals.send(signal(PRESSED, marker.id())).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut received = Vec::new();
+        loop {
+            received.extend(session.poll().unwrap());
+            if received.contains(&marker) {
+                mock.signals.send(signal(RELEASED, marker.id())).unwrap();
+                received.retain(|activation| *activation != marker);
+                return received;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "authenticated marker did not arrive"
+            );
+        }
+    };
+
+    for _ in 0..3 {
+        mock.signals
+            .send(signal(PRESSED, Activation::Plaintext.id()))
+            .unwrap();
+    }
+    assert!(
+        through_marker(&mut session).is_empty(),
+        "plaintext paste must wait for key release"
+    );
+
+    mock.signals
+        .send(signal(RELEASED, Activation::Plaintext.id()))
+        .unwrap();
+    assert_eq!(
+        through_marker(&mut session),
+        [Activation::Plaintext],
+        "release dispatches plaintext paste once"
+    );
+
+    mock.signals
+        .send(signal(RELEASED, Activation::Plaintext.id()))
+        .unwrap();
+    assert!(
+        through_marker(&mut session).is_empty(),
+        "release without a press must not dispatch"
+    );
+
+    mock.signals
+        .send(signal(PRESSED, Activation::Plaintext.id()))
+        .unwrap();
+    assert!(through_marker(&mut session).is_empty());
+    mock.signals
+        .send(signal(RELEASED, Activation::Plaintext.id()))
+        .unwrap();
+    assert_eq!(
+        through_marker(&mut session),
+        [Activation::Plaintext],
+        "a new press and release dispatches again"
+    );
 }
 
 #[test]
