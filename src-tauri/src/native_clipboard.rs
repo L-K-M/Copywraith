@@ -542,7 +542,7 @@ fn history_opt_out_denies(value: &[u8]) -> bool {
 fn cloud_upload_denied(context: &ClipboardContext) -> bool {
     context.has(ContentFormat::Other(CLOUD_UPLOAD_OPT_OUT.to_string()))
         && context
-            .get_buffer(ContentFormat::Other(CLOUD_UPLOAD_OPT_OUT.to_string()))
+            .get_buffer(CLOUD_UPLOAD_OPT_OUT)
             .is_ok_and(|value| cloud_upload_opt_out_denies(&value))
 }
 
