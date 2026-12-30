@@ -241,6 +241,11 @@ async fn auth_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UnlockRequest>,
 ) -> Result<StatusCode, AppError> {
+    // Refuse oversized bodies before hashing a password; an Authorization
+    // header cannot carry anything near this size anyway.
+    if req.password.len() > MAX_UNLOCK_PASSWORD_BYTES {
+        return Err(AppError::BadRequest("Password is too long".to_string()));
+    }
     // finish_derived_verify rejects a derivation started before a concurrent
     // password change, so unlock does not need the password-change lock and
     // wrong passwords cannot queue in front of a password change.
@@ -770,6 +775,7 @@ const MAX_TEXT_FIELD_BYTES: usize = 10 * 1024 * 1024;
 
 const MIN_PASSWORD_BYTES: usize = 8;
 const MAX_PASSWORD_BYTES: usize = 1024;
+const MAX_UNLOCK_PASSWORD_BYTES: usize = 8 * 1024;
 
 /// Validate a new password before spending Argon2id memory on it.
 fn validate_password(password: &str, label: &str) -> Result<(), AppError> {
@@ -866,8 +872,12 @@ async fn check_password(state: &Arc<AppState>, password: &str) -> Result<AuthOut
         crypto::VerifyPlan::Derive { config, generation } => {
             let config_for_task = config.clone();
             let password_owned = password.to_string();
-            let derived = tokio::task::spawn_blocking(move || {
-                crypto::verify_password(&config_for_task, &password_owned)
+            let (derived, permit) = tokio::task::spawn_blocking(move || {
+                // Keep the permit inside the blocking task so cancelling the
+                // request future cannot free a slot while Argon2id is still
+                // running in the worker.
+                let derived = crypto::verify_password(&config_for_task, &password_owned);
+                (derived, permit)
             })
             .await
             .map_err(|e| {
@@ -997,6 +1007,31 @@ mod tests {
                 Mutex::new(CryptoState::load(dir.path()).unwrap()),
             ));
             (dir, super::super::router().with_state(state))
+        }
+
+        async fn send_json(
+            app: &axum::Router,
+            path: &str,
+            bearer: Option<&str>,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+            if let Some(password) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {password}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            )
         }
 
         async fn post(
@@ -1381,14 +1416,78 @@ mod tests {
             for task in tasks {
                 assert_eq!(task.await.unwrap(), StatusCode::OK);
             }
-            let derivations = crate::crypto::VERIFY_PASSWORD_TRACE
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|password| password.as_str() == unique_password)
-                .count();
+            let derivations = crate::crypto::verify_password_stats(unique_password).calls;
             assert_eq!(derivations, 1, "only one derivation should fill the cache");
             drop(permit_two);
+        }
+
+        #[tokio::test]
+        async fn cancelled_password_checks_keep_their_permits_until_the_derivation_finishes() {
+            let (_dir, app, _state) = app_with_state();
+            let current = "correct horse";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+            let wrong = "wrong concurrent password 9191";
+            for _ in 0..10 {
+                let request = app.clone().oneshot(
+                    Request::post("/auth/unlock")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "password": wrong }).to_string(),
+                        ))
+                        .unwrap(),
+                );
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(1), request).await;
+                tokio::task::yield_now().await;
+            }
+            let stats = crate::crypto::verify_password_stats(wrong);
+            assert!(stats.calls >= 1, "no derivation started");
+            assert!(
+                stats.max_active <= 2,
+                "at most two derivations may run at once, saw {}",
+                stats.max_active
+            );
+            // Let the bounded derivations finish before the test ends.
+            for _ in 0..500 {
+                if crate::crypto::verify_password_stats(wrong).active == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(crate::crypto::verify_password_stats(wrong).active, 0);
+        }
+
+        #[tokio::test]
+        async fn unlock_refuses_an_oversized_password_before_hashing() {
+            let (_dir, app, _state) = app_with_state();
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": "correct horse" }),
+                )
+                .await,
+                StatusCode::OK
+            );
+            let huge = "a".repeat(super::super::MAX_UNLOCK_PASSWORD_BYTES + 1);
+            let (status, _) = send_json(
+                &app,
+                "/auth/unlock",
+                None,
+                serde_json::json!({ "password": huge }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(crate::crypto::verify_password_stats(&huge).calls, 0);
         }
 
         #[tokio::test]

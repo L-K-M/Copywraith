@@ -260,8 +260,59 @@ fn build_auth_config(
 }
 
 #[cfg(test)]
-pub(crate) static VERIFY_PASSWORD_TRACE: std::sync::Mutex<Vec<String>> =
+#[derive(Default)]
+pub(crate) struct VerifyPasswordStats {
+    pub calls: usize,
+    pub active: usize,
+    pub max_active: usize,
+}
+
+#[cfg(test)]
+pub(crate) static VERIFY_PASSWORD_TRACE: std::sync::Mutex<Vec<(String, VerifyPasswordStats)>> =
     std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct VerifyPasswordGuard(String);
+
+#[cfg(test)]
+impl Drop for VerifyPasswordGuard {
+    fn drop(&mut self) {
+        let mut trace = VERIFY_PASSWORD_TRACE.lock().unwrap();
+        if let Some((_, stats)) = trace.iter_mut().find(|(name, _)| name == &self.0) {
+            stats.active = stats.active.saturating_sub(1);
+        }
+    }
+}
+
+#[cfg(test)]
+fn trace_verify_start(password: &str) -> VerifyPasswordGuard {
+    let mut trace = VERIFY_PASSWORD_TRACE.lock().unwrap();
+    let stats = match trace.iter_mut().find(|(name, _)| name == password) {
+        Some((_, stats)) => stats,
+        None => {
+            trace.push((password.to_string(), VerifyPasswordStats::default()));
+            &mut trace.last_mut().unwrap().1
+        }
+    };
+    stats.calls += 1;
+    stats.active += 1;
+    stats.max_active = stats.max_active.max(stats.active);
+    VerifyPasswordGuard(password.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn verify_password_stats(password: &str) -> VerifyPasswordStats {
+    let trace = VERIFY_PASSWORD_TRACE.lock().unwrap();
+    trace
+        .iter()
+        .find(|(name, _)| name == password)
+        .map(|(_, stats)| VerifyPasswordStats {
+            calls: stats.calls,
+            active: stats.active,
+            max_active: stats.max_active,
+        })
+        .unwrap_or_default()
+}
 
 /// Run the full password derivation and return the DEK on success, or `None`
 /// when the password does not match. Intended to run on a blocking worker.
@@ -270,10 +321,7 @@ pub fn verify_password(
     password: &str,
 ) -> anyhow::Result<Option<[u8; DEK_LEN]>> {
     #[cfg(test)]
-    VERIFY_PASSWORD_TRACE
-        .lock()
-        .unwrap()
-        .push(password.to_string());
+    let _verify_guard = trace_verify_start(password);
     let salt = base64_decode(&config.argon2_salt)?;
     let stored_auth_key = base64_decode(&config.auth_key)?;
     let master_key = derive_master_key(password, &salt)?;
