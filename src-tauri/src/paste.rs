@@ -17,7 +17,17 @@ pub fn remember_frontmost_app(app: &tauri::AppHandle) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn remember_frontmost_app(app: &tauri::AppHandle) {
+    if let Some(window) = windows_foreign_foreground_window() {
+        let state = app.state::<crate::AppState>();
+        state
+            .last_foreground_window
+            .store(window, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn remember_frontmost_app(_app: &tauri::AppHandle) {}
 
 #[cfg(target_os = "macos")]
@@ -72,9 +82,24 @@ pub fn restore_previous_focus(app: &tauri::AppHandle) {
         });
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
         let _ = target_app;
+        let window = {
+            let state = app.state::<crate::AppState>();
+            state
+                .last_foreground_window
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        if window != 0 {
+            focus_window(window);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target_app;
+        let _ = app;
     }
 }
 
@@ -229,12 +254,92 @@ fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
         crate::linux::simulate_paste(app, target_app);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target_app;
+        let window = {
+            let state = app.state::<crate::AppState>();
+            state
+                .last_foreground_window
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        std::thread::spawn(move || {
+            // Let the popup finish hiding before restoring the previous app
+            // and sending Ctrl+V there.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            if window != 0 && focus_window(window) {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            send_paste_keys();
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = target_app;
         let _ = app;
         log::warn!("Simulated paste is not implemented on this platform");
     }
+}
+
+/// Key events for Ctrl+V, as `(virtual_key, keybd_event flags)`.
+#[cfg(any(target_os = "windows", test))]
+fn windows_paste_key_events() -> [(u8, u32); 4] {
+    const VK_CONTROL: u8 = 0x11;
+    const VK_V: u8 = 0x56;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    [
+        (VK_CONTROL, 0),
+        (VK_V, 0),
+        (VK_V, KEYEVENTF_KEYUP),
+        (VK_CONTROL, KEYEVENTF_KEYUP),
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn windows_foreign_foreground_window() -> Option<isize> {
+    let window = foreground_window();
+    if window.is_null() {
+        return None;
+    }
+    let mut process_id = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut process_id);
+    }
+    if process_id == 0 || process_id == std::process::id() {
+        None
+    } else {
+        Some(window as isize)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn foreground_window() -> *mut std::ffi::c_void {
+    unsafe { GetForegroundWindow() }
+}
+
+#[cfg(target_os = "windows")]
+fn focus_window(window: isize) -> bool {
+    unsafe { SetForegroundWindow(window as *mut std::ffi::c_void) != 0 }
+}
+
+#[cfg(target_os = "windows")]
+fn send_paste_keys() {
+    for (virtual_key, flags) in windows_paste_key_events() {
+        unsafe {
+            keybd_event(virtual_key, 0, flags, 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    fn SetForegroundWindow(window: *mut std::ffi::c_void) -> i32;
+    fn GetWindowThreadProcessId(window: *mut std::ffi::c_void, process_id: *mut u32) -> u32;
+    fn keybd_event(virtual_key: u8, scan_code: u8, flags: u32, extra_info: usize);
 }
 
 #[cfg(target_os = "macos")]
@@ -410,4 +515,17 @@ fn sanitize_target_app_name(app_name: String) -> Option<String> {
     }
 
     Some(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod windows_paste_tests {
+    use super::windows_paste_key_events;
+
+    #[test]
+    fn ctrl_v_is_pressed_and_released_in_order() {
+        assert_eq!(
+            windows_paste_key_events(),
+            [(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)]
+        );
+    }
 }

@@ -23,6 +23,10 @@ pub struct AppState {
     pub capture_pause: std::sync::Mutex<models::CapturePause>,
     #[cfg(desktop)]
     pub last_focused_app: std::sync::Mutex<Option<String>>,
+    /// HWND of the window that was foreground before the popup opened, used
+    /// to restore focus and paste there on Windows.
+    #[cfg(target_os = "windows")]
+    pub last_foreground_window: std::sync::atomic::AtomicIsize,
     #[cfg(desktop)]
     pub popup_open: std::sync::atomic::AtomicBool,
     #[cfg(desktop)]
@@ -97,6 +101,8 @@ pub fn run() {
                 capture_pause: std::sync::Mutex::new(models::CapturePause::default()),
                 #[cfg(desktop)]
                 last_focused_app: std::sync::Mutex::new(None),
+                #[cfg(target_os = "windows")]
+                last_foreground_window: std::sync::atomic::AtomicIsize::new(0),
                 #[cfg(desktop)]
                 popup_open: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(desktop)]
@@ -403,6 +409,8 @@ fn toggle_popup_impl(app: &tauri::AppHandle, starred_only: bool) -> Result<(), S
         }
 
         log::debug!("Toggle requested open for popup");
+        #[cfg(target_os = "windows")]
+        paste::remember_frontmost_app(app);
         position_popup_near_cursor(&popup);
         #[cfg(target_os = "macos")]
         ensure_popup_panel_for_fullscreen_spaces(app, &popup);
