@@ -814,39 +814,20 @@ pub async fn sync_now(
         ),
     );
 
-    let pull_result = tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        sync_client.pull_new_entries(&storage),
-    )
-    .await;
-
-    match pull_result {
-        Err(_) => {
-            let status = configured_endpoint
-                .as_ref()
-                .map(|endpoint| {
-                    sync::SyncEndpointStatus::unreachable_endpoint(
-                        endpoint,
-                        "Timed out while pulling remote entries.",
-                    )
-                })
-                .unwrap_or_else(|| {
-                    sync::checking_status(&storage, "No configured server endpoint.")
-                });
-            let _ = app.emit("sync-endpoint-status", &status);
-            Ok(sync::PullSyncResult {
-                pulled: 0,
-                endpoint_status: status,
-            })
-        }
-        Ok(Ok(result)) => {
+    // No fixed outer deadline here: each request already has a deadline sized
+    // to what it transfers and a stall timeout, and a long pull keeps its
+    // progress page by page. Cancelling it at a fixed time made a large
+    // history impossible to finish. Waiting for a pull already running in the
+    // background loop also no longer turns into a timeout.
+    match sync_client.pull_new_entries_retrying_all(&storage).await {
+        Ok(result) => {
             let _ = app.emit("sync-endpoint-status", &result.endpoint_status);
             if result.pulled > 0 {
                 let _ = app.emit("clipboard-updated", ());
             }
             Ok(result)
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             let fallback_status = configured_endpoint
                 .as_ref()
                 .map(|endpoint| {

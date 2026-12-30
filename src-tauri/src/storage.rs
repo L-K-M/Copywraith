@@ -34,6 +34,39 @@ pub struct RemoteEntryIdentity<'a> {
     pub updated_at: chrono::DateTime<Utc>,
 }
 
+/// Progress through a descending walk of the server's history.
+///
+/// A walk can take several requests and is cancelled when the app exits or a
+/// manual sync stops waiting. Saving the newest key of the walk (`top`) next to
+/// the boundary of the last finished page (`before`) lets the next attempt
+/// continue where this one stopped instead of starting over. `top` becomes the
+/// pull watermark once the walk reaches the watermark or the end of history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPull {
+    pub top_updated_at: String,
+    pub top_id: String,
+    pub before_updated_at: String,
+    pub before_id: String,
+}
+
+/// A clip whose remote content the server answered for but could not deliver
+/// usefully (a blob that keeps failing, a hash mismatch, and so on).
+///
+/// The pull walk treats such an entry as handled and moves on; this record
+/// retries the clip itself later without re-walking the pages around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSyncEntry {
+    pub entry_id: String,
+    pub attempts: u32,
+    pub next_attempt_at: String,
+    pub first_failed_at: String,
+    pub entry_json: String,
+    pub last_error: String,
+}
+
+/// How many remembered failed clips are kept; the oldest are dropped first.
+pub const MAX_FAILED_SYNC_ENTRIES: usize = 500;
+
 /// Parse a SQLite row (with the standard entry SELECT columns) into a ClipboardEntry.
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
     let content_type = row
@@ -229,6 +262,16 @@ impl LocalStorage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sync_failed_entries (
+                entry_id TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                next_attempt_at TEXT NOT NULL,
+                first_failed_at TEXT NOT NULL,
+                entry_json TEXT NOT NULL,
+                last_error TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_failed_next ON sync_failed_entries(next_attempt_at);
             ",
         )?;
 
@@ -869,12 +912,156 @@ impl LocalStorage {
         Ok(())
     }
 
+    /// Progress of a pull walk that has not reached its end yet.
+    pub fn get_pending_pull(&self) -> Option<PendingPull> {
+        let db = self.db.lock().unwrap();
+        let value = |key: &str| -> Option<String> {
+            db.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|value| !value.is_empty())
+        };
+        Some(PendingPull {
+            top_updated_at: value("sync_pending_top_updated_at")?,
+            top_id: value("sync_pending_top_id")?,
+            before_updated_at: value("sync_pending_before_updated_at")?,
+            before_id: value("sync_pending_before_id")?,
+        })
+    }
+
+    pub fn save_pending_pull(&self, pending: &PendingPull) -> anyhow::Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        for (key, value) in [
+            ("sync_pending_top_updated_at", &pending.top_updated_at),
+            ("sync_pending_top_id", &pending.top_id),
+            ("sync_pending_before_updated_at", &pending.before_updated_at),
+            ("sync_pending_before_id", &pending.before_id),
+        ] {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_pending_pull(&self) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM settings WHERE key IN ('sync_pending_top_updated_at', 'sync_pending_top_id', 'sync_pending_before_updated_at', 'sync_pending_before_id')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed remote clip, incrementing its attempt count and calling
+    /// `next_attempt_at` with the new count for the next retry time. Returns
+    /// the new attempt count. When the table is full, adding a new entry is an
+    /// error so the caller can stop before advancing past the page.
+    pub fn record_failed_sync_entry(
+        &self,
+        entry_id: &str,
+        entry_json: &str,
+        error: &str,
+        now: chrono::DateTime<Utc>,
+        next_attempt_at: impl FnOnce(u32) -> chrono::DateTime<Utc>,
+    ) -> anyhow::Result<u32> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let existing: Option<(u32, String)> = tx
+            .query_row(
+                "SELECT attempts, first_failed_at FROM sync_failed_entries WHERE entry_id = ?1",
+                params![entry_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (attempts, first_failed_at) = match existing {
+            Some((attempts, first_failed_at)) => (attempts.saturating_add(1), first_failed_at),
+            None => {
+                let count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM sync_failed_entries", [], |row| {
+                        row.get(0)
+                    })?;
+                if count as usize >= MAX_FAILED_SYNC_ENTRIES {
+                    anyhow::bail!(
+                        "failed sync entry list is full ({} entries)",
+                        MAX_FAILED_SYNC_ENTRIES
+                    );
+                }
+                (1, now.to_rfc3339())
+            }
+        };
+        let next = next_attempt_at(attempts).to_rfc3339();
+        tx.execute(
+            "INSERT INTO sync_failed_entries
+                (entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(entry_id) DO UPDATE SET
+                attempts = excluded.attempts,
+                next_attempt_at = excluded.next_attempt_at,
+                entry_json = excluded.entry_json,
+                last_error = excluded.last_error",
+            params![entry_id, attempts, next, first_failed_at, entry_json, error],
+        )?;
+        tx.commit()?;
+        Ok(attempts)
+    }
+
+    /// Failed clips whose retry is due (or every remembered clip when
+    /// `due_by` is `None`, as Sync Now requests), oldest retry first.
+    pub fn list_failed_sync_entries(
+        &self,
+        due_by: Option<chrono::DateTime<Utc>>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<FailedSyncEntry>> {
+        let db = self.db.lock().unwrap();
+        let limit = limit.min(MAX_FAILED_SYNC_ENTRIES) as i64;
+        let due = due_by.map(|due| due.to_rfc3339());
+        let mut stmt = db.prepare(
+            "SELECT entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error
+             FROM sync_failed_entries
+             WHERE ?1 IS NULL OR next_attempt_at <= ?1
+             ORDER BY next_attempt_at ASC, entry_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![due, limit], |row| {
+            Ok(FailedSyncEntry {
+                entry_id: row.get(0)?,
+                attempts: row.get(1)?,
+                next_attempt_at: row.get(2)?,
+                first_failed_at: row.get(3)?,
+                entry_json: row.get(4)?,
+                last_error: row.get(5)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    pub fn remove_failed_sync_entry(&self, entry_id: &str) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM sync_failed_entries WHERE entry_id = ?1",
+            params![entry_id],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_sync_watermark(&self) -> anyhow::Result<()> {
         let db = self.db.lock().unwrap();
         db.execute(
-            "DELETE FROM settings WHERE key IN ('sync_watermark_updated_at', 'sync_watermark_id', 'sync_last_seen_server_id')",
+            "DELETE FROM settings WHERE key IN ('sync_watermark_updated_at', 'sync_watermark_id', 'sync_last_seen_server_id', 'sync_pending_top_updated_at', 'sync_pending_top_id', 'sync_pending_before_updated_at', 'sync_pending_before_id')",
             [],
         )?;
+        db.execute("DELETE FROM sync_failed_entries", [])?;
         Ok(())
     }
 }
@@ -1324,5 +1511,144 @@ mod tests {
             Some(&bytes[..])
         );
         assert!(dir.path().join("blobs").join(&hash).exists());
+    }
+
+    #[test]
+    fn pending_pull_progress_survives_reopening_and_clears_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingPull {
+            top_updated_at: "2026-09-05T11:01:39.148659308+00:00".to_string(),
+            top_id: "01M1RKPBQ7JNSQ9DWFTYZT8QYZ".to_string(),
+            before_updated_at: "2026-09-04T09:00:00+00:00".to_string(),
+            before_id: "01M1RKPBQ7JNSQ9DWFTYZT8QYY".to_string(),
+        };
+        {
+            let storage = LocalStorage::new(dir.path()).unwrap();
+            assert_eq!(storage.get_pending_pull(), None);
+            storage.save_pending_pull(&pending).unwrap();
+        }
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        assert_eq!(storage.get_pending_pull(), Some(pending.clone()));
+        storage
+            .save_sync_watermark("2026-09-05T11:01:39.148659308+00:00", &pending.top_id)
+            .unwrap();
+
+        storage.clear_pending_pull().unwrap();
+        assert_eq!(storage.get_pending_pull(), None);
+        assert!(
+            storage.get_sync_watermark().is_some(),
+            "the watermark stays"
+        );
+
+        storage.save_pending_pull(&pending).unwrap();
+        storage.clear_sync_watermark().unwrap();
+        assert_eq!(storage.get_pending_pull(), None);
+        assert_eq!(storage.get_sync_watermark(), None);
+    }
+
+    #[test]
+    fn failed_sync_entries_record_attempts_and_retry_times() {
+        let (_dir, storage) = temp_storage();
+        let now = ts("2026-09-05T12:00:00Z");
+        let first = now + chrono::Duration::minutes(1);
+        let entry_json = r#"{"id":"01M1RKPBQ7JNSQ9DWFTYZT8QYZ"}"#;
+        let attempts = storage
+            .record_failed_sync_entry(
+                "01M1RKPBQ7JNSQ9DWFTYZT8QYZ",
+                entry_json,
+                "HTTP 500",
+                now,
+                |attempts| {
+                    assert_eq!(attempts, 1);
+                    first
+                },
+            )
+            .unwrap();
+        assert_eq!(attempts, 1);
+
+        let due_before = storage
+            .list_failed_sync_entries(Some(now + chrono::Duration::seconds(30)), 10)
+            .unwrap();
+        assert!(due_before.is_empty());
+        let due_at = storage.list_failed_sync_entries(Some(first), 10).unwrap();
+        assert_eq!(due_at.len(), 1);
+        assert_eq!(due_at[0].attempts, 1);
+        assert_eq!(due_at[0].last_error, "HTTP 500");
+        assert_eq!(due_at[0].entry_json, entry_json);
+        assert_eq!(due_at[0].first_failed_at, now.to_rfc3339());
+
+        let second = now + chrono::Duration::minutes(6);
+        let attempts = storage
+            .record_failed_sync_entry(
+                "01M1RKPBQ7JNSQ9DWFTYZT8QYZ",
+                entry_json,
+                "HTTP 500 again",
+                now,
+                |attempts| {
+                    assert_eq!(attempts, 2);
+                    second
+                },
+            )
+            .unwrap();
+        assert_eq!(attempts, 2);
+        let all = storage.list_failed_sync_entries(None, 10).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].attempts, 2);
+        assert_eq!(all[0].last_error, "HTTP 500 again");
+        assert_eq!(all[0].next_attempt_at, second.to_rfc3339());
+        assert_eq!(all[0].first_failed_at, now.to_rfc3339());
+
+        storage
+            .remove_failed_sync_entry("01M1RKPBQ7JNSQ9DWFTYZT8QYZ")
+            .unwrap();
+        assert!(storage
+            .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn failed_sync_entry_list_rejects_new_entries_when_full_but_updates_existing() {
+        let (_dir, storage) = temp_storage();
+        let now = ts("2026-09-05T12:00:00Z");
+        {
+            let mut db = storage.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            for index in 0..MAX_FAILED_SYNC_ENTRIES {
+                let id = format!("01JQZ0R00000000000000{index:05}");
+                tx.execute(
+                    "INSERT INTO sync_failed_entries
+                        (entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error)
+                     VALUES (?1, 1, ?2, ?2, '{}', 'old')",
+                    params![id, now.to_rfc3339()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let new_id = "01JQZ0R0000000000000099999";
+        let error = storage
+            .record_failed_sync_entry(new_id, "{}", "HTTP 500", now, |attempts| {
+                now + chrono::Duration::seconds(attempts as i64)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        assert_eq!(
+            storage.list_failed_sync_entries(None, 1000).unwrap().len(),
+            500
+        );
+
+        let existing_id = "01JQZ0R0000000000000000000";
+        let attempts = storage
+            .record_failed_sync_entry(existing_id, "{}", "HTTP 500", now, |attempts| {
+                now + chrono::Duration::seconds(attempts as i64)
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        storage.clear_sync_watermark().unwrap();
+        assert!(storage
+            .list_failed_sync_entries(None, 1000)
+            .unwrap()
+            .is_empty());
     }
 }
