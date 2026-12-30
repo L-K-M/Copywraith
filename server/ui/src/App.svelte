@@ -894,8 +894,8 @@
 
 	.auth-description {
 		margin: 0 0 18px;
-		font-size: 16px;
-		color: #444;
+		font-size: 18px;
+		color: #333;
 		line-height: 1.4;
 	}
 
@@ -905,7 +905,7 @@
 
 	.auth-label {
 		display: block;
-		font-size: 16px;
+		font-size: 18px;
 		line-height: 1.3;
 		margin-bottom: 4px;
 	}
@@ -929,9 +929,9 @@
 
 	.auth-hint {
 		margin: 4px 0 0;
-		font-size: 13px;
+		font-size: 16px;
 		line-height: 1.35;
-		color: #444;
+		color: #333;
 	}
 
 	.auth-banner {
@@ -1033,10 +1033,10 @@
 	}
 
 	.password-intro {
-		margin: 0 0 8px;
-		font-size: 14px;
+		margin: 0 0 12px;
+		font-size: 18px;
 		line-height: 1.4;
-		color: #333;
+		color: #222;
 	}
 
 	.dialog-error {
@@ -1044,7 +1044,7 @@
 		padding: 8px;
 		background: #000;
 		color: #fff;
-		font-size: 14px;
+		font-size: 16px;
 		line-height: 1.35;
 		overflow-wrap: anywhere;
 	}
