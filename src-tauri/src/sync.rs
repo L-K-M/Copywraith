@@ -33,6 +33,15 @@ impl SyncState {
     }
 }
 
+/// What a push-batch request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushBatchOutcome {
+    /// This call ran the push batch (entries may have been empty or failed).
+    Ran,
+    /// Another push batch was already running, so this call did nothing.
+    AlreadyRunning,
+}
+
 /// Why a server that did answer refused or failed a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rejection {
@@ -384,6 +393,9 @@ pub struct SyncClient {
     /// refresh can all start one; running them side by side only walks the same
     /// pages twice.
     pull_lock: tokio::sync::Mutex<()>,
+    /// Keeps one push batch running at a time. A second request returns at once
+    /// so the loop can keep pulling while a slow upload is in flight.
+    push_lock: tokio::sync::Mutex<()>,
     last_responding_endpoint: Mutex<Option<EndpointHeartbeat>>,
 }
 
@@ -426,6 +438,7 @@ impl SyncClient {
                 pending,
             }),
             pull_lock: tokio::sync::Mutex::new(()),
+            push_lock: tokio::sync::Mutex::new(()),
             last_responding_endpoint: Mutex::new(None),
         }
     }
@@ -478,17 +491,22 @@ impl SyncClient {
         Some(SyncEndpointStatus::online(&heartbeat.endpoint))
     }
 
-    pub async fn sync_unsynced_entries(&self, storage: &LocalStorage) {
+    pub async fn sync_unsynced_entries(&self, storage: &LocalStorage) -> PushBatchOutcome {
+        let Ok(_push_guard) = self.push_lock.try_lock() else {
+            log::debug!("A push batch is already running; skipping this request");
+            return PushBatchOutcome::AlreadyRunning;
+        };
+
         let entries = match storage.get_unsynced_entries() {
             Ok(entries) => entries,
             Err(e) => {
                 log::error!("Failed to read unsynced entries: {}", e);
-                return;
+                return PushBatchOutcome::Ran;
             }
         };
 
         if entries.is_empty() {
-            return;
+            return PushBatchOutcome::Ran;
         }
 
         // Resolve the endpoint configuration once for the whole batch. Reading
@@ -497,7 +515,7 @@ impl SyncClient {
         let settings = storage.get_settings();
         let server_urls = configured_server_urls(&settings);
         if server_urls.is_empty() {
-            return; // No server configured, skip sync
+            return PushBatchOutcome::Ran; // No server configured, skip sync
         }
 
         for entry in entries {
@@ -507,17 +525,18 @@ impl SyncClient {
             {
                 PushOutcome::Rejected(rejection) if rejection.is_credential_problem() => {
                     log::warn!("Server rejected the sync credentials; pausing this push batch");
-                    return;
+                    return PushBatchOutcome::Ran;
                 }
                 PushOutcome::Unreachable => {
                     // Every remaining entry would wait out the same connect
                     // timeout on every endpoint before failing too.
                     log::debug!("No sync server reachable; pausing this push batch");
-                    return;
+                    return PushBatchOutcome::Ran;
                 }
                 PushOutcome::Synced | PushOutcome::Rejected(_) | PushOutcome::Failed => {}
             }
         }
+        PushBatchOutcome::Ran
     }
 
     pub async fn sync_entry(&self, entry: &ClipboardEntry, storage: &LocalStorage) {
@@ -2128,6 +2147,51 @@ mod tests {
 
         assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
         assert_eq!(fallback_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_push_request_returns_while_a_slow_upload_is_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let _ = arrived_tx.send(());
+            let _ = release_rx.await;
+            let response = json_response("200 OK", "{}");
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let (_dir, storage) = storage_with_servers(&url, "");
+        queue_text(&storage, "slow upload");
+        let client = SyncClient::new(&storage);
+
+        let first = client.sync_unsynced_entries(&storage);
+        let control = async {
+            tokio::time::timeout(Duration::from_secs(5), arrived_rx)
+                .await
+                .expect("the first push sends its request")
+                .unwrap();
+            let started = Instant::now();
+            let outcome = client.sync_unsynced_entries(&storage).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "a second push request must not wait for the first"
+            );
+            release_tx.send(()).unwrap();
+            outcome
+        };
+        let (first_outcome, second_outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(first, control)
+        })
+        .await
+        .expect("the slow push finishes after release");
+        assert_eq!(first_outcome, PushBatchOutcome::Ran);
+        assert_eq!(second_outcome, PushBatchOutcome::AlreadyRunning);
+        server.await.unwrap();
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
     }
 

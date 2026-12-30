@@ -779,48 +779,45 @@ pub async fn sync_now(
         "sync-endpoint-status",
         sync::checking_status_for_configured_endpoint(
             configured_endpoint.as_ref(),
-            "Pushing local unsynced entries to the server.",
+            "Pushing local unsynced entries and pulling remote ones.",
         ),
     );
 
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        sync_client.sync_unsynced_entries(&storage),
-    )
-    .await
-    .is_err()
-    {
-        let status = configured_endpoint
-            .as_ref()
-            .map(|endpoint| {
-                sync::SyncEndpointStatus::unreachable_endpoint(
-                    endpoint,
-                    "Timed out while pushing local unsynced entries.",
-                )
-            })
-            .unwrap_or_else(|| sync::checking_status(&storage, "No configured server endpoint."));
-        let _ = app.emit("sync-endpoint-status", &status);
-        return Ok(sync::PullSyncResult {
-            pulled: 0,
-            endpoint_status: status,
-        });
-    }
-
-    let _ = app.emit(
-        "sync-endpoint-status",
-        sync::checking_status_for_configured_endpoint(
-            configured_endpoint.as_ref(),
-            "Pulling remote entries from the server.",
-        ),
-    );
-
-    // No fixed outer deadline here: each request already has a deadline sized
-    // to what it transfers and a stall timeout, and a long pull keeps its
+    // Push and pull run side by side: a slow upload must not stop remote
+    // entries from being pulled in the same manual sync.
+    let push_future = async {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            sync_client.sync_unsynced_entries(&storage),
+        )
+        .await
+        {
+            Err(_) => Some("Local entries were still uploading when the push timed out."),
+            Ok(sync::PushBatchOutcome::AlreadyRunning) => {
+                Some("Local entries are still uploading in the background.")
+            }
+            Ok(sync::PushBatchOutcome::Ran) => None,
+        }
+    };
+    // No fixed outer deadline for the pull: each request already has a deadline
+    // sized to what it transfers and a stall timeout, and a long pull keeps its
     // progress page by page. Cancelling it at a fixed time made a large
     // history impossible to finish. Waiting for a pull already running in the
     // background loop also no longer turns into a timeout.
-    match sync_client.pull_new_entries_retrying_all(&storage).await {
-        Ok(result) => {
+    let (push_note, pull_result) = tokio::join!(
+        push_future,
+        sync_client.pull_new_entries_retrying_all(&storage)
+    );
+
+    match pull_result {
+        Ok(mut result) => {
+            if let Some(note) = push_note {
+                result.endpoint_status.message =
+                    Some(match result.endpoint_status.message.take() {
+                        Some(existing) => format!("{existing} {note}"),
+                        None => note.to_string(),
+                    });
+            }
             let _ = app.emit("sync-endpoint-status", &result.endpoint_status);
             if result.pulled > 0 {
                 let _ = app.emit("clipboard-updated", ());
