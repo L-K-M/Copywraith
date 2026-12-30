@@ -786,22 +786,28 @@ pub async fn sync_now(
     // Push and pull run side by side with their own deadlines: a slow upload
     // must not stop remote entries from being pulled in the same manual sync.
     let push_future = async {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             std::time::Duration::from_secs(35),
             sync_client.sync_unsynced_entries(&storage),
         )
         .await
-        .is_err()
+        {
+            Err(_) => Some("Local entries were still uploading when the push timed out."),
+            Ok(sync::PushBatchOutcome::AlreadyRunning) => {
+                Some("Local entries are still uploading in the background.")
+            }
+            Ok(sync::PushBatchOutcome::Ran) => None,
+        }
     };
     let pull_future = tokio::time::timeout(
         std::time::Duration::from_secs(35),
         sync_client.pull_new_entries(&storage),
     );
-    let (push_timed_out, pull_result) = tokio::join!(push_future, pull_future);
+    let (push_note, pull_result) = tokio::join!(push_future, pull_future);
 
     match pull_result {
         Err(_) => {
-            let message = if push_timed_out {
+            let message = if push_note.is_some() {
                 "Timed out while pulling remote entries and pushing local ones."
             } else {
                 "Timed out while pulling remote entries."
@@ -819,13 +825,11 @@ pub async fn sync_now(
             })
         }
         Ok(Ok(mut result)) => {
-            if push_timed_out {
-                const PUSH_TIMEOUT: &str =
-                    "Local entries were still uploading when the push timed out.";
+            if let Some(note) = push_note {
                 result.endpoint_status.message =
                     Some(match result.endpoint_status.message.take() {
-                        Some(existing) => format!("{existing} {PUSH_TIMEOUT}"),
-                        None => PUSH_TIMEOUT.to_string(),
+                        Some(existing) => format!("{existing} {note}"),
+                        None => note.to_string(),
                     });
             }
             let _ = app.emit("sync-endpoint-status", &result.endpoint_status);

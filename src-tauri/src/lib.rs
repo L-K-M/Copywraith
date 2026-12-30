@@ -878,7 +878,7 @@ fn start_sync_loop(
             let push_client = sync_client.clone();
             let push_storage = storage.clone();
             drop(tauri::async_runtime::spawn(async move {
-                push_client.sync_unsynced_entries(&push_storage).await;
+                let _ = push_client.sync_unsynced_entries(&push_storage).await;
             }));
 
             // Pull entries created on other devices while the push runs.

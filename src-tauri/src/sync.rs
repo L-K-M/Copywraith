@@ -31,6 +31,15 @@ impl SyncState {
     }
 }
 
+/// What a push-batch request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushBatchOutcome {
+    /// This call ran the push batch (entries may have been empty or failed).
+    Ran,
+    /// Another push batch was already running, so this call did nothing.
+    AlreadyRunning,
+}
+
 /// Why a server that did answer refused or failed a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rejection {
@@ -408,22 +417,22 @@ impl SyncClient {
         Some(SyncEndpointStatus::online(&heartbeat.endpoint))
     }
 
-    pub async fn sync_unsynced_entries(&self, storage: &LocalStorage) {
+    pub async fn sync_unsynced_entries(&self, storage: &LocalStorage) -> PushBatchOutcome {
         let Ok(_push_guard) = self.push_lock.try_lock() else {
             log::debug!("A push batch is already running; skipping this request");
-            return;
+            return PushBatchOutcome::AlreadyRunning;
         };
 
         let entries = match storage.get_unsynced_entries() {
             Ok(entries) => entries,
             Err(e) => {
                 log::error!("Failed to read unsynced entries: {}", e);
-                return;
+                return PushBatchOutcome::Ran;
             }
         };
 
         if entries.is_empty() {
-            return;
+            return PushBatchOutcome::Ran;
         }
 
         // Resolve the endpoint configuration once for the whole batch. Reading
@@ -432,7 +441,7 @@ impl SyncClient {
         let settings = storage.get_settings();
         let server_urls = configured_server_urls(&settings);
         if server_urls.is_empty() {
-            return; // No server configured, skip sync
+            return PushBatchOutcome::Ran; // No server configured, skip sync
         }
 
         for entry in entries {
@@ -442,17 +451,18 @@ impl SyncClient {
             {
                 PushOutcome::Rejected(rejection) if rejection.is_credential_problem() => {
                     log::warn!("Server rejected the sync credentials; pausing this push batch");
-                    return;
+                    return PushBatchOutcome::Ran;
                 }
                 PushOutcome::Unreachable => {
                     // Every remaining entry would wait out the same connect
                     // timeout on every endpoint before failing too.
                     log::debug!("No sync server reachable; pausing this push batch");
-                    return;
+                    return PushBatchOutcome::Ran;
                 }
                 PushOutcome::Synced | PushOutcome::Rejected(_) | PushOutcome::Failed => {}
             }
         }
+        PushBatchOutcome::Ran
     }
 
     pub async fn sync_entry(&self, entry: &ClipboardEntry, storage: &LocalStorage) {
@@ -1508,18 +1518,21 @@ mod tests {
                 .expect("the first push sends its request")
                 .unwrap();
             let started = Instant::now();
-            client.sync_unsynced_entries(&storage).await;
+            let outcome = client.sync_unsynced_entries(&storage).await;
             assert!(
                 started.elapsed() < Duration::from_secs(1),
                 "a second push request must not wait for the first"
             );
             release_tx.send(()).unwrap();
+            outcome
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(first, control);
+        let (first_outcome, second_outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(first, control)
         })
         .await
         .expect("the slow push finishes after release");
+        assert_eq!(first_outcome, PushBatchOutcome::Ran);
+        assert_eq!(second_outcome, PushBatchOutcome::AlreadyRunning);
         server.await.unwrap();
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
     }
