@@ -78,7 +78,7 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
           pendingShizukuConfig.server_url_fallback.orEmpty(),
           pendingShizukuConfig.api_key.orEmpty()
         )
-        updateShizukuStatus("listening", "Shizuku clipboard listener is running.")
+        updateStatusFromService(boundService.status())
       } catch (e: Exception) {
         updateShizukuStatus("error", "Failed to start Shizuku listener: ${e.message ?: e.javaClass.simpleName}")
       }
@@ -284,6 +284,21 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
       .tag("copywraith-shizuku-clipboard")
       .debuggable((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
       .version(SHIZUKU_USER_SERVICE_VERSION)
+  }
+
+  /**
+   * Reflect the helper's own report after start instead of always claiming it
+   * is listening. A failed bind or a denied clipboard read sets an error or
+   * unavailable status in the service, which used to be overwritten.
+   */
+  private fun updateStatusFromService(reported: String) {
+    val separator = reported.indexOf(": ")
+    val state = if (separator > 0) reported.substring(0, separator) else ""
+    val message = if (separator > 0) reported.substring(separator + 2) else reported
+    when (state) {
+      "error", "unavailable" -> updateShizukuStatus(state, message)
+      else -> updateShizukuStatus("listening", "Shizuku clipboard listener is running.")
+    }
   }
 
   private fun updateShizukuStatus(state: String, message: String) {
