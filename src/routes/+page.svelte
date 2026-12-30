@@ -28,6 +28,7 @@
 	} from '#lib/util/clipboardStore.ts';
 	import { isModKey, resolveShortcut, type ShortcutAction } from '#lib/util/keyboard.ts';
 	import { notify } from '#lib/util/notifications.ts';
+	import { summarizeShareImport } from '#lib/util/shareImport.ts';
 	import { TauriService } from '#lib/tauri.ts';
 
 	import FilterBar from '#lib/components/FilterBar.svelte';
@@ -266,6 +267,7 @@
 							10000,
 							'Android shared-item import did not respond within 10 seconds.'
 						);
+						const summary = summarizeShareImport(shareResult);
 						if (shareResult.imported > 0) {
 							updateShareProgress(
 								'Updating List',
@@ -273,14 +275,12 @@
 								80
 							);
 							await loadEntries();
-							notify(
-								'success',
-								`Imported ${shareResult.imported} shared item${shareResult.imported === 1 ? '' : 's'}.`
-							);
-							updateShareProgress('Share Import Complete', 'Shared items are now in local history.', 100);
-						} else {
-							updateShareProgress('No Shared Items Imported', 'No new shared items were waiting.', 100);
+							if (summary.notify) notify('success', summary.notify);
 						}
+						if ((shareResult.rejected?.length ?? 0) > 0) {
+							hadWarning = true;
+						}
+						updateShareProgress(summary.title, summary.message, 100, summary.detail);
 					} catch (e) {
 						hadWarning = true;
 						console.error('Failed to import Android shared items:', e);

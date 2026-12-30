@@ -8,9 +8,15 @@ export interface SyncNowResult {
 	endpoint_status: SyncEndpointStatusInput;
 }
 
+export interface RejectedShare {
+	file_name: string;
+	reason: string;
+}
+
 export interface ImportPendingSharesResult {
 	imported: number;
 	skipped: number;
+	rejected?: RejectedShare[];
 }
 
 export interface PendingSharesStatus {
