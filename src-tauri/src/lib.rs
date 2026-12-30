@@ -325,7 +325,9 @@ pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
             .on_shortcut(
                 shortcut_plaintext.as_str(),
                 move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
+                    // Fire on release so the synthetic Ctrl/Cmd+V does not
+                    // arrive while this shortcut's modifiers are still held.
+                    if event.state == ShortcutState::Released {
                         paste::remember_frontmost_app(&app_handle);
                         paste::paste_most_recent_plaintext(&app_handle);
                     }

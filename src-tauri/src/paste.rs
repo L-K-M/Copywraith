@@ -148,6 +148,49 @@ pub(crate) fn write_and_paste_image(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MODIFIER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+#[cfg(target_os = "macos")]
+const MODIFIER_RELEASE_WAIT_STEPS: usize = 20;
+
+/// Poll until no paste modifier is held, up to `max_waits` sleeps. Returns
+/// whether the modifiers were released; callers proceed after the bound so a
+/// stuck key cannot swallow the paste.
+#[cfg(any(target_os = "macos", test))]
+fn wait_for_modifiers_released(
+    mut modifiers_held: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    max_waits: usize,
+) -> bool {
+    for _ in 0..max_waits {
+        if !modifiers_held() {
+            return true;
+        }
+        sleep(MODIFIER_POLL_INTERVAL);
+    }
+    !modifiers_held()
+}
+
+// NSEventModifierFlagShift (0x20000), Control (0x40000) and Option (0x80000).
+// Command is deliberately absent: it is part of Cmd+V itself and a held
+// Command (for example after Cmd+2) does not change the paste. Caps Lock
+// (0x10000) and Fn (0x800000) are outside the mask for the same reason.
+#[cfg(any(target_os = "macos", test))]
+const MODIFIERS_THAT_CHANGE_PASTE: usize = 0x000E_0000;
+
+#[cfg(any(target_os = "macos", test))]
+fn modifiers_that_change_paste(flags: usize) -> bool {
+    flags & MODIFIERS_THAT_CHANGE_PASTE != 0
+}
+
+#[cfg(target_os = "macos")]
+fn modifiers_held() -> bool {
+    use tauri_nspanel::objc::{class, msg_send, sel, sel_impl};
+
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    modifiers_that_change_paste(flags)
+}
+
 /// Simulate a paste keystroke.
 ///
 /// On macOS we use AppleScript/System Events because it is more reliable than
@@ -156,6 +199,17 @@ pub(crate) fn write_and_paste_image(
 fn simulate_paste(app: tauri::AppHandle, target_app: Option<String>) {
     #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
+        // The global shortcut fires on release, but its modifiers can still be
+        // down for a moment. Wait briefly so Cmd+V is not read as Paste and
+        // Match Style or ignored by the target app.
+        if !wait_for_modifiers_released(
+            modifiers_held,
+            std::thread::sleep,
+            MODIFIER_RELEASE_WAIT_STEPS,
+        ) {
+            log::debug!("Modifiers stayed held; pasting after the bounded wait");
+        }
+
         let accessibility_trusted = is_accessibility_trusted();
 
         // Warn early if Accessibility permission is missing.  We do NOT bail
@@ -521,5 +575,66 @@ mod tests {
         );
         assert_eq!(frontmost_name_for_cache(NativeFrontmost::SelfApp), None);
         assert_eq!(frontmost_name_for_cache(NativeFrontmost::Unavailable), None);
+    }
+}
+
+#[cfg(test)]
+mod modifier_wait_tests {
+    use super::*;
+
+    #[test]
+    fn only_shift_control_and_option_change_the_paste() {
+        const CAPS_LOCK: usize = 1 << 16;
+        const SHIFT: usize = 1 << 17;
+        const CONTROL: usize = 1 << 18;
+        const OPTION: usize = 1 << 19;
+        const COMMAND: usize = 1 << 20;
+        const FUNCTION: usize = 1 << 23;
+
+        assert!(!modifiers_that_change_paste(0));
+        assert!(!modifiers_that_change_paste(COMMAND));
+        assert!(!modifiers_that_change_paste(CAPS_LOCK));
+        assert!(!modifiers_that_change_paste(FUNCTION));
+        assert!(!modifiers_that_change_paste(CAPS_LOCK | COMMAND | FUNCTION));
+        assert!(modifiers_that_change_paste(COMMAND | SHIFT));
+        assert!(modifiers_that_change_paste(COMMAND | CONTROL));
+        assert!(modifiers_that_change_paste(COMMAND | OPTION));
+        assert!(modifiers_that_change_paste(SHIFT));
+        assert!(modifiers_that_change_paste(CONTROL));
+        assert!(modifiers_that_change_paste(OPTION));
+    }
+
+    #[test]
+    fn modifiers_already_up_do_not_sleep() {
+        let mut sleeps = 0;
+        assert!(wait_for_modifiers_released(|| false, |_| sleeps += 1, 20));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn releases_are_observed_within_the_bound() {
+        let states = [true, true, false];
+        let mut index = 0;
+        let mut sleeps = 0;
+        assert!(wait_for_modifiers_released(
+            || {
+                let state = states[index];
+                index += 1;
+                state
+            },
+            |duration| {
+                assert_eq!(duration, MODIFIER_POLL_INTERVAL);
+                sleeps += 1;
+            },
+            20
+        ));
+        assert_eq!(sleeps, 2);
+    }
+
+    #[test]
+    fn stuck_modifiers_do_not_wait_forever() {
+        let mut sleeps = 0;
+        assert!(!wait_for_modifiers_released(|| true, |_| sleeps += 1, 3));
+        assert_eq!(sleeps, 3);
     }
 }
