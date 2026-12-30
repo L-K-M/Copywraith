@@ -4,7 +4,7 @@ use tauri::{Emitter, State};
 #[cfg(target_os = "android")]
 use tauri::Manager;
 
-use crate::models::{EntryForFrontend, Settings};
+use crate::models::{EntryForFrontend, SettingsForFrontend, SettingsUpdate};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -966,13 +966,17 @@ pub async fn get_platform() -> String {
 }
 
 #[tauri::command]
-pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
-    Ok(state.storage.get_settings())
+pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsForFrontend, String> {
+    Ok(SettingsForFrontend::from(&state.storage.get_settings()))
 }
 
 #[tauri::command]
-pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: SettingsUpdate,
+) -> Result<(), String> {
     let previous = state.storage.get_settings();
+    let settings = settings.apply_to(&previous);
     state
         .storage
         .save_settings(&settings)

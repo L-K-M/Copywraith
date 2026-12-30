@@ -20,7 +20,18 @@ export interface ClipboardEntry {
 export interface Settings {
 	server_url_primary: string;
 	server_url_fallback: string;
-	api_key: string;
+	has_api_key: boolean;
+	shortcut_toggle_popup: string;
+	shortcut_starred_popup: string;
+	shortcut_paste_plaintext: string;
+	shizuku_clipboard_enabled: boolean;
+}
+
+export interface SettingsUpdate {
+	server_url_primary: string;
+	server_url_fallback: string;
+	/** Omit to keep the saved password, or send a value to replace/clear it. */
+	api_key?: string;
 	shortcut_toggle_popup: string;
 	shortcut_starred_popup: string;
 	shortcut_paste_plaintext: string;

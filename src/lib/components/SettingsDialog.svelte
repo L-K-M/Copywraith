@@ -5,7 +5,7 @@
 	import { isMobile } from '#lib/util/platform.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { onMount } from 'svelte';
-	import type { ShortcutStatus } from '#lib/types.ts';
+	import type { SettingsUpdate, ShortcutStatus } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
@@ -15,6 +15,8 @@
 	let primaryUrlError = $state('');
 	let fallbackUrlError = $state('');
 	let apiKey = $state('');
+	let hasSavedApiKey = $state(false);
+	let removeApiKey = $state(false);
 	let apiKeyError = $state('');
 	let shortcutTogglePopup = $state('CmdOrCtrl+Shift+V');
 	let shortcutStarredPopup = $state('CmdOrCtrl+Shift+B');
@@ -42,7 +44,9 @@
 			const settings = await TauriService.getSettings();
 			primaryServerUrl = settings.server_url_primary;
 			fallbackServerUrl = settings.server_url_fallback;
-			apiKey = settings.api_key;
+			apiKey = '';
+			hasSavedApiKey = settings.has_api_key;
+			removeApiKey = false;
 			shortcutTogglePopup = settings.shortcut_toggle_popup;
 			shortcutStarredPopup = settings.shortcut_starred_popup;
 			shortcutPastePlaintext = settings.shortcut_paste_plaintext;
@@ -69,24 +73,31 @@
 		// Servers never accept a password shorter than eight characters, so a
 		// shorter one can only fail later, at sync time. Empty means "not set".
 		apiKeyError =
-			apiKey && apiKey.length < 8
-				? 'Server passwords have at least 8 characters.'
-				: (bearerPasswordProblem(apiKey) ?? '');
+			!removeApiKey && apiKey
+				? apiKey.length < 8
+					? 'Server passwords have at least 8 characters.'
+					: (bearerPasswordProblem(apiKey) ?? '')
+				: '';
 		if (primaryUrlError || fallbackUrlError || apiKeyError) {
 			notify('error', 'Please fix the highlighted fields before saving.');
 			return;
 		}
 		isSaving = true;
 		try {
-			await TauriService.updateSettings({
+			const update: SettingsUpdate = {
 				server_url_primary: normalizeServerUrl(primaryServerUrl),
 				server_url_fallback: normalizeServerUrl(fallbackServerUrl),
-				api_key: apiKey,
 				shortcut_toggle_popup: shortcutTogglePopup,
 				shortcut_starred_popup: shortcutStarredPopup,
 				shortcut_paste_plaintext: shortcutPastePlaintext,
 				shizuku_clipboard_enabled: shizukuClipboardEnabled
-			});
+			};
+			if (removeApiKey) {
+				update.api_key = '';
+			} else if (apiKey) {
+				update.api_key = apiKey;
+			}
+			await TauriService.updateSettings(update);
 			if (!$isMobile) {
 				await TauriService.reregisterShortcuts();
 				await refreshShortcutStatus();
@@ -265,17 +276,37 @@
 				id="server-password"
 				type="password"
 				class="s7-input"
-				placeholder="Password from admin UI"
+				placeholder={hasSavedApiKey ? 'Saved' : 'Password from admin UI'}
 				bind:value={apiKey}
+				disabled={removeApiKey}
 				aria-invalid={apiKeyError ? 'true' : undefined}
 				oninput={() => (apiKeyError = '')}
 			/>
+			{#if hasSavedApiKey}
+				<label class="remove-password">
+					<input
+						type="checkbox"
+						bind:checked={removeApiKey}
+						onchange={() => {
+							if (removeApiKey) {
+								apiKey = '';
+								apiKeyError = '';
+							}
+						}}
+					/>
+					Remove saved password
+				</label>
+			{/if}
 			{#if apiKeyError}
 				<div class="field-error" role="alert">{apiKeyError}</div>
 			{/if}
 			<div class="field-hint">
-				Use the same password configured on the server admin UI. Copywraith sends it as an
-				Authorization: Bearer header.
+				{#if hasSavedApiKey}
+					Leave this empty to keep the saved password.
+				{:else}
+					Use the same password configured on the server admin UI. Copywraith sends it as an
+					Authorization: Bearer header.
+				{/if}
 			</div>
 		</div>
 
@@ -510,6 +541,23 @@
 		color: #666;
 		line-height: 1.35;
 		margin-top: 2px;
+	}
+
+	.remove-password {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 10px;
+		font-weight: normal;
+		color: #444;
+		margin: 0;
+		cursor: pointer;
+	}
+
+	.mobile .remove-password {
+		font-size: 16px;
+		line-height: 20px;
+		min-height: 32px;
 	}
 
 	.field-error {
