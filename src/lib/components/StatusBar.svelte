@@ -11,11 +11,13 @@
 	let {
 		progressVisible = false,
 		progressValue = 0,
-		progressTone = 'normal'
+		progressTone = 'normal',
+		onshortcuts
 	}: {
 		progressVisible?: boolean;
 		progressValue?: number;
 		progressTone?: 'normal' | 'success' | 'error';
+		onshortcuts?: () => void;
 	} = $props();
 
 	let entryCount = $derived($entries.length);
@@ -231,6 +233,15 @@
 	{/if}
 	<div class="sync-status-wrap">
 		{#if !$isMobile}
+			<button
+				type="button"
+				class="status-help"
+				title="Keyboard shortcuts (?)"
+				aria-label="Keyboard shortcuts"
+				onclick={onshortcuts}
+			>
+				?
+			</button>
 			<CapturePauseControl />
 		{/if}
 		<button
@@ -325,6 +336,17 @@
 		gap: 6px;
 		justify-self: end;
 		min-width: 0;
+	}
+
+	.status-help {
+		padding: 2px 6px;
+		border: 1px solid #777;
+		background: #f5f5f5;
+		color: inherit;
+		font: inherit;
+		font-size: 13px;
+		white-space: nowrap;
+		cursor: pointer;
 	}
 
 	.status-endpoint {

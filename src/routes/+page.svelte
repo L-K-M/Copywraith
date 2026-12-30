@@ -24,9 +24,18 @@
 		pasteEntryAt,
 		pasteEntryPlaintext,
 		toggleStar,
-		deleteEntry
+		deleteEntry,
+		resetSearchForPopup
 	} from '#lib/util/clipboardStore.ts';
-	import { isModKey, resolveShortcut, type ShortcutAction } from '#lib/util/keyboard.ts';
+	import {
+		isModKey,
+		resolveShortcut,
+		isArrowKeyControl,
+		isInteractiveControl,
+		isTextEditingTarget,
+		isTypeToFilterKey,
+		type ShortcutAction
+	} from '#lib/util/keyboard.ts';
 	import { notify } from '#lib/util/notifications.ts';
 	import { TauriService } from '#lib/tauri.ts';
 
@@ -36,6 +45,7 @@
 	import StatusBar from '#lib/components/StatusBar.svelte';
 	import UndoDeleteBar from '#lib/components/UndoDeleteBar.svelte';
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
+	import ShortcutsDialog from '#lib/components/ShortcutsDialog.svelte';
 
 	const appWindow = getCurrentWindow();
 	const windowManager = new WindowManager();
@@ -45,6 +55,7 @@
 	// While Cmd (macOS) or Ctrl is held, the first rows show their quick-paste digit.
 	let quickKeysVisible = $state(false);
 	let showSettings = $state(false);
+	let showShortcuts = $state(false);
 	let errorMessage = $state('');
 	let filterBar: FilterBar | undefined = $state();
 	let previewEntryId: string | null = $state(null);
@@ -162,7 +173,7 @@
 		if (!mobile) {
 			unlistenPopupShow = await listen<boolean>('popup-show', (event) => {
 				quickKeysVisible = false;
-				starredOnly.set(event.payload);
+				resetSearchForPopup(event.payload);
 				selectFirstEntry({ forceReselect: true });
 				loadEntries({ forceSelectFirst: true });
 				// Auto-focus the filter field
@@ -476,14 +487,12 @@
 	function handleGlobalKeydown(e: KeyboardEvent) {
 		// Skip keyboard shortcuts on mobile
 		if ($isMobile) return;
+		if (e.isComposing) return;
 
-		const target = e.target;
-		const isInputTarget =
-			target instanceof HTMLElement &&
-			(target.tagName === 'INPUT' ||
-				target.tagName === 'TEXTAREA' ||
-				target.tagName === 'SELECT' ||
-				target.isContentEditable);
+		const target = e.target instanceof HTMLElement ? e.target : null;
+		const textEditing = isTextEditingTarget(target);
+		const activationControl = isInteractiveControl(target);
+		const arrowControl = isArrowKeyControl(target);
 
 		// Escape hides the popup
 		if (e.key === 'Escape') {
@@ -494,6 +503,10 @@
 			}
 			if (showSettings) {
 				showSettings = false;
+				return;
+			}
+			if (showShortcuts) {
+				showShortcuts = false;
 				return;
 			}
 			windowManager.close();
@@ -507,29 +520,66 @@
 			return;
 		}
 
+		// ? opens the shortcut reference from the list, not while typing.
+		if (
+			e.key === '?' &&
+			!e.metaKey &&
+			!e.ctrlKey &&
+			!e.altKey &&
+			!showSettings &&
+			!previewEntryId &&
+			!showShortcuts &&
+			!textEditing
+		) {
+			e.preventDefault();
+			showShortcuts = true;
+			return;
+		}
+
 		// The digits only mean something where the list shortcuts apply.
-		if (isModKey(e.key, $platform) && !showSettings && !previewEntryId) {
+		if (
+			isModKey(e.key, $platform) &&
+			!showSettings &&
+			!previewEntryId &&
+			!showShortcuts
+		) {
 			quickKeysVisible = true;
 		}
 
-		// List shortcuts act on the history, not on an open dialog.
-		const shortcut =
-			e.defaultPrevented || showSettings || previewEntryId
+		let shortcut =
+			e.defaultPrevented || showSettings || previewEntryId || showShortcuts
 				? null
 				: resolveShortcut(e, {
 						platform: $platform,
-						inTextField: isInputTarget,
+						inTextField: textEditing,
 						filterEmpty: !$filterText
 					});
+		// Enter variants belong to a focused button, link, menu item or field.
+		if (shortcut?.type === 'paste-plaintext' && activationControl) shortcut = null;
+		// Arrows, Home/End and Page keys belong to controls that use them.
+		if (
+			shortcut &&
+			(shortcut.type === 'move' || shortcut.type === 'select-edge') &&
+			arrowControl
+		) {
+			shortcut = null;
+		}
 		if (shortcut) {
 			e.preventDefault();
 			runShortcut(shortcut);
 			return;
 		}
 
-		if (isInputTarget) {
+		// Text fields keep typing, arrows and Enter; their Mod shortcuts already ran.
+		if (textEditing) return;
+
+		if (isTypeToFilterKey(e)) {
+			e.preventDefault();
+			filterBar?.typeToFilter(e.key);
 			return;
 		}
+
+		if (arrowControl) return;
 
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
@@ -544,10 +594,12 @@
 		}
 
 		if (e.key === 'Enter') {
+			if (activationControl) return;
 			e.preventDefault();
 			if (!e.repeat) pasteSelectedEntry();
 		}
 	}
+
 </script>
 
 <svelte:window
@@ -605,6 +657,7 @@
 				progressVisible={mobileSyncProgressVisible}
 				progressValue={mobileSyncProgressValue}
 				progressTone={mobileSyncProgressTone}
+				onshortcuts={() => (showShortcuts = true)}
 			/>
 		</main>
 	{/if}
@@ -673,6 +726,10 @@
 
 	{#if previewEntry}
 		<EntryPreview entry={previewEntry} onclose={() => { previewEntryId = null; }} />
+	{/if}
+
+	{#if showShortcuts}
+		<ShortcutsDialog onclose={() => (showShortcuts = false)} />
 	{/if}
 
 	{#if shareProgressVisible && $isMobile}
