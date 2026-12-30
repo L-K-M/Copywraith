@@ -13,7 +13,7 @@ const require = (name) => {
 new Function('module', 'exports', 'require', ts.transpileModule(source, {
 	compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText)(clock, clock.exports, require);
-const { formatRelativeTime, RelativeTimeStyle } = clock.exports;
+const { formatRelativeTime, RelativeTimeStyle, imageMimeFromBase64 } = clock.exports;
 
 const NOW = Date.parse('2026-09-28T12:00:00Z');
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -42,4 +42,15 @@ test('the compact style keeps older entries within a narrow column', () => {
 
 test('an unparseable timestamp is an em dash, not NaN', () => {
 	assert.equal(formatRelativeTime('not a date', NOW, RelativeTimeStyle.Compact), '—');
+});
+
+test('image MIME comes from the leading bytes', () => {
+	assert.equal(imageMimeFromBase64('iVBORw0KGgo'), 'image/png');
+	assert.equal(imageMimeFromBase64('/9j/4AAQ'), 'image/jpeg');
+	assert.equal(imageMimeFromBase64('R0lGODlh'), 'image/gif');
+	assert.equal(imageMimeFromBase64('UklGRg=='), 'image/webp');
+	for (const prefix of ['Qk0=', 'Qk1=', 'Qk2=', 'Qk3=']) {
+		assert.equal(imageMimeFromBase64(prefix), 'image/bmp', prefix);
+	}
+	assert.equal(imageMimeFromBase64('AAAA'), 'image/*');
 });
