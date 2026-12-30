@@ -910,59 +910,143 @@ impl SyncClient {
         let api_key = settings.api_key;
         let mut pulled = 0usize;
         let mut active_endpoint: Option<ServerEndpoint> = None;
+        let mut server_answered = false;
 
-        let (initialized, watermark, pending) = {
-            let state = self.pull_state.lock().unwrap();
-            (
-                state.initialized,
-                state.watermark.clone(),
-                state.pending.clone(),
-            )
-        };
+        let walk_result: anyhow::Result<Option<PullSyncResult>> = 'walk: {
+            let (initialized, watermark, pending) = {
+                let state = self.pull_state.lock().unwrap();
+                (
+                    state.initialized,
+                    state.watermark.clone(),
+                    state.pending.clone(),
+                )
+            };
 
-        let mut pending = pending;
-        // Newest (updated_at, id) covered by this pass. When resuming it starts
-        // at the saved top, which the head scan below may move forward.
-        let mut newest_seen: Option<(DateTime<Utc>, String)> =
-            pending.as_ref().map(|walk| walk.top.clone());
+            let mut pending = pending;
+            // Newest (updated_at, id) covered by this pass. When resuming it starts
+            // at the saved top, which the head scan below may move forward.
+            let mut newest_seen: Option<(DateTime<Utc>, String)> =
+                pending.as_ref().map(|walk| walk.top.clone());
 
-        // First, when a walk is pending, scan from the top of the server down to
-        // the pending walk's top. That brings in clips copied since the walk
-        // started without waiting for the older history to finish.
-        if let Some(saved_walk) = pending.clone() {
-            let saved_top = saved_walk.top.clone();
-            let mut head_before: Option<(String, String)> = None;
-            let mut head_page_size = PROBE_PAGE_SIZE;
-            let mut head_new_top: Option<(DateTime<Utc>, String)> = None;
+            // First, when a walk is pending, scan from the top of the server down to
+            // the pending walk's top. That brings in clips copied since the walk
+            // started without waiting for the older history to finish.
+            if let Some(saved_walk) = pending.clone() {
+                let saved_top = saved_walk.top.clone();
+                let mut head_before: Option<(String, String)> = None;
+                let mut head_page_size = PROBE_PAGE_SIZE;
+                let mut head_new_top: Option<(DateTime<Utc>, String)> = None;
+
+                loop {
+                    let fetch_result = match self
+                        .fetch_next_page(
+                            &mut server_urls,
+                            &api_key,
+                            head_page_size,
+                            &head_before,
+                            pulled,
+                        )
+                        .await
+                    {
+                        Ok(result) => {
+                            server_answered = true;
+                            result
+                        }
+                        Err(result) => break 'walk Ok(Some(result)),
+                    };
+                    if active_endpoint.is_none() {
+                        active_endpoint = Some(server_urls[0].clone());
+                    }
+
+                    let page = fetch_result.page;
+                    let Some(first) = page.entries.first() else {
+                        break;
+                    };
+                    if head_new_top.is_none() {
+                        let first_key = (first.entry.updated_at, first.entry.id.clone());
+                        if first_key <= saved_top {
+                            break;
+                        }
+                        head_new_top = Some(first_key);
+                    }
+
+                    let outcome = self
+                        .ingest_page_entries(
+                            &server_urls,
+                            &api_key,
+                            &page,
+                            Some(&saved_top),
+                            storage,
+                            generation,
+                            &mut pulled,
+                        )
+                        .await;
+                    if let Some(error) = outcome.error {
+                        break 'walk Err(error);
+                    }
+                    if outcome.reached_stop || !page.has_more {
+                        break;
+                    }
+                    let Some(last) = page.entries.last() else {
+                        break;
+                    };
+                    head_before = Some((last.entry.updated_at.to_rfc3339(), last.entry.id.clone()));
+                    head_page_size = PAGE_SIZE;
+                }
+
+                if let Some(new_top) = head_new_top {
+                    if let Some(walk) = pending.as_mut() {
+                        walk.top = new_top.clone();
+                        newest_seen = Some(new_top);
+                        self.remember_pending(storage, generation, walk.clone());
+                    }
+                }
+            }
+
+            // Continue the descending walk of history: from the saved boundary when
+            // one exists, otherwise from the top (a one-entry probe once a
+            // watermark exists).
+            let mut before_cursor: Option<(String, String)> = pending
+                .as_ref()
+                .map(|walk| (walk.before.0.to_rfc3339(), walk.before.1.clone()));
+            let mut page_size = if pending.is_some() {
+                PAGE_SIZE
+            } else if initialized && watermark.is_some() {
+                PROBE_PAGE_SIZE
+            } else {
+                PAGE_SIZE
+            };
+            let stop_at = if initialized { watermark.clone() } else { None };
 
             loop {
                 let fetch_result = match self
                     .fetch_next_page(
                         &mut server_urls,
                         &api_key,
-                        head_page_size,
-                        &head_before,
+                        page_size,
+                        &before_cursor,
                         pulled,
                     )
                     .await
                 {
-                    Ok(result) => result,
-                    Err(result) => return Ok(result),
+                    Ok(result) => {
+                        server_answered = true;
+                        result
+                    }
+                    Err(result) => break 'walk Ok(Some(result)),
                 };
                 if active_endpoint.is_none() {
                     active_endpoint = Some(server_urls[0].clone());
                 }
 
                 let page = fetch_result.page;
-                let Some(first) = page.entries.first() else {
+                if page.entries.is_empty() {
                     break;
-                };
-                if head_new_top.is_none() {
-                    let first_key = (first.entry.updated_at, first.entry.id.clone());
-                    if first_key <= saved_top {
-                        break;
-                    }
-                    head_new_top = Some(first_key);
+                }
+
+                if newest_seen.is_none() {
+                    let first = &page.entries[0].entry;
+                    newest_seen = Some((first.updated_at, first.id.clone()));
                 }
 
                 let outcome = self
@@ -970,154 +1054,91 @@ impl SyncClient {
                         &server_urls,
                         &api_key,
                         &page,
-                        Some(&saved_top),
+                        stop_at.as_ref(),
                         storage,
                         generation,
                         &mut pulled,
                     )
                     .await;
                 if let Some(error) = outcome.error {
-                    return Err(error);
+                    break 'walk Err(error);
                 }
                 if outcome.reached_stop || !page.has_more {
                     break;
                 }
-                let Some(last) = page.entries.last() else {
+
+                let Some(last_entry) = page.entries.last() else {
                     break;
                 };
-                head_before = Some((last.entry.updated_at.to_rfc3339(), last.entry.id.clone()));
-                head_page_size = PAGE_SIZE;
-            }
-
-            if let Some(new_top) = head_new_top {
-                if let Some(walk) = pending.as_mut() {
-                    walk.top = new_top.clone();
-                    newest_seen = Some(new_top);
-                    self.remember_pending(storage, generation, walk.clone());
-                }
-            }
-        }
-
-        // Continue the descending walk of history: from the saved boundary when
-        // one exists, otherwise from the top (a one-entry probe once a
-        // watermark exists).
-        let mut before_cursor: Option<(String, String)> = pending
-            .as_ref()
-            .map(|walk| (walk.before.0.to_rfc3339(), walk.before.1.clone()));
-        let mut page_size = if pending.is_some() {
-            PAGE_SIZE
-        } else if initialized && watermark.is_some() {
-            PROBE_PAGE_SIZE
-        } else {
-            PAGE_SIZE
-        };
-        let stop_at = if initialized { watermark.clone() } else { None };
-
-        loop {
-            let fetch_result = match self
-                .fetch_next_page(
-                    &mut server_urls,
-                    &api_key,
-                    page_size,
-                    &before_cursor,
-                    pulled,
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(result) => return Ok(result),
-            };
-            if active_endpoint.is_none() {
-                active_endpoint = Some(server_urls[0].clone());
-            }
-
-            let page = fetch_result.page;
-            if page.entries.is_empty() {
-                break;
-            }
-
-            if newest_seen.is_none() {
-                let first = &page.entries[0].entry;
-                newest_seen = Some((first.updated_at, first.id.clone()));
-            }
-
-            let outcome = self
-                .ingest_page_entries(
-                    &server_urls,
-                    &api_key,
-                    &page,
-                    stop_at.as_ref(),
-                    storage,
-                    generation,
-                    &mut pulled,
-                )
-                .await;
-            if let Some(error) = outcome.error {
-                return Err(error);
-            }
-            if outcome.reached_stop || !page.has_more {
-                break;
-            }
-
-            let Some(last_entry) = page.entries.last() else {
-                break;
-            };
-            let before = (last_entry.entry.updated_at, last_entry.entry.id.clone());
-            let Some(top) = newest_seen.clone() else {
-                break;
-            };
-            let walk = PendingWalk {
-                top,
-                before: before.clone(),
-            };
-            self.remember_pending(storage, generation, walk);
-
-            before_cursor = Some((before.0.to_rfc3339(), before.1));
-            // The probe found something new; fetch the rest in full pages.
-            page_size = PAGE_SIZE;
-        }
-
-        // Advance the watermark to the newest entry we covered, only forward
-        // (never move the watermark backwards, e.g. if the previous newest
-        // entry was deleted on the server). A finished walk clears its pending
-        // progress. Any transient or local failure returned above, leaving the
-        // saved boundary in front of the unfinished page.
-        if let Some((updated_at, id)) = newest_seen {
-            let mut state = self.pull_state.lock().unwrap();
-            // A reset during this pass (e.g. the server URL changed) wins.
-            if state.generation == generation {
-                let should_advance = match state.watermark.as_ref() {
-                    Some((wm_updated_at, wm_id)) => {
-                        (updated_at, id.as_str()) > (*wm_updated_at, wm_id.as_str())
-                    }
-                    None => true,
+                let before = (last_entry.entry.updated_at, last_entry.entry.id.clone());
+                let Some(top) = newest_seen.clone() else {
+                    break;
                 };
-                if should_advance {
-                    state.watermark = Some((updated_at, id.clone()));
-                    // Persisted under the lock so a concurrent reset cannot
-                    // interleave with this write.
-                    if let Err(e) = storage.save_sync_watermark(&updated_at.to_rfc3339(), &id) {
-                        log::warn!("Failed to persist sync watermark: {}", e);
-                    }
-                }
-                if state.pending.take().is_some() {
-                    if let Err(e) = storage.clear_pending_pull() {
-                        log::warn!("Failed to clear pull progress: {}", e);
-                    }
-                }
-                state.initialized = true;
+                let walk = PendingWalk {
+                    top,
+                    before: before.clone(),
+                };
+                self.remember_pending(storage, generation, walk);
+
+                before_cursor = Some((before.0.to_rfc3339(), before.1));
+                // The probe found something new; fetch the rest in full pages.
+                page_size = PAGE_SIZE;
             }
+
+            // Advance the watermark to the newest entry we covered, only forward
+            // (never move the watermark backwards, e.g. if the previous newest
+            // entry was deleted on the server). A finished walk clears its pending
+            // progress. Any transient or local failure returned above, leaving the
+            // saved boundary in front of the unfinished page.
+            if let Some((updated_at, id)) = newest_seen {
+                let mut state = self.pull_state.lock().unwrap();
+                // A reset during this pass (e.g. the server URL changed) wins.
+                if state.generation == generation {
+                    let should_advance = match state.watermark.as_ref() {
+                        Some((wm_updated_at, wm_id)) => {
+                            (updated_at, id.as_str()) > (*wm_updated_at, wm_id.as_str())
+                        }
+                        None => true,
+                    };
+                    if should_advance {
+                        state.watermark = Some((updated_at, id.clone()));
+                        // Persisted under the lock so a concurrent reset cannot
+                        // interleave with this write.
+                        if let Err(e) = storage.save_sync_watermark(&updated_at.to_rfc3339(), &id) {
+                            log::warn!("Failed to persist sync watermark: {}", e);
+                        }
+                    }
+                    if state.pending.take().is_some() {
+                        if let Err(e) = storage.clear_pending_pull() {
+                            log::warn!("Failed to clear pull progress: {}", e);
+                        }
+                    }
+                    state.initialized = true;
+                }
+            }
+            Ok(None)
+        };
+
+        if server_answered {
+            self.retry_failed_entries(
+                &mut server_urls,
+                &api_key,
+                storage,
+                generation,
+                retry_all,
+                &mut pulled,
+            )
+            .await;
         }
 
-        self.retry_failed_entries(
-            &mut server_urls,
-            &api_key,
-            storage,
-            generation,
-            retry_all,
-            &mut pulled,
-        )
-        .await;
+        match walk_result {
+            Err(error) => return Err(error),
+            Ok(Some(mut result)) => {
+                result.pulled = pulled;
+                return Ok(result);
+            }
+            Ok(None) => {}
+        }
 
         let endpoint_status = active_endpoint
             .as_ref()
@@ -3133,6 +3154,66 @@ mod partial_failure_tests {
         assert_eq!(events[2], "list:1");
         assert_eq!(events[3], "list:100");
         assert_eq!(events[4], format!("blob:{failing_id}"));
+    }
+
+    fn seed_failed_rows(dir: &std::path::Path, count: usize, now: DateTime<Utc>) {
+        let mut conn = rusqlite::Connection::open(dir.join("copywraith.db")).unwrap();
+        conn.execute_batch("PRAGMA busy_timeout=5000;").unwrap();
+        let tx = conn.transaction().unwrap();
+        for index in 0..count {
+            let id = format!("01JQZ0R00000000000001{index:04}");
+            tx.execute(
+                "INSERT INTO sync_failed_entries
+                    (entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error)
+                 VALUES (?1, 1, ?2, ?2, '{}', 'old failure')",
+                rusqlite::params![id, now.to_rfc3339()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_failed_list_still_runs_retries_after_the_walk_stops_and_then_continues() {
+        let (entries, blobs) = history_with_blobs(2, &[0]);
+        let failing_id = entries[0].id.clone();
+        let history = Arc::new(Mutex::new(entries));
+        let faults = empty_faults(blobs);
+        faults
+            .failing_blobs
+            .lock()
+            .unwrap()
+            .insert(failing_id.clone());
+        let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
+        let (url, _log) =
+            blob_history_server(history, faults.clone(), gates, arrived_tx, None).await;
+        let (dir, storage) = storage_with_servers(&url, "");
+        seed_failed_rows(
+            dir.path(),
+            crate::storage::MAX_FAILED_SYNC_ENTRIES,
+            Utc::now(),
+        );
+        let client = SyncClient::new(&storage);
+        let first = client.pull_new_entries_retrying_all(&storage).await;
+        assert!(
+            first.is_err(),
+            "the full list stops the walk at the page: {first:?}"
+        );
+        assert!(
+            storage
+                .list_failed_sync_entries(None, crate::storage::MAX_FAILED_SYNC_ENTRIES)
+                .unwrap()
+                .is_empty(),
+            "the retries ran after the walk stopped and emptied the list"
+        );
+        assert_eq!(storage.get_entries(100, 0, false, None).unwrap().len(), 0);
+
+        faults.failing_blobs.lock().unwrap().remove(&failing_id);
+        let second = client.pull_new_entries(&storage).await.unwrap();
+        assert_eq!(second.pulled, 2);
+        assert_eq!(storage.get_entries(100, 0, false, None).unwrap().len(), 2);
+        assert!(storage.get_sync_watermark().is_some());
     }
 }
 
