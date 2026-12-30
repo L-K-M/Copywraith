@@ -2231,15 +2231,11 @@ mod tests {
     #[test]
     fn export_keeps_local_only_and_skips_graveyard_rows_when_columns_exist() {
         let (_source_dir, source) = temp_storage();
-        source
-            .db
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "ALTER TABLE entries ADD COLUMN local_only INTEGER DEFAULT 0;
-                 ALTER TABLE entries ADD COLUMN deleted_at TEXT;",
-            )
-            .unwrap();
+        {
+            let db = source.db.lock().unwrap();
+            ensure_entries_column(&db, "local_only", "INTEGER DEFAULT 0").unwrap();
+            ensure_entries_column(&db, "deleted_at", "TEXT").unwrap();
+        }
         let active = insert_text_entry(&source, "active clip");
         let local = insert_text_entry(&source, "local only clip");
         let deleted = insert_text_entry(&source, "deleted clip");
@@ -2266,12 +2262,10 @@ mod tests {
         assert!(text.contains(r#""local_only":true"#));
 
         let (_target_dir, target) = temp_storage();
-        target
-            .db
-            .lock()
-            .unwrap()
-            .execute_batch("ALTER TABLE entries ADD COLUMN local_only INTEGER DEFAULT 0;")
-            .unwrap();
+        {
+            let db = target.db.lock().unwrap();
+            ensure_entries_column(&db, "local_only", "INTEGER DEFAULT 0").unwrap();
+        }
         let imported = target.import_history_file(&path).unwrap();
         assert_eq!(imported.imported, 2);
         let local_only: i32 = target
