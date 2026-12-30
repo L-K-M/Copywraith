@@ -91,6 +91,14 @@
 		if (destroyed) return;
 		const mobile = detectedPlatform === 'android' || detectedPlatform === 'ios';
 
+		// The desktop popup starts hidden, so that it is never an empty window:
+		// a start that wants it shows it once it is drawn.
+		if (!mobile) {
+			void TauriService.popupReady().catch((e) => {
+				console.debug('The backend did not take the popup-ready notice:', e);
+			});
+		}
+
 		// Native move grabs must neither dim nor dismiss the desktop popup.
 		if (!mobile) {
 			unlistenActivity = windowManager.subscribeActivity((active, source) => {

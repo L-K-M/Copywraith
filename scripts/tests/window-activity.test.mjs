@@ -51,6 +51,7 @@ function popup(t, platformName = 'linux') {
 	const TauriService = {
 		getPlatform: async () => platformName,
 		hidePopup: async () => { state.hidden++; },
+		popupReady: async () => {},
 		getSettings: async () => ({}),
 		captureClipboard: async () => { state.captured++; return false; },
 		syncNow: async () => ({ pulled: 0, endpoint_status: { state: 'disabled' } }),

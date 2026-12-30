@@ -169,4 +169,12 @@ export class TauriService {
 	static async hidePopup(): Promise<void> {
 		await invoke('hide_popup');
 	}
+
+	/**
+	 * Tell the desktop backend that the popup is drawn. The desktop app starts
+	 * hidden; a start that wants the popup shows it when it hears this.
+	 */
+	static async popupReady(): Promise<void> {
+		await invoke('popup_ready');
+	}
 }

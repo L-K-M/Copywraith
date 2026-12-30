@@ -51,7 +51,8 @@ it for:
 - **Quit Copywraith**.
 
 The popup window starts hidden; the tray icon (and global shortcuts) are how you
-summon it.
+summon it. Choosing Copywraith in the application menu, or running `copywraith`
+without arguments, opens it. The autostart entry starts it without the popup.
 
 ## Automatic paste (Wayland) via ydotool
 

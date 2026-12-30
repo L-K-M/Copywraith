@@ -29,6 +29,12 @@ pub struct AppState {
     pub last_popup_toggle_at: std::sync::Mutex<Option<std::time::Instant>>,
     #[cfg(desktop)]
     pub last_popup_opened_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The frontend of the popup has drawn itself once.
+    #[cfg(desktop)]
+    pub popup_ready: std::sync::atomic::AtomicBool,
+    /// A start without a command asked for the popup before it was drawn.
+    #[cfg(desktop)]
+    pub popup_show_requested: std::sync::atomic::AtomicBool,
     /// How the global shortcuts ended up bound, surfaced in the Settings dialog.
     #[cfg(desktop)]
     pub shortcut_status: std::sync::Mutex<models::ShortcutStatus>,
@@ -104,6 +110,10 @@ pub fn run() {
                 #[cfg(desktop)]
                 last_popup_opened_at: std::sync::Mutex::new(None),
                 #[cfg(desktop)]
+                popup_ready: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(desktop)]
+                popup_show_requested: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(desktop)]
                 shortcut_status: std::sync::Mutex::new(models::ShortcutStatus::default()),
                 #[cfg(target_os = "macos")]
                 popup_panel_initialized: std::sync::atomic::AtomicBool::new(false),
@@ -152,6 +162,10 @@ pub fn run() {
 
                 let argv: Vec<String> = std::env::args().collect();
                 dispatch_cli_command(&app_handle, &argv);
+                // After the start was read: an old autostart entry has to be
+                // there still to tell the login start by. Now it follows this
+                // copy of Copywraith.
+                linux::refresh_autostart_entry();
             }
 
             #[cfg(target_os = "android")]
@@ -196,6 +210,7 @@ pub fn run() {
             commands::open_licenses,
             commands::get_platform,
             commands::hide_popup,
+            popup_ready,
             commands::get_capture_pause,
             commands::pause_capture,
             commands::resume_capture,
@@ -770,26 +785,162 @@ fn configure_popup_panel_for_fullscreen_spaces_now(app: &tauri::AppHandle) -> Re
     Ok(())
 }
 
-/// Dispatch a command-line action to the running instance.
+/// The argument with which the autostart entry runs Copywraith: for the tray,
+/// without the popup.
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+const START_IN_BACKGROUND: &str = "--background";
+
+/// What a start's arguments ask of the Copywraith that keeps running. Only
+/// Linux reads arguments; the tests run on every desktop.
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    TogglePopup,
+    StarredPopup,
+    PastePlaintext,
+    /// The autostart entry's start: nothing is shown.
+    StartInBackground,
+    /// The application menu, an AppImage or the Flatpak ran Copywraith without
+    /// a command. It has to show something, and the popup is what it has.
+    ShowPopup,
+}
+
+/// Read the arguments after the program's name. Arguments that are not known
+/// are ignored.
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+fn requests_in(argv: &[String]) -> Vec<Request> {
+    let mut requests = Vec::new();
+    for argument in argv.iter().skip(1) {
+        match argument.as_str() {
+            "--toggle" | "toggle" => requests.push(Request::TogglePopup),
+            "--starred" | "starred" => requests.push(Request::StarredPopup),
+            "--paste-plaintext" | "paste-plaintext" => requests.push(Request::PastePlaintext),
+            START_IN_BACKGROUND => requests.push(Request::StartInBackground),
+            _ => {}
+        }
+    }
+    if requests.is_empty() {
+        requests.push(Request::ShowPopup);
+    }
+    requests
+}
+
+/// Carry out the arguments of a start.
 ///
-/// Used both at first launch and (via the single-instance plugin) when a second
-/// process is started — typically by a KDE global shortcut bound to
+/// Used at first launch and when a later start hands its arguments over the
+/// single-instance socket, typically by a GNOME or KDE shortcut bound to
 /// `copywraith --toggle` / `--starred` / `--paste-plaintext`.
 #[cfg(target_os = "linux")]
 fn dispatch_cli_command(app: &tauri::AppHandle, argv: &[String]) {
-    for arg in argv.iter().skip(1) {
-        match arg.as_str() {
-            "--toggle" | "toggle" => {
+    for request in requests_in(argv) {
+        match request {
+            Request::TogglePopup => {
                 let _ = toggle_popup(app, false);
             }
-            "--starred" | "starred" => {
+            Request::StarredPopup => {
                 let _ = toggle_popup(app, true);
             }
-            "--paste-plaintext" | "paste-plaintext" => {
+            Request::PastePlaintext => {
                 paste::paste_most_recent_plaintext(app);
             }
-            _ => {}
+            Request::StartInBackground => {}
+            Request::ShowPopup => show_popup_after_a_plain_start(app),
         }
+    }
+}
+
+/// A start without a command shows the popup, except while an autostart entry
+/// written before entries had the background argument still exists: that start
+/// is the login start, and it brings the entry up to date. So it is read
+/// before the entry is refreshed at a start.
+#[cfg(target_os = "linux")]
+fn show_popup_after_a_plain_start(app: &tauri::AppHandle) {
+    if linux::autostart_entry_opens_the_popup() {
+        log::info!("A start without a command while an old autostart entry exists is the login start; the popup stays hidden");
+        linux::refresh_autostart_entry();
+        return;
+    }
+    show_popup_when_drawn(app);
+}
+
+/// Show the popup when it is not open yet, unlike the toggle of a shortcut.
+#[cfg(desktop)]
+fn show_popup(app: &tauri::AppHandle, starred_only: bool) {
+    let open = app
+        .try_state::<AppState>()
+        .is_some_and(|state| state.popup_open.load(std::sync::atomic::Ordering::SeqCst));
+    if !open {
+        let _ = toggle_popup(app, starred_only);
+    }
+}
+
+/// Show the popup as soon as it has been drawn, or now if it has been.
+#[cfg(target_os = "linux")]
+fn show_popup_when_drawn(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.popup_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        show_popup(app, false);
+    } else {
+        state
+            .popup_show_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The frontend of the popup calls this once it is drawn. A start that asked
+/// for the popup before that shows it now, instead of an empty window.
+#[tauri::command]
+fn popup_ready(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    {
+        let state = app.state::<AppState>();
+        state
+            .popup_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if state
+            .popup_show_requested
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            show_popup(&app, false);
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+}
+
+#[cfg(all(test, desktop))]
+mod request_tests {
+    use super::{requests_in, Request};
+
+    fn requests(arguments: &[&str]) -> Vec<Request> {
+        let argv: Vec<String> = std::iter::once("copywraith")
+            .chain(arguments.iter().copied())
+            .map(String::from)
+            .collect();
+        requests_in(&argv)
+    }
+
+    #[test]
+    fn a_start_without_a_command_shows_the_popup() {
+        assert_eq!(requests(&[]), [Request::ShowPopup]);
+        // What is not known is ignored; it does not hide the popup.
+        assert_eq!(requests(&["--verbose"]), [Request::ShowPopup]);
+    }
+
+    #[test]
+    fn the_autostart_start_shows_nothing() {
+        assert_eq!(requests(&["--background"]), [Request::StartInBackground]);
+    }
+
+    #[test]
+    fn the_shortcuts_keep_their_commands() {
+        assert_eq!(requests(&["--toggle"]), [Request::TogglePopup]);
+        assert_eq!(requests(&["--starred"]), [Request::StarredPopup]);
+        assert_eq!(requests(&["--paste-plaintext"]), [Request::PastePlaintext]);
+        assert_eq!(
+            requests(&["toggle", "--paste-plaintext"]),
+            [Request::TogglePopup, Request::PastePlaintext]
+        );
     }
 }
 
