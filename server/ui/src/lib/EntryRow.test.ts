@@ -38,8 +38,8 @@ describe('EntryRow', () => {
 		const body = renderRow(entry({ unreadable: true, text_content: null, flavors: null }));
 		expect(body.replace(/&#39;|&#x27;/g, "'")).toContain("This entry can't be decrypted.");
 		expect(body).toMatch(/aria-label="Delete/);
-		expect(body).not.toMatch(/aria-label="View"/);
-		expect(body).not.toMatch(/aria-label="Download"/);
+		expect(body).not.toMatch(/aria-label="View/);
+		expect(body).not.toMatch(/aria-label="Download/);
 		expect(body).not.toContain('hello there');
 	});
 

@@ -12,6 +12,8 @@
 		ProgressBar
 	} from '@lkmc/system7-ui';
 	import * as api from './lib/api';
+	import { blobCache } from './lib/blobCache';
+	import { buildDownloadPlan } from './lib/download';
 	import { describeError, isAbortError, isUnauthorized } from './lib/errors';
 	import { createRequestGate } from './lib/requestGate';
 	import { bearerPasswordProblem } from './lib/password';
@@ -112,6 +114,7 @@
 		loadRequestId += 1;
 		gate.invalidate();
 		deleteInFlight = false;
+		blobCache.clear();
 		listAbort?.abort();
 		listAbort = null;
 		clearDialogState();
@@ -506,22 +509,6 @@
 		}
 	}
 
-	async function handleDownloadById(id: string) {
-		const token = gate.token();
-		try {
-			const entry = await api.fetchEntry(id);
-			if (!gate.isCurrent(token)) return;
-			await triggerDownload(entry, token);
-		} catch (e: any) {
-			if (!gate.isCurrent(token)) return;
-			if (isUnauthorized(e)) {
-				handleSessionExpired();
-				return;
-			}
-			errorMessage = describeError(e, "Couldn't download entry");
-		}
-	}
-
 	async function handleDownloadEntry(entry: EntryResponse) {
 		const token = gate.token();
 		try {
@@ -536,57 +523,18 @@
 		}
 	}
 
-	function extensionFromMime(mimeType: string): string {
-		switch (mimeType.toLowerCase()) {
-			case 'image/png':
-				return 'png';
-			case 'image/jpeg':
-				return 'jpg';
-			case 'image/gif':
-				return 'gif';
-			case 'image/webp':
-				return 'webp';
-			case 'image/bmp':
-				return 'bmp';
-			default:
-				return 'png';
-		}
-	}
-
 	async function triggerDownload(entry: EntryResponse, token = gate.token()) {
+		const plan = await buildDownloadPlan(entry, (blobUrl) => blobCache.borrowBlob(blobUrl));
 		if (!gate.isCurrent(token)) return;
-		if (entry.content_type === 'image' && entry.blob_url) {
-			const blob = await api.fetchBlob(entry.blob_url);
-			if (!gate.isCurrent(token)) return;
-			const objectUrl = URL.createObjectURL(blob);
-			const extension = extensionFromMime(blob.type || 'image/png');
-			const a = document.createElement('a');
-			a.href = objectUrl;
-			a.download = `clipboard-${entry.id.substring(0, 8)}.${extension}`;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(objectUrl);
-		} else {
-			const html = entry.flavors?.text_html ?? (entry.content_type === 'html' ? entry.text_content : null);
-			const rtf = entry.flavors?.text_rtf ?? (entry.content_type === 'rtf' ? entry.text_content : null);
-			const plain = entry.flavors?.text_plain ?? entry.text_content;
-
-			const payload = html || rtf || plain;
-			if (!payload) return;
-
-			const ext = html ? 'html' : rtf ? 'rtf' : 'txt';
-			const mime = html ? 'text/html' : rtf ? 'application/rtf' : 'text/plain';
-			const blob = new Blob([payload], { type: mime });
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = `clipboard-${entry.id.substring(0, 8)}.${ext}`;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(url);
-		}
+		const url = URL.createObjectURL(plan.blob);
+		const a = document.createElement('a');
+		a.href = url;
+		a.download = plan.filename;
+		document.body.appendChild(a);
+		a.click();
+		document.body.removeChild(a);
+		// Give the browser a moment to start the download before releasing the URL.
+		setTimeout(() => URL.revokeObjectURL(url), 1000);
 	}
 
 	function handleAskDelete(id: string) {
@@ -840,7 +788,7 @@
 							{entry}
 							onstar={handleToggleStar}
 							onview={handleView}
-							ondownload={handleDownloadById}
+							ondownload={handleDownloadEntry}
 							ondelete={handleAskDelete}
 						/>
 					{/each}
