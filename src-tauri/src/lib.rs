@@ -1,3 +1,5 @@
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+mod autostart_entry;
 #[cfg(desktop)]
 mod clipboard;
 mod commands;
@@ -785,11 +787,6 @@ fn configure_popup_panel_for_fullscreen_spaces_now(app: &tauri::AppHandle) -> Re
     Ok(())
 }
 
-/// The argument with which the autostart entry runs Copywraith: for the tray,
-/// without the popup.
-#[cfg(all(desktop, any(target_os = "linux", test)))]
-const START_IN_BACKGROUND: &str = "--background";
-
 /// What a start's arguments ask of the Copywraith that keeps running. Only
 /// Linux reads arguments; the tests run on every desktop.
 #[cfg(all(desktop, any(target_os = "linux", test)))]
@@ -815,7 +812,7 @@ fn requests_in(argv: &[String]) -> Vec<Request> {
             "--toggle" | "toggle" => requests.push(Request::TogglePopup),
             "--starred" | "starred" => requests.push(Request::StarredPopup),
             "--paste-plaintext" | "paste-plaintext" => requests.push(Request::PastePlaintext),
-            START_IN_BACKGROUND => requests.push(Request::StartInBackground),
+            autostart_entry::START_IN_BACKGROUND => requests.push(Request::StartInBackground),
             _ => {}
         }
     }
@@ -864,14 +861,17 @@ fn show_popup_after_a_plain_start(app: &tauri::AppHandle) {
 }
 
 /// Show the popup when it is not open yet, unlike the toggle of a shortcut.
+/// The window itself is asked: the recorded state can say "open" for a window
+/// that is hidden, and the toggle would then close it instead of showing it.
 #[cfg(desktop)]
 fn show_popup(app: &tauri::AppHandle, starred_only: bool) {
-    let open = app
-        .try_state::<AppState>()
-        .is_some_and(|state| state.popup_open.load(std::sync::atomic::Ordering::SeqCst));
-    if !open {
-        let _ = toggle_popup(app, starred_only);
+    let Some(popup) = app.get_webview_window("popup") else {
+        return;
+    };
+    if popup.is_visible().unwrap_or(false) {
+        return;
     }
+    let _ = toggle_popup(app, starred_only);
 }
 
 /// Show the popup as soon as it has been drawn, or now if it has been.

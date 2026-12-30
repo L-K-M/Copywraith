@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::autostart_entry::{autostart_entry, opens_the_popup_at_login, repaired_entry};
+
 /// Show the popup and focus its webview through the native desktop adapter.
 pub(super) fn show_popup(popup: &tauri::WebviewWindow) -> tauri::Result<()> {
     popup::show(popup)
@@ -291,107 +293,50 @@ pub fn autostart_set_enabled(enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Bring an existing autostart entry up to date with this copy of Copywraith.
-/// It is left alone when it already says what would be written now; otherwise
-/// it names a program that moved or was replaced, or it was written before
-/// entries started Copywraith in the background. A Flatpak that may only
-/// create the entry cannot change it, which is not an error here.
+/// Bring the command of an existing autostart entry up to date: it gets the
+/// background argument, and a program that no longer exists is replaced by
+/// this copy. Every other line stays as it was. Nothing is written when there
+/// is no entry or nothing to change; what cannot be written is logged and
+/// left for the next start.
 pub fn refresh_autostart_entry() {
     let Some(path) = autostart_path() else {
         return;
     };
-    let icon = flatpak_id().unwrap_or_else(|| "copywraith".to_string());
     let Ok(words) = launch_words() else {
         log::debug!("Could not read this copy's path; the autostart entry is left as it is");
         return;
     };
-    match rewrite_autostart_entry(&path, &words, &icon) {
-        Ok(true) => log::info!("Brought the autostart entry up to date"),
+    match rewrite_autostart_entry(&path, &words, flatpak_id().is_some()) {
+        Ok(true) => log::info!("Brought the command of the autostart entry up to date"),
         Ok(false) => {}
         Err(error) => log::debug!("Could not update the autostart entry: {error}"),
     }
 }
 
-/// Write the entry Copywraith would write now, unless the file already holds
-/// it. Whether the file was changed; absent files are not created.
+/// Write the entry with its command brought up to date, unless it already is.
+/// Whether the file was changed; a file that does not exist is not created.
 fn rewrite_autostart_entry(
     path: &Path,
     launch_words: &[String],
-    icon: &str,
+    inside_flatpak: bool,
 ) -> std::io::Result<bool> {
     let Ok(current) = std::fs::read_to_string(path) else {
         return Ok(false);
     };
-    let wanted = autostart_entry(launch_words, icon);
-    if current == wanted {
+    let Some(updated) = repaired_entry(&current, launch_words, inside_flatpak) else {
         return Ok(false);
-    }
-    std::fs::write(path, wanted)?;
+    };
+    std::fs::write(path, updated)?;
     Ok(true)
 }
 
-/// Whether the autostart entry is ours and was written before entries started
-/// Copywraith in the background. A start without a command is then the login
-/// start, which must not open the popup; the entry is brought up to date
-/// during this start.
+/// Whether a start without a command has to be taken as the login start, which
+/// must not open the popup. The entry's command is brought up to date during
+/// this start.
 pub fn autostart_entry_opens_the_popup() -> bool {
     autostart_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .is_some_and(|entry| entry_opens_the_popup(&entry))
-}
-
-fn entry_opens_the_popup(entry: &str) -> bool {
-    if !entry.lines().any(|line| line == "Name=Copywraith") {
-        return false;
-    }
-    !entry
-        .lines()
-        .filter_map(|line| line.strip_prefix("Exec="))
-        .any(|command| {
-            command
-                .split(' ')
-                .any(|word| word == crate::START_IN_BACKGROUND)
-        })
-}
-
-// The popup is not wanted at login: the entry starts Copywraith for the tray.
-fn autostart_entry(launch_words: &[String], icon: &str) -> String {
-    let mut words = launch_words.to_vec();
-    words.push(crate::START_IN_BACKGROUND.to_string());
-    let exec: Vec<String> = words.iter().map(|word| exec_quote(word)).collect();
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=Copywraith\n\
-         Comment=Local-first clipboard manager\n\
-         Exec={}\n\
-         Icon={icon}\n\
-         Terminal=false\n\
-         Categories=Utility;\n\
-         X-GNOME-Autostart-enabled=true\n",
-        exec.join(" ")
-    )
-}
-
-/// Quote one word of a desktop entry's `Exec` line. `%` starts a field code
-/// there, and the file format takes one of two backslashes for itself.
-fn exec_quote(word: &str) -> String {
-    let word = word.replace('%', "%%");
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@+=,%".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        return word;
-    }
-    let mut quoted = String::from('"');
-    for c in word.chars() {
-        match c {
-            '"' | '`' | '$' => quoted.push_str(r"\\"),
-            '\\' => quoted.push_str(r"\\\"),
-            _ => {}
-        }
-        quoted.push(c);
-    }
-    quoted.push('"');
-    quoted
+        .is_some_and(|entry| opens_the_popup_at_login(&entry))
 }
 
 #[cfg(test)]
@@ -432,65 +377,25 @@ mod tests {
         );
     }
 
+    // How a command is repaired is tested with `autostart_entry`, on every
+    // desktop. Here only the file.
     #[test]
-    fn the_autostart_entry_names_a_command_the_desktop_can_run() {
-        let exec = |words: &[String]| {
-            autostart_entry(words, "copywraith")
-                .lines()
-                .find_map(|line| line.strip_prefix("Exec=").map(str::to_string))
-                .unwrap()
-        };
-        assert_eq!(
-            exec(&words(Some(APP_ID), None)),
-            "flatpak run ch.lkmc.copywraith --background"
-        );
-        assert_eq!(
-            exec(&["/usr/bin/copywraith".to_string()]),
-            "/usr/bin/copywraith --background"
-        );
-        assert_eq!(
-            exec(&words(None, Some("/home/me/My Apps/100% Copy.AppImage"))),
-            "\"/home/me/My Apps/100%% Copy.AppImage\" --background"
-        );
-        assert_eq!(exec_quote(r#"/a "b" $c \d"#), r#""/a \\"b\\" \\$c \\\\d""#);
-    }
-
-    #[test]
-    fn only_an_old_entry_of_ours_opens_the_popup_at_login() {
-        // Written by versions before the entry had the background argument.
-        let old = "[Desktop Entry]\nType=Application\nName=Copywraith\nExec=/usr/bin/copywraith\n";
-        assert!(entry_opens_the_popup(old));
-
-        let current = autostart_entry(&["/usr/bin/copywraith".to_string()], "copywraith");
-        assert!(!entry_opens_the_popup(&current));
-
-        // Somebody else's entry is not mistaken for ours.
-        assert!(!entry_opens_the_popup(
-            "[Desktop Entry]\nName=Other\nExec=copywraith\n"
-        ));
-    }
-
-    #[test]
-    fn an_entry_that_names_another_copy_is_rewritten_once() {
+    fn the_file_is_changed_once_and_never_created() {
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path().join(AUTOSTART_FILE);
-        let old = autostart_entry(
-            &["/home/me/Downloads/Copywraith.AppImage".to_string()],
-            "copywraith",
-        );
-        let now = words(None, Some("/home/me/Apps/Copywraith.AppImage"));
-
-        // Without an entry nothing is written: "Start at login" is off.
-        assert!(!rewrite_autostart_entry(&entry, &now, "copywraith").unwrap());
+        assert!(!rewrite_autostart_entry(&entry, &words(None, None), false).unwrap());
         assert!(!entry.exists());
 
-        std::fs::write(&entry, &old).unwrap();
-        assert!(rewrite_autostart_entry(&entry, &now, "copywraith").unwrap());
+        std::fs::write(
+            &entry,
+            "[Desktop Entry]\nName=Copywraith\nExec=copywraith\n",
+        )
+        .unwrap();
+        assert!(rewrite_autostart_entry(&entry, &words(None, None), false).unwrap());
         assert_eq!(
             std::fs::read_to_string(&entry).unwrap(),
-            autostart_entry(&now, "copywraith")
+            "[Desktop Entry]\nName=Copywraith\nExec=copywraith --background\n"
         );
-        // An entry that is already right is left alone.
-        assert!(!rewrite_autostart_entry(&entry, &now, "copywraith").unwrap());
+        assert!(!rewrite_autostart_entry(&entry, &words(None, None), false).unwrap());
     }
 }
