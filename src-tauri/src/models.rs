@@ -32,6 +32,15 @@ pub struct Settings {
     pub shortcut_paste_plaintext: String,
     #[serde(default)]
     pub shizuku_clipboard_enabled: bool,
+    /// Delete unstarred clips last copied more than this many days ago; 0 keeps them forever.
+    #[serde(default)]
+    pub retention_max_age_days: u32,
+    /// Keep at most this many unstarred clips; 0 means no limit.
+    #[serde(default)]
+    pub retention_max_entries: u32,
+    /// Keep unstarred payload bytes at or below this budget; 0 means no limit.
+    #[serde(default)]
+    pub retention_max_bytes: u64,
 }
 
 impl Default for Settings {
@@ -44,8 +53,48 @@ impl Default for Settings {
             shortcut_starred_popup: "CmdOrCtrl+Shift+B".to_string(),
             shortcut_paste_plaintext: "CmdOrCtrl+Shift+Alt+V".to_string(),
             shizuku_clipboard_enabled: false,
+            retention_max_age_days: 0,
+            retention_max_entries: 0,
+            retention_max_bytes: 0,
         }
     }
+}
+
+/// Local history retention limits. Zero disables the corresponding limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionLimits {
+    pub max_age_days: u32,
+    pub max_entries: u32,
+    pub max_bytes: u64,
+}
+
+impl RetentionLimits {
+    pub fn is_disabled(&self) -> bool {
+        self.max_age_days == 0 && self.max_entries == 0 && self.max_bytes == 0
+    }
+}
+
+impl Settings {
+    pub fn retention_limits(&self) -> RetentionLimits {
+        RetentionLimits {
+            max_age_days: self.retention_max_age_days,
+            max_entries: self.retention_max_entries,
+            max_bytes: self.retention_max_bytes,
+        }
+    }
+}
+
+/// Exact result of a retention preview or cleanup.
+///
+/// Starred clips are excluded from the candidate set and never counted against
+/// a limit, so they are always kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionSummary {
+    pub removed_entries: u32,
+    pub removed_bytes: u64,
+    pub kept_unstarred_entries: u32,
+    pub kept_unstarred_bytes: u64,
+    pub kept_starred_entries: u32,
 }
 
 /// How Copywraith's global shortcuts are bound, for display in Settings.

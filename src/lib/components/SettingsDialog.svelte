@@ -4,9 +4,10 @@
 	import { TauriService } from '#lib/tauri.ts';
 	import { isMobile } from '#lib/util/platform.ts';
 	import { notify } from '#lib/util/notifications.ts';
-	import { onMount } from 'svelte';
-	import type { ShortcutStatus } from '#lib/types.ts';
+	import { onMount, tick } from 'svelte';
+	import type { RetentionLimits, RetentionSummary, ShortcutStatus } from '#lib/types.ts';
 	import { bearerPasswordProblem } from '#lib/util/password.ts';
+	import { loadEntries } from '#lib/util/clipboardStore.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -30,6 +31,14 @@
 	// not the usual in-process grab (i.e. on a Wayland session).
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
 	let showLicenses = $state(false);
+	let retentionMaxAgeDays = $state<number | null>(0);
+	let retentionMaxEntries = $state<number | null>(0);
+	let retentionMaxMb = $state<number | null>(0);
+	let retentionPreview = $state<RetentionSummary | null>(null);
+	let retentionApplied = $state('');
+	let retentionError = $state('');
+	let retentionBusy = $state(false);
+	let retentionSummaryEl = $state<HTMLDivElement | undefined>();
 
 	onMount(() => {
 		void loadSettings();
@@ -47,6 +56,12 @@
 			shortcutStarredPopup = settings.shortcut_starred_popup;
 			shortcutPastePlaintext = settings.shortcut_paste_plaintext;
 			shizukuClipboardEnabled = settings.shizuku_clipboard_enabled;
+			retentionMaxAgeDays = settings.retention_max_age_days;
+			retentionMaxEntries = settings.retention_max_entries;
+			retentionMaxMb = Math.round(settings.retention_max_bytes / (1024 * 1024));
+			retentionPreview = null;
+			retentionApplied = '';
+			retentionError = '';
 			if ($isMobile) {
 				void refreshShizukuStatus();
 			} else {
@@ -85,7 +100,10 @@
 				shortcut_toggle_popup: shortcutTogglePopup,
 				shortcut_starred_popup: shortcutStarredPopup,
 				shortcut_paste_plaintext: shortcutPastePlaintext,
-				shizuku_clipboard_enabled: shizukuClipboardEnabled
+				shizuku_clipboard_enabled: shizukuClipboardEnabled,
+				retention_max_age_days: currentRetentionLimits().max_age_days,
+				retention_max_entries: currentRetentionLimits().max_entries,
+				retention_max_bytes: currentRetentionLimits().max_bytes
 			});
 			if (!$isMobile) {
 				await TauriService.reregisterShortcuts();
@@ -103,6 +121,7 @@
 			void TauriService.syncNow().catch((e) => {
 				console.error('Failed to refresh sync status after saving settings:', e);
 			});
+			void loadEntries();
 			notify('success', 'Settings saved');
 			onclose();
 		} catch (e) {
@@ -194,6 +213,86 @@
 
 	function normalizeServerUrl(url: string) {
 		return url.trim().replace(/\/+$/, '');
+	}
+
+	function currentRetentionLimits(): RetentionLimits {
+		const days = Math.max(0, Math.floor(retentionMaxAgeDays ?? 0));
+		const entries = Math.max(0, Math.floor(retentionMaxEntries ?? 0));
+		const mb = Math.max(0, retentionMaxMb ?? 0);
+		return {
+			max_age_days: days,
+			max_entries: entries,
+			max_bytes: Math.round(mb * 1024 * 1024)
+		};
+	}
+
+	function clearRetentionPreview() {
+		retentionPreview = null;
+		retentionApplied = '';
+		retentionError = '';
+	}
+
+	function formatBytes(bytes: number): string {
+		if (bytes < 1024) return `${bytes} B`;
+		const units = ['KB', 'MB', 'GB'];
+		let value = bytes;
+		let index = -1;
+		do {
+			value /= 1024;
+			index += 1;
+		} while (value >= 1024 && index < units.length - 1);
+		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+	}
+
+	function formatRetentionPreview(summary: RetentionSummary, limits: RetentionLimits): string {
+		if (limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0) {
+			return `No limits set. ${summary.kept_starred_entries} starred clips stay and nothing is removed automatically.`;
+		}
+		const removed =
+			summary.removed_entries === 0
+				? 'Nothing would be removed right now.'
+				: `Would remove ${summary.removed_entries} unstarred clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
+		return `${removed} ${summary.kept_starred_entries} starred clip${summary.kept_starred_entries === 1 ? ' stays' : 's stay'} and ${summary.kept_unstarred_entries} unstarred clip${summary.kept_unstarred_entries === 1 ? ' remains' : 's remain'} (${formatBytes(summary.kept_unstarred_bytes)}).${retentionApplied ? ` ${retentionApplied}` : ''}`;
+	}
+
+	async function handlePreviewRetention() {
+		if (retentionBusy) return;
+		retentionBusy = true;
+		retentionError = '';
+		retentionApplied = '';
+		try {
+			retentionPreview = await TauriService.previewRetention(currentRetentionLimits());
+			await tick();
+			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
+		} catch (e) {
+			console.error('Failed to preview retention:', e);
+			retentionError = 'The cleanup preview could not be loaded.';
+		} finally {
+			retentionBusy = false;
+		}
+	}
+
+	async function handleApplyRetention() {
+		if (retentionBusy) return;
+		retentionBusy = true;
+		retentionError = '';
+		retentionApplied = '';
+		try {
+			const summary = await TauriService.applyRetention(currentRetentionLimits());
+			retentionPreview = summary;
+			retentionApplied =
+				summary.removed_entries === 0
+					? 'Nothing was removed.'
+					: `Removed ${summary.removed_entries} clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
+			await loadEntries();
+			await tick();
+			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
+		} catch (e) {
+			console.error('Failed to apply retention:', e);
+			retentionError = 'The cleanup could not be completed.';
+		} finally {
+			retentionBusy = false;
+		}
 	}
 
 	/// Returns an error message if the URL is malformed, or null if it's valid.
@@ -384,6 +483,69 @@
 		{/if}
 
 		<div class="section-divider"></div>
+		<div class="section-label">History Limits</div>
+		<div class="field-hint">
+			Remove old unstarred clips by age, count, or total payload size. Starred clips are always
+			kept and do not count against these limits. 0 means no limit. Saving applies limits right
+			away; cleanup also runs at launch and after new clips.
+		</div>
+		<div class="retention-grid">
+			<div class="s7-form-group">
+				<label for="retention-days">Days</label>
+				<input
+					id="retention-days"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxAgeDays}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+			<div class="s7-form-group">
+				<label for="retention-entries">Max clips</label>
+				<input
+					id="retention-entries"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxEntries}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+			<div class="s7-form-group">
+				<label for="retention-mb">Max MB</label>
+				<input
+					id="retention-mb"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxMb}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+		</div>
+		<div class="settings-actions inline-actions">
+			<Button onclick={handlePreviewRetention} disabled={retentionBusy}>Preview Cleanup</Button>
+			<Button
+				onclick={handleApplyRetention}
+				disabled={retentionBusy || !retentionPreview || retentionPreview.removed_entries === 0}
+			>
+				{retentionBusy ? 'Working...' : 'Clean Up Now'}
+			</Button>
+		</div>
+		{#if retentionError}
+			<div class="field-error" role="alert">{retentionError}</div>
+		{/if}
+		{#if retentionPreview}
+			<div class="retention-summary" role="status" bind:this={retentionSummaryEl}>
+				{formatRetentionPreview(retentionPreview, currentRetentionLimits())}
+			</div>
+		{/if}
+
+		<div class="section-divider"></div>
 		<div class="section-label">About</div>
 		<div class="field-hint">
 			Copywraith's own code is public domain (Unlicense). Bundled third-party components keep
@@ -461,6 +623,31 @@
 		font-size: 10px;
 		color: #888;
 		line-height: 1.3;
+	}
+
+	.retention-grid {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.retention-grid :global(.s7-form-group) {
+		min-width: 0;
+	}
+
+	.retention-summary {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.35;
+		color: #333;
+	}
+
+	.mobile .retention-summary {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 8px;
 	}
 
 	.shortcut-status {

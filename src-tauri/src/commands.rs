@@ -4,7 +4,7 @@ use tauri::{Emitter, State};
 #[cfg(target_os = "android")]
 use tauri::Manager;
 
-use crate::models::{EntryForFrontend, Settings};
+use crate::models::{EntryForFrontend, RetentionLimits, RetentionSummary, Settings};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -993,6 +993,28 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 }
 
 #[tauri::command]
+pub async fn preview_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .preview_retention_at(chrono::Utc::now(), &limits)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .apply_retention_at(chrono::Utc::now(), &limits)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
     let previous = state.storage.get_settings();
     state
@@ -1009,6 +1031,16 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // install its watermark against the new one, with no reset left to clear it.
     if sync::server_endpoints_changed(&previous, &settings) {
         state.sync_client.reset_pull_cursor(&state.storage);
+    }
+
+    if let Err(error) = state
+        .storage
+        .apply_configured_retention_at(chrono::Utc::now())
+    {
+        log::warn!(
+            "Failed to apply local retention limits after saving settings: {}",
+            error
+        );
     }
 
     Ok(())

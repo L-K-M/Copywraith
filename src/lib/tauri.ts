@@ -1,5 +1,5 @@
 import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/core';
-import type { ClipboardEntry, Settings, ShortcutStatus } from './types';
+import type { ClipboardEntry, RetentionLimits, RetentionSummary, Settings, ShortcutStatus } from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
 
@@ -98,6 +98,14 @@ export class TauriService {
 
 	static async updateSettings(settings: Settings): Promise<void> {
 		await invoke('update_settings', { settings });
+	}
+
+	static async previewRetention(limits: RetentionLimits): Promise<RetentionSummary> {
+		return await invoke('preview_retention', { limits });
+	}
+
+	static async applyRetention(limits: RetentionLimits): Promise<RetentionSummary> {
+		return await invoke('apply_retention', { limits });
 	}
 
 	static async reregisterShortcuts(): Promise<void> {

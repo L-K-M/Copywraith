@@ -25,6 +25,23 @@ export interface Settings {
 	shortcut_starred_popup: string;
 	shortcut_paste_plaintext: string;
 	shizuku_clipboard_enabled: boolean;
+	retention_max_age_days: number;
+	retention_max_entries: number;
+	retention_max_bytes: number;
+}
+
+export interface RetentionLimits {
+	max_age_days: number;
+	max_entries: number;
+	max_bytes: number;
+}
+
+export interface RetentionSummary {
+	removed_entries: number;
+	removed_bytes: number;
+	kept_unstarred_entries: number;
+	kept_unstarred_bytes: number;
+	kept_starred_entries: number;
 }
 
 /** One command a user can bind by hand when the app cannot bind it itself. */
