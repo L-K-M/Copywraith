@@ -406,8 +406,9 @@
 	}
 
 	/*
-	 * One line per row, with a fixed line box so rows containing emoji keep the
-	 * same height and rhythm as plain text.
+	 * Desktop text rows use one line with a fixed line box so rows containing
+	 * emoji keep the same height and rhythm as plain text. Mobile-specific
+	 * sizing lives in the .entry-row.mobile rules below.
 	 */
 	.text-preview {
 		flex: 1;
@@ -416,6 +417,9 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		font-size: 24px;
+	}
+
+	.entry-row:not(.mobile) .text-preview {
 		line-height: 18px;
 		height: 18px;
 	}
