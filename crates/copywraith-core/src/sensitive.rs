@@ -219,6 +219,9 @@ fn looks_like_assignment_secret(value: &str, quoted: bool) -> bool {
     if quoted {
         return true;
     }
+    if value.chars().count() < 4 {
+        return false;
+    }
 
     // Code-shaped expressions, not passwords with punctuation.
     if value.starts_with("${") || value.starts_with("$(") {
@@ -227,7 +230,7 @@ fn looks_like_assignment_secret(value: &str, quoted: bool) -> bool {
     if is_upper_env_var(value) {
         return false;
     }
-    if looks_like_code_expression(value, &lower) {
+    if looks_like_code_expression(value) {
         return false;
     }
     true
@@ -253,11 +256,17 @@ fn is_upper_env_var(value: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-fn looks_like_code_expression(value: &str, lower: &str) -> bool {
+fn looks_like_code_expression(value: &str) -> bool {
+    // Trailing commas, semicolons and question marks appear around struct
+    // fields, calls and TypeScript annotations; they do not make a value a
+    // password.
+    let trimmed = value.trim_end_matches(|c| matches!(c, ',' | ';' | '?'));
+    let lower = trimmed.to_lowercase();
+
     // `Option<String>`, `Vec<u8>`, etc.
-    if let Some(open) = value.find('<') {
-        if value.ends_with('>') && !value.contains(char::is_whitespace) {
-            let prefix = &value[..open];
+    if let Some(open) = trimmed.find('<') {
+        if trimmed.ends_with('>') && !trimmed.contains(char::is_whitespace) {
+            let prefix = &trimmed[..open];
             let mut chars = prefix.chars();
             if chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
                 && prefix
@@ -270,7 +279,6 @@ fn looks_like_code_expression(value: &str, lower: &str) -> bool {
     }
 
     // `parse(input)`, `env::var("API_KEY")`, `getpass.getpass()`, `foo()?`.
-    let trimmed = value.trim_end_matches(|c| matches!(c, ';' | '?'));
     if trimmed.ends_with(')') {
         if let Some(open) = trimmed.find('(') {
             let prefix = &trimmed[..open];
@@ -432,10 +440,12 @@ fn is_mnemonic_phrase(phrase: &str, bare: bool) -> bool {
     };
     if bare {
         // Only English BIP-39 phrases are detected without a label; other
-        // languages need one of the labels above.
-        return words
-            .iter()
-            .all(|word| BIP39_ENGLISH.binary_search(word).is_ok());
+        // languages need one of the labels above. Phone keyboards may
+        // capitalise the first word.
+        return words.iter().all(|word| {
+            let lower = word.to_ascii_lowercase();
+            BIP39_ENGLISH.binary_search(&lower.as_str()).is_ok()
+        });
     }
     words.iter().all(|word| {
         let len = word.chars().count();
@@ -902,7 +912,11 @@ mod tests {
             "password = hash_password(password)",
             "api_key = env::var(\"API_KEY\")",
             "token: Option<String>",
+            "token: Option<String>,",
             "password: required",
+            "token: 5",
+            "password: no",
+            "The secret: be kind",
             "password: $PASSWORD",
             "api_key: ${API_KEY}",
             "Password: ********",
@@ -1052,6 +1066,9 @@ mod tests {
         }
         assert!(contains_sensitive_data(
             "1. abandon 2. ability 3. able 4. about 5. above 6. absent 7. absorb 8. abstract 9. absurd 10. abuse 11. access 12. accident"
+        ));
+        assert!(contains_sensitive_data(
+            "Abandon ability able about above absent absorb abstract absurd abuse access accident"
         ));
         assert!(contains_sensitive_data(
             "1. abandon\n2. ability\n3. able\n4. about\n5. above\n6. absent\n7. absorb\n8. abstract\n9. absurd\n10. abuse\n11. access\n12. accident"
