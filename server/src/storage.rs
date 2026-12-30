@@ -362,8 +362,11 @@ fn decrypt_entry_text_fields(entry: &mut ClipboardEntry, dek: &[u8; 32]) -> anyh
     entry.flavors.text_plain = decrypt_optional_text(dek, entry.flavors.text_plain.take())?;
     entry.flavors.text_html = decrypt_optional_text(dek, entry.flavors.text_html.take())?;
     entry.flavors.text_rtf = decrypt_optional_text(dek, entry.flavors.text_rtf.take())?;
-    entry.sensitive |= entry.resolved_flavors().contains_sensitive_data();
 
+    // row_to_entry parses file_list from the stored (possibly encrypted)
+    // text_content before decryption. Discard that derived list so
+    // merge_legacy rebuilds it from the decrypted file names.
+    entry.flavors.file_list = None;
     entry.flavors = entry
         .flavors
         .clone()
@@ -372,6 +375,7 @@ fn decrypt_entry_text_fields(entry: &mut ClipboardEntry, dek: &[u8; 32]) -> anyh
         .text_content
         .clone()
         .or_else(|| entry.flavors.to_legacy_text_content(entry.content_type));
+    entry.sensitive |= entry.flavors.contains_sensitive_data();
 
     Ok(())
 }
@@ -1447,6 +1451,118 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
             .parse()
             .unwrap_or_else(|_| Utc::now()),
     })
+}
+
+#[cfg(test)]
+mod file_clip_tests {
+    use super::*;
+
+    const DEK: [u8; 32] = [12; 32];
+
+    fn add_file(storage: &Storage, paths: &[&str]) -> String {
+        let flavors = ClipboardFlavors {
+            file_list: Some(paths.iter().map(|path| path.to_string()).collect()),
+            ..Default::default()
+        };
+        let hash = flavors.payload_hash(ContentType::File, None);
+        storage
+            .create_entry(
+                ContentType::File,
+                &flavors,
+                None,
+                None,
+                None,
+                &hash,
+                Some(&DEK),
+            )
+            .unwrap()
+            .0
+            .id
+    }
+
+    #[test]
+    fn encrypted_file_clip_names_survive_decryption_in_single_list_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let paths = ["/tmp/My Report.pdf", "/tmp/Prüfung.docx"];
+        let id = add_file(&storage, &paths);
+
+        let raw: String = Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .query_row(
+                "SELECT text_content FROM entries WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            raw.starts_with("ENC:1:"),
+            "file names must be stored encrypted"
+        );
+
+        let single = storage.get_entry(&id, Some(&DEK)).unwrap().unwrap();
+        assert_eq!(
+            single.text_content.as_deref(),
+            Some("/tmp/My Report.pdf\n/tmp/Prüfung.docx")
+        );
+        assert_eq!(
+            single.flavors.file_list,
+            Some(vec![
+                "/tmp/My Report.pdf".to_string(),
+                "/tmp/Prüfung.docx".to_string()
+            ])
+        );
+        assert!(!single.sensitive);
+
+        let (listed, total) = storage
+            .list_entries(
+                10,
+                0,
+                None,
+                None,
+                Some(ContentType::File),
+                false,
+                None,
+                Some(&DEK),
+            )
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(listed[0].flavors.file_list, single.flavors.file_list);
+
+        for term in ["Prüfung", "My Report"] {
+            let (found, total) = storage
+                .list_entries(10, 0, None, None, None, false, Some(term), Some(&DEK))
+                .unwrap();
+            assert_eq!(total, 1, "search for {term:?}");
+            assert_eq!(found[0].id, id);
+            assert_eq!(found[0].flavors.file_list, single.flavors.file_list);
+        }
+    }
+
+    #[test]
+    fn file_clip_sensitivity_comes_from_decrypted_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let paths = ["/tmp/4111 1111 1111 1111 receipt.pdf", "/tmp/Prüfung.docx"];
+        let id = add_file(&storage, &paths);
+        Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entries SET sensitive = 0 WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+
+        let single = storage.get_entry(&id, Some(&DEK)).unwrap().unwrap();
+        assert!(single.sensitive);
+        assert_eq!(
+            single.flavors.file_list,
+            Some(vec![
+                "/tmp/4111 1111 1111 1111 receipt.pdf".to_string(),
+                "/tmp/Prüfung.docx".to_string()
+            ])
+        );
+    }
 }
 
 #[cfg(test)]

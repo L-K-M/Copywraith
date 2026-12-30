@@ -1566,6 +1566,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_clip_names_are_decrypted_in_list_and_detail_responses() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let paths = vec![
+            "/tmp/My Report.pdf".to_string(),
+            "/tmp/Prüfung.docx".to_string(),
+        ];
+        let flavors = ClipboardFlavors {
+            file_list: Some(paths.clone()),
+            ..Default::default()
+        };
+        let content_hash = flavors.payload_hash(ContentType::File, None);
+        let (entry, _) = storage
+            .create_entry(
+                ContentType::File,
+                &flavors,
+                None,
+                None,
+                None,
+                &content_hash,
+                Some(&dek),
+            )
+            .unwrap();
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !text.contains("ENC:"),
+            "list response leaked ciphertext: {text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let listed = &json["entries"][0];
+        assert_eq!(
+            listed["text_content"],
+            "/tmp/My Report.pdf\n/tmp/Prüfung.docx"
+        );
+        assert_eq!(listed["flavors"]["file_list"], serde_json::json!(paths));
+
+        let response = app
+            .oneshot(
+                Request::get(format!("/entries/{}", entry.id))
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !text.contains("ENC:"),
+            "detail response leaked ciphertext: {text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json["text_content"],
+            "/tmp/My Report.pdf\n/tmp/Prüfung.docx"
+        );
+        assert_eq!(json["flavors"]["file_list"], serde_json::json!(paths));
+    }
+
+    #[tokio::test]
     async fn an_existing_encrypted_server_cleans_plaintext_after_the_first_authorized_request() {
         use axum::body::Body;
         use axum::http::{header, Request, StatusCode};
