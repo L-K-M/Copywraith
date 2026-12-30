@@ -1404,7 +1404,7 @@ impl SyncClient {
                 "Skipping remote entry {} with no text, files or picture",
                 remote.entry.id
             );
-            return Ok(false);
+            return Ok(IngestOutcome::Gone);
         }
 
         let content_hash = if let Some(hash) = remote.entry.blob_hash.as_deref() {
@@ -1945,7 +1945,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_str(&body).unwrap());
-                let response = json_response("201 Created", "{}");
+                let response = json_response("201 Created", CREATED_ENTRY_REPLY);
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.shutdown().await;
             }
@@ -2160,7 +2160,7 @@ mod tests {
             read_request(&mut socket).await;
             let _ = arrived_tx.send(());
             let _ = release_rx.await;
-            let response = json_response("200 OK", "{}");
+            let response = json_response("200 OK", CREATED_ENTRY_REPLY);
             let _ = socket.write_all(response.as_bytes()).await;
             let _ = socket.shutdown().await;
         });
