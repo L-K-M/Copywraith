@@ -11,6 +11,87 @@ use crate::models::Settings;
 const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at";
 
+/// Prefix of in-progress blob writes waiting for an atomic rename.
+const BLOB_TEMP_PREFIX: &str = ".tmp-";
+
+/// How old a leftover temporary blob must be before a new storage open deletes
+/// it. Another process may still be writing its own temporary file, so fresh
+/// files are left alone.
+const STALE_BLOB_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Write `data` through a unique temporary file in the destination directory,
+/// flush it, and rename it into place.
+///
+/// Kept as a standalone helper to match the server's `write_file_atomic` name
+/// and step order for a later shared implementation.
+fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(format!("{}{}", BLOB_TEMP_PREFIX, Ulid::generate()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // std::fs::rename replaces an existing destination on every supported
+    // platform, so a corrupt file at the final path is replaced atomically.
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // Best effort: make the new directory entry durable too. Some filesystems
+    // refuse fsync on a directory; the file itself is already flushed above.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Remove temporary blob files left behind by a crashed process. Only stale
+/// files are removed so a second process's in-flight write is never touched.
+fn remove_stale_blob_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(BLOB_TEMP_PREFIX) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > STALE_BLOB_TEMP_AGE)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct LocalStorage {
     db: Mutex<Connection>,
     blob_dir: std::path::PathBuf,
@@ -165,6 +246,7 @@ impl LocalStorage {
             std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
             std::fs::set_permissions(&blob_dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        remove_stale_blob_temp_files(&blob_dir);
 
         let conn = Connection::open(&db_path)?;
         #[cfg(unix)]
@@ -410,55 +492,7 @@ impl LocalStorage {
             return Ok((Some(hash), Some(data.len() as u64)));
         }
 
-        let temp_path = self.blob_dir.join(format!(".tmp-{}", Ulid::generate()));
-        let write_result = (|| -> std::io::Result<()> {
-            use std::io::Write;
-
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error.into());
-        }
-
-        match std::fs::rename(&temp_path, &blob_path) {
-            Ok(()) => {}
-            Err(rename_error) if blob_path.exists() => {
-                // Windows cannot rename over an existing file. The existing
-                // file was already found invalid above, so remove it first.
-                if let Err(remove_error) = std::fs::remove_file(&blob_path) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow::anyhow!(
-                        "Failed to replace corrupt blob {}: {} (rename failed: {})",
-                        hash,
-                        remove_error,
-                        rename_error
-                    ));
-                }
-                if let Err(error) = std::fs::rename(&temp_path, &blob_path) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(error.into());
-                }
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(error.into());
-            }
-        }
-
-        // Best effort: make the new directory entry durable too. Some
-        // filesystems refuse fsync on a directory; the file itself is already
-        // flushed above.
-        #[cfg(unix)]
-        if let Ok(dir) = std::fs::File::open(&self.blob_dir) {
-            let _ = dir.sync_all();
-        }
+        write_file_atomic(&blob_path, data)?;
 
         Ok((Some(hash), Some(data.len() as u64)))
     }
@@ -1374,5 +1408,35 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec![hash]);
+    }
+
+    #[test]
+    fn opening_storage_removes_only_stale_blob_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let stale = blob_dir.join(".tmp-stale");
+        let fresh = blob_dir.join(".tmp-fresh");
+        let real_blob = blob_dir.join("not-a-temp-file");
+        std::fs::write(&stale, b"left by a crashed write").unwrap();
+        std::fs::write(&fresh, b"another process is writing").unwrap();
+        std::fs::write(&real_blob, b"a real blob").unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - STALE_BLOB_TEMP_AGE * 2),
+        )
+        .unwrap();
+        drop(file);
+
+        let _storage = LocalStorage::new(dir.path()).unwrap();
+
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(real_blob.exists());
     }
 }
