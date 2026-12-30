@@ -27,16 +27,17 @@ pub fn start_frontmost_app_cache(app: &tauri::AppHandle) {
         .name("frontmost-app-cache".into())
         .spawn(move || {
             loop {
-                if let Some(name) = detect_frontmost_app_name() {
+                // Only the native workspace lookup runs here. It returns None
+                // when Copywraith itself is frontmost or the lookup fails, so
+                // the cache retains the last real app without spawning
+                // osascript once per second while the popup is focused.
+                if let Some(name) = frontmost_name_for_cache(native_frontmost()) {
                     let state = app_handle.state::<crate::AppState>();
                     let lock_result = state.last_focused_app.lock();
                     if let Ok(mut slot) = lock_result {
                         *slot = Some(name);
                     }
                 }
-                // detect_frontmost_app_name returns None when Copywraith itself
-                // is frontmost (filtered by sanitize_target_app_name), so the
-                // cache naturally retains the last real app during popup display.
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         })
@@ -346,13 +347,74 @@ fn preferred_paste_target(_app: &tauri::AppHandle) -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeFrontmost {
+    Name(String),
+    /// Copywraith's own popup (or a helper of it) is frontmost.
+    SelfApp,
+    /// NSWorkspace could not name the frontmost application.
+    Unavailable,
+}
+
 #[cfg(target_os = "macos")]
 fn detect_frontmost_app_name() -> Option<String> {
-    detect_frontmost_app_name_native().or_else(detect_frontmost_app_name_via_osascript)
+    resolve_frontmost_name(native_frontmost(), detect_frontmost_app_name_via_osascript)
 }
 
 #[cfg(target_os = "macos")]
 fn detect_frontmost_app_name_native() -> Option<String> {
+    match native_frontmost() {
+        NativeFrontmost::Name(name) => Some(name),
+        NativeFrontmost::SelfApp | NativeFrontmost::Unavailable => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_native_frontmost(name: &str) -> NativeFrontmost {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return NativeFrontmost::Unavailable;
+    }
+    if is_copywraith_app_name(trimmed) {
+        NativeFrontmost::SelfApp
+    } else {
+        NativeFrontmost::Name(trimmed.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_copywraith_app_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("copywraith")
+}
+
+/// What the one-second source-app cache should store. Copywraith being
+/// frontmost is not a lookup failure, so it must not trigger a fallback.
+#[cfg(any(target_os = "macos", test))]
+fn frontmost_name_for_cache(lookup: NativeFrontmost) -> Option<String> {
+    match lookup {
+        NativeFrontmost::Name(name) => Some(name),
+        NativeFrontmost::SelfApp | NativeFrontmost::Unavailable => None,
+    }
+}
+
+/// Use the AppleScript fallback only when NSWorkspace could not answer. On a
+/// shortcut while the popup is already frontmost, NSWorkspace names Copywraith
+/// and the fallback must not run.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_frontmost_name(
+    lookup: NativeFrontmost,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match lookup {
+        NativeFrontmost::Name(name) => Some(name),
+        NativeFrontmost::SelfApp => None,
+        NativeFrontmost::Unavailable => fallback(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_frontmost() -> NativeFrontmost {
     use tauri_nspanel::objc::rc::autoreleasepool;
     use tauri_nspanel::objc::runtime::Object;
     use tauri_nspanel::objc::{class, msg_send, sel, sel_impl};
@@ -361,24 +423,21 @@ fn detect_frontmost_app_name_native() -> Option<String> {
     autoreleasepool(|| unsafe {
         let workspace: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
         if workspace.is_null() {
-            return None;
+            return NativeFrontmost::Unavailable;
         }
 
         let frontmost_application: *mut Object = msg_send![workspace, frontmostApplication];
         if frontmost_application.is_null() {
-            return None;
+            return NativeFrontmost::Unavailable;
         }
 
         let localized_name: *mut Object = msg_send![frontmost_application, localizedName];
         if localized_name.is_null() {
-            return None;
+            return NativeFrontmost::Unavailable;
         }
 
-        let app_name = (&*(localized_name as *mut NSString))
-            .as_str()
-            .trim()
-            .to_string();
-        sanitize_target_app_name(app_name)
+        let app_name = (&*(localized_name as *mut NSString)).as_str();
+        classify_native_frontmost(app_name)
     })
 }
 
@@ -400,14 +459,67 @@ fn detect_frontmost_app_name_via_osascript() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn sanitize_target_app_name(app_name: String) -> Option<String> {
-    let trimmed = app_name.trim();
-    if trimmed.is_empty() {
-        return None;
+    match classify_native_frontmost(&app_name) {
+        NativeFrontmost::Name(name) => Some(name),
+        NativeFrontmost::SelfApp | NativeFrontmost::Unavailable => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_frontmost_never_runs_the_apple_script_fallback() {
+        let mut fallback_calls = 0;
+        let result = resolve_frontmost_name(NativeFrontmost::SelfApp, || {
+            fallback_calls += 1;
+            Some("Copywraith".to_string())
+        });
+        assert_eq!(result, None);
+        assert_eq!(fallback_calls, 0);
+
+        let result = resolve_frontmost_name(NativeFrontmost::Name("Notes".into()), || {
+            fallback_calls += 1;
+            Some("Terminal".to_string())
+        });
+        assert_eq!(result.as_deref(), Some("Notes"));
+        assert_eq!(fallback_calls, 0);
+
+        let result = resolve_frontmost_name(NativeFrontmost::Unavailable, || {
+            fallback_calls += 1;
+            Some("Terminal".to_string())
+        });
+        assert_eq!(result.as_deref(), Some("Terminal"));
+        assert_eq!(fallback_calls, 1);
     }
 
-    if trimmed.to_ascii_lowercase().contains("copywraith") {
-        return None;
+    #[test]
+    fn native_lookup_classifies_self_other_and_unavailable() {
+        assert_eq!(
+            classify_native_frontmost("  Notes \n"),
+            NativeFrontmost::Name("Notes".into())
+        );
+        assert_eq!(
+            classify_native_frontmost("   "),
+            NativeFrontmost::Unavailable
+        );
+        for own in ["Copywraith", "copywraith", "Copywraith Dev"] {
+            assert_eq!(
+                classify_native_frontmost(own),
+                NativeFrontmost::SelfApp,
+                "{own}"
+            );
+        }
     }
 
-    Some(trimmed.to_string())
+    #[test]
+    fn cache_retains_previous_app_for_self_and_unavailable_lookups() {
+        assert_eq!(
+            frontmost_name_for_cache(NativeFrontmost::Name("Notes".into())).as_deref(),
+            Some("Notes")
+        );
+        assert_eq!(frontmost_name_for_cache(NativeFrontmost::SelfApp), None);
+        assert_eq!(frontmost_name_for_cache(NativeFrontmost::Unavailable), None);
+    }
 }
