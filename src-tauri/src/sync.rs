@@ -336,22 +336,15 @@ enum BlobFetch {
     EntryFailure(String),
 }
 
-/// What fetching one remembered failed entry's metadata did.
-enum RetryFetch {
-    Entry(Box<EntryResponse>),
-    Gone,
-    EntryFailure(String),
-    Rejected(ServerEndpoint, Rejection),
-}
-
 /// Delay before retrying one failed clip: 1 minute, 5 minutes, 30 minutes,
-/// then every 4 hours.
+/// 4 hours, then once a day.
 fn failed_entry_backoff(attempts: u32) -> chrono::Duration {
     let seconds = match attempts {
         0 | 1 => 60,
         2 => 5 * 60,
         3 => 30 * 60,
-        _ => 4 * 60 * 60,
+        4 => 4 * 60 * 60,
+        _ => 24 * 60 * 60,
     };
     chrono::Duration::seconds(seconds)
 }
@@ -372,6 +365,12 @@ const PAGE_SIZE: u32 = 100;
 /// nothing had changed. One entry is enough to learn whether anything is newer
 /// than the watermark; only then does the walk continue with full pages.
 const PROBE_PAGE_SIZE: u32 = 1;
+
+/// How many remembered failed clips a background pull retries at most.
+const BACKGROUND_RETRY_LIMIT: usize = 20;
+
+/// Stop retrying a clip after this many failed attempts and log it.
+const MAX_FAILED_ENTRY_ATTEMPTS: u32 = 10;
 
 pub struct SyncClient {
     http: reqwest::Client,
@@ -661,6 +660,7 @@ impl SyncClient {
     /// Ingest every entry of one page until `stop_at`. Entry-specific failures
     /// are remembered and counted as handled so the page can finish; a network
     /// or local failure stops the page and the pass.
+    #[allow(clippy::too_many_arguments)]
     async fn ingest_page_entries(
         &self,
         server_urls: &[ServerEndpoint],
@@ -668,6 +668,7 @@ impl SyncClient {
         page: &ListEntriesResponse,
         stop_at: Option<&(DateTime<Utc>, String)>,
         storage: &LocalStorage,
+        generation: u64,
         pulled: &mut usize,
     ) -> PageIngest {
         let mut reached_stop = false;
@@ -695,7 +696,8 @@ impl SyncClient {
                         remote.entry.id,
                         reason
                     );
-                    if let Err(e) = self.remember_failed_entry(storage, &remote.entry.id, &reason) {
+                    if let Err(e) = self.remember_failed_entry(storage, generation, remote, &reason)
+                    {
                         return PageIngest {
                             reached_stop: false,
                             error: Some(e),
@@ -718,181 +720,159 @@ impl SyncClient {
         }
     }
 
+    fn with_generation<T>(
+        &self,
+        generation: u64,
+        action: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let state = self.pull_state.lock().unwrap();
+        if state.generation != generation {
+            return Ok(None);
+        }
+        action().map(Some)
+    }
+
     fn remember_failed_entry(
         &self,
         storage: &LocalStorage,
-        entry_id: &str,
+        generation: u64,
+        remote: &EntryResponse,
         reason: &str,
     ) -> anyhow::Result<()> {
+        let entry_json = serde_json::to_string(remote)?;
         let now = Utc::now();
-        let dropped = storage.record_failed_sync_entry(entry_id, reason, now, |attempts| {
-            now + failed_entry_backoff(attempts)
+        let entry_id = remote.entry.id.clone();
+        let attempts = self.with_generation(generation, || {
+            let attempts = storage.record_failed_sync_entry(
+                &entry_id,
+                &entry_json,
+                reason,
+                now,
+                |attempts| now + failed_entry_backoff(attempts),
+            )?;
+            if attempts >= MAX_FAILED_ENTRY_ATTEMPTS {
+                storage.remove_failed_sync_entry(&entry_id)?;
+            }
+            Ok(attempts)
         })?;
-        if dropped > 0 {
-            log::warn!(
-                "Dropped {} oldest remembered failed sync entries (limit {})",
-                dropped,
-                crate::storage::MAX_FAILED_SYNC_ENTRIES
-            );
+        if let Some(attempts) = attempts {
+            if attempts >= MAX_FAILED_ENTRY_ATTEMPTS {
+                log::warn!(
+                    "Giving up retrying remote entry {} after {} failed attempts: {}",
+                    entry_id,
+                    attempts,
+                    reason
+                );
+            }
         }
         Ok(())
     }
 
-    /// Fetch one remembered failed entry's metadata for a retry.
-    async fn fetch_retry_entry(
+    fn remove_failed_entry(
         &self,
-        server_urls: &mut [ServerEndpoint],
-        api_key: &str,
+        storage: &LocalStorage,
+        generation: u64,
         entry_id: &str,
-    ) -> anyhow::Result<RetryFetch> {
-        let mut last_error: Option<anyhow::Error> = None;
-        let mut saw_gone = false;
-        let mut saw_failure: Option<String> = None;
-        let mut saw_unreadable = false;
-
-        for (index, endpoint) in server_urls.iter().enumerate() {
-            let url =
-                match reqwest::Url::parse(&format!("{}/api/entries/{}", endpoint.url, entry_id)) {
-                    Ok(url) => url,
-                    Err(e) => {
-                        last_error =
-                            Some(anyhow::anyhow!("Invalid URL for {}: {}", endpoint.url, e));
-                        continue;
-                    }
-                };
-            let mut request = self.http.get(url).timeout(PAGE_TIMEOUT);
-            if !api_key.is_empty() {
-                request = request.header("Authorization", format!("Bearer {}", api_key));
-            }
-
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(e) => {
-                    last_error = Some(anyhow::anyhow!(
-                        "Failed to fetch remote entry {} from {}: {}",
-                        entry_id,
-                        endpoint.url,
-                        e
-                    ));
-                    continue;
-                }
-            };
-            let status = response.status();
-            if status.is_success() {
-                match response.json::<EntryResponse>().await {
-                    Ok(entry) => {
-                        if index > 0 {
-                            server_urls.swap(0, index);
-                        }
-                        return Ok(RetryFetch::Entry(Box::new(entry)));
-                    }
-                    Err(e) => {
-                        saw_unreadable = true;
-                        last_error = Some(anyhow::anyhow!(
-                            "Unreadable entry reply for {} from {}: {}",
-                            entry_id,
-                            endpoint.url,
-                            e
-                        ));
-                        continue;
-                    }
-                }
-            }
-
-            if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
-                saw_gone = true;
-            } else if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Ok(RetryFetch::Rejected(
-                    endpoint.clone(),
-                    Rejection::from_status(status),
-                ));
-            } else {
-                saw_failure.get_or_insert(format!("server returned HTTP {status} for entry"));
-                last_error = Some(anyhow::anyhow!(
-                    "Server {} returned {} for entry {}",
-                    endpoint.url,
-                    status,
-                    entry_id
-                ));
-            }
-        }
-
-        if let Some(reason) = saw_failure {
-            return Ok(RetryFetch::EntryFailure(reason));
-        }
-        if saw_unreadable {
-            return Ok(RetryFetch::EntryFailure(
-                "unreadable entry reply".to_string(),
-            ));
-        }
-        if saw_gone {
-            return Ok(RetryFetch::Gone);
-        }
-        Err(last_error.unwrap_or_else(|| {
-            anyhow::anyhow!("Failed to fetch remembered remote entry {}", entry_id)
-        }))
+    ) -> anyhow::Result<()> {
+        self.with_generation(generation, || storage.remove_failed_sync_entry(entry_id))?;
+        Ok(())
     }
 
-    /// Retry remembered failed clips that are due now, or all of them when
-    /// Sync Now asks. A success or a 404 removes the record; another failure
-    /// pushes its next attempt back.
+    /// Retry remembered failed clips that are due now (or all of them when
+    /// Sync Now asks). Failures here only end the retry phase, not the pass.
     async fn retry_failed_entries(
         &self,
         server_urls: &mut [ServerEndpoint],
         api_key: &str,
         storage: &LocalStorage,
+        generation: u64,
         retry_all: bool,
         pulled: &mut usize,
-        active_endpoint: &mut Option<ServerEndpoint>,
-    ) -> anyhow::Result<Option<PullSyncResult>> {
+    ) {
         let due_by = if retry_all { None } else { Some(Utc::now()) };
-        let failed =
-            storage.list_failed_sync_entries(due_by, crate::storage::MAX_FAILED_SYNC_ENTRIES)?;
+        let limit = if retry_all {
+            crate::storage::MAX_FAILED_SYNC_ENTRIES
+        } else {
+            BACKGROUND_RETRY_LIMIT
+        };
+        let failed = match storage.list_failed_sync_entries(due_by, limit) {
+            Ok(failed) => failed,
+            Err(e) => {
+                log::warn!("Failed to read remembered failed sync entries: {}", e);
+                return;
+            }
+        };
         for entry in failed {
-            let entry_id = entry.entry_id;
+            if self.pull_state.lock().unwrap().generation != generation {
+                return;
+            }
+            let remote: EntryResponse = match serde_json::from_str(&entry.entry_json) {
+                Ok(remote) => remote,
+                Err(e) => {
+                    log::warn!(
+                        "Dropping unreadable remembered sync entry {}: {}",
+                        entry.entry_id,
+                        e
+                    );
+                    if let Err(e) = self.remove_failed_entry(storage, generation, &entry.entry_id) {
+                        log::warn!("Failed to remove remembered sync entry: {}", e);
+                        return;
+                    }
+                    continue;
+                }
+            };
             match self
-                .fetch_retry_entry(server_urls, api_key, &entry_id)
-                .await?
+                .ingest_remote_entry(server_urls, api_key, &remote, storage)
+                .await
             {
-                RetryFetch::Gone => {
-                    storage.remove_failed_sync_entry(&entry_id)?;
-                }
-                RetryFetch::EntryFailure(reason) => {
-                    log::warn!("Retry for remote entry {} failed: {}", entry_id, reason);
-                    self.remember_failed_entry(storage, &entry_id, &reason)?;
-                }
-                RetryFetch::Rejected(endpoint, rejection) => {
-                    return Ok(Some(PullSyncResult {
-                        pulled: *pulled,
-                        endpoint_status: SyncEndpointStatus::rejected(&endpoint, rejection),
-                    }));
-                }
-                RetryFetch::Entry(remote) => {
-                    if active_endpoint.is_none() {
-                        *active_endpoint = Some(server_urls[0].clone());
+                Ok(IngestOutcome::Inserted) => {
+                    *pulled += 1;
+                    if let Err(e) = self.remove_failed_entry(storage, generation, &entry.entry_id) {
+                        log::warn!(
+                            "Failed to remove retried sync entry {}: {}",
+                            entry.entry_id,
+                            e
+                        );
+                        return;
                     }
-                    match self
-                        .ingest_remote_entry(server_urls, api_key, &remote, storage)
-                        .await?
+                }
+                Ok(IngestOutcome::AlreadyPresent) | Ok(IngestOutcome::Gone) => {
+                    if let Err(e) = self.remove_failed_entry(storage, generation, &entry.entry_id) {
+                        log::warn!(
+                            "Failed to remove retried sync entry {}: {}",
+                            entry.entry_id,
+                            e
+                        );
+                        return;
+                    }
+                }
+                Ok(IngestOutcome::Failed(reason)) => {
+                    log::warn!(
+                        "Retry for remote entry {} failed: {}",
+                        entry.entry_id,
+                        reason
+                    );
+                    if let Err(e) =
+                        self.remember_failed_entry(storage, generation, &remote, &reason)
                     {
-                        IngestOutcome::Inserted => {
-                            *pulled += 1;
-                            storage.remove_failed_sync_entry(&entry_id)?;
-                        }
-                        IngestOutcome::AlreadyPresent | IngestOutcome::Gone => {
-                            storage.remove_failed_sync_entry(&entry_id)?;
-                        }
-                        IngestOutcome::Failed(reason) => {
-                            log::warn!("Retry for remote entry {} failed: {}", entry_id, reason);
-                            self.remember_failed_entry(storage, &entry_id, &reason)?;
-                        }
+                        log::warn!(
+                            "Failed to record retry for remote entry {}: {}",
+                            entry.entry_id,
+                            e
+                        );
+                        return;
                     }
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Retry for remote entry {} stopped retries: {}",
+                        entry.entry_id,
+                        e
+                    );
+                    return;
                 }
             }
         }
-        Ok(None)
     }
 
     pub async fn pull_new_entries(&self, storage: &LocalStorage) -> anyhow::Result<PullSyncResult> {
@@ -930,20 +910,6 @@ impl SyncClient {
         let api_key = settings.api_key;
         let mut pulled = 0usize;
         let mut active_endpoint: Option<ServerEndpoint> = None;
-
-        if let Some(result) = self
-            .retry_failed_entries(
-                &mut server_urls,
-                &api_key,
-                storage,
-                retry_all,
-                &mut pulled,
-                &mut active_endpoint,
-            )
-            .await?
-        {
-            return Ok(result);
-        }
 
         let (initialized, watermark, pending) = {
             let state = self.pull_state.lock().unwrap();
@@ -1006,6 +972,7 @@ impl SyncClient {
                         &page,
                         Some(&saved_top),
                         storage,
+                        generation,
                         &mut pulled,
                     )
                     .await;
@@ -1081,6 +1048,7 @@ impl SyncClient {
                     &page,
                     stop_at.as_ref(),
                     storage,
+                    generation,
                     &mut pulled,
                 )
                 .await;
@@ -1140,6 +1108,16 @@ impl SyncClient {
                 state.initialized = true;
             }
         }
+
+        self.retry_failed_entries(
+            &mut server_urls,
+            &api_key,
+            storage,
+            generation,
+            retry_all,
+            &mut pulled,
+        )
+        .await;
 
         let endpoint_status = active_endpoint
             .as_ref()
@@ -1526,6 +1504,7 @@ impl SyncClient {
                 Err(e) => {
                     let error_message = e.to_string();
                     last_error = Some(e.into());
+                    saw_entry_failure.get_or_insert("blob download interrupted".to_string());
                     if index + 1 < server_urls.len() {
                         log::debug!(
                             "Failed reading blob bytes for {} from {}: {} (trying fallback)",
@@ -2402,15 +2381,24 @@ mod partial_failure_tests {
         list: Vec<RecordedPull>,
         entry_gets: Vec<String>,
         blob_gets: Vec<String>,
+        events: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct ServerFaults {
+        blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        failing_blobs: Arc<Mutex<HashSet<String>>>,
+        gone_blobs: Arc<Mutex<HashSet<String>>>,
+        broken_blobs: Arc<Mutex<HashSet<String>>>,
     }
 
     /// A history server that also serves blob downloads and single-entry GETs,
-    /// can answer chosen blobs with HTTP 500 forever, can hold selected list
-    /// requests, and can cut off one list response after its headers.
+    /// can fail or break selected blobs, can hold selected list requests, and
+    /// can cut off one list response after its headers. Sensitive entries are
+    /// masked on the single-entry GET, like the real server does.
     async fn blob_history_server(
         history: Arc<Mutex<Vec<ClipboardEntry>>>,
-        blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-        failing_blobs: Arc<Mutex<HashSet<String>>>,
+        faults: ServerFaults,
         gates: Gates,
         arrived: tokio::sync::mpsc::UnboundedSender<usize>,
         truncate_at: Option<usize>,
@@ -2424,8 +2412,12 @@ mod partial_failure_tests {
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let history = history.clone();
-                let blobs = blobs.clone();
-                let failing_blobs = failing_blobs.clone();
+                let faults = ServerFaults {
+                    blobs: faults.blobs.clone(),
+                    failing_blobs: faults.failing_blobs.clone(),
+                    gone_blobs: faults.gone_blobs.clone(),
+                    broken_blobs: faults.broken_blobs.clone(),
+                };
                 let gates = gates.clone();
                 let arrived = arrived.clone();
                 let recorded = recorded.clone();
@@ -2446,7 +2438,11 @@ mod partial_failure_tests {
                         let before = query("before_updated_at")
                             .map(|updated_at| (updated_at, query("before_id").unwrap_or_default()));
                         let index = count.fetch_add(1, Ordering::SeqCst) + 1;
-                        recorded.lock().unwrap().list.push((limit, before));
+                        {
+                            let mut log = recorded.lock().unwrap();
+                            log.list.push((limit, before));
+                            log.events.push(format!("list:{limit}"));
+                        }
 
                         let waiting = gates.lock().unwrap().remove(&index);
                         if let Some(release) = waiting {
@@ -2503,8 +2499,20 @@ mod partial_failure_tests {
 
                     if let Some(rest) = path.strip_prefix("/api/entries/") {
                         if let Some(id) = rest.strip_suffix("/blob") {
-                            recorded.lock().unwrap().blob_gets.push(id.to_string());
-                            let failing = failing_blobs.lock().unwrap().contains(id);
+                            {
+                                let mut log = recorded.lock().unwrap();
+                                log.blob_gets.push(id.to_string());
+                                log.events.push(format!("blob:{id}"));
+                            }
+                            let gone = faults.gone_blobs.lock().unwrap().contains(id);
+                            if gone {
+                                let response =
+                                    json_response("404 Not Found", r#"{"error":"not found"}"#);
+                                let _ = socket.write_all(response.as_bytes()).await;
+                                let _ = socket.shutdown().await;
+                                return;
+                            }
+                            let failing = faults.failing_blobs.lock().unwrap().contains(id);
                             if failing {
                                 let response = json_response(
                                     "500 Internal Server Error",
@@ -2514,8 +2522,20 @@ mod partial_failure_tests {
                                 let _ = socket.shutdown().await;
                                 return;
                             }
-                            let blob = blobs.lock().unwrap().get(id).cloned();
+                            let blob = faults.blobs.lock().unwrap().get(id).cloned();
                             if let Some(bytes) = blob {
+                                let broken = faults.broken_blobs.lock().unwrap().contains(id);
+                                if broken {
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                        bytes.len() + 100
+                                    );
+                                    let _ = socket.write_all(head.as_bytes()).await;
+                                    let partial = bytes[..bytes.len().min(8)].to_vec();
+                                    let _ = socket.write_all(&partial).await;
+                                    let _ = socket.shutdown().await;
+                                    return;
+                                }
                                 let head = format!(
                                     "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                                     bytes.len()
@@ -2534,13 +2554,27 @@ mod partial_failure_tests {
                         }
 
                         let id = rest;
-                        recorded.lock().unwrap().entry_gets.push(id.to_string());
+                        {
+                            let mut log = recorded.lock().unwrap();
+                            log.entry_gets.push(id.to_string());
+                            log.events.push(format!("entry:{id}"));
+                        }
                         let found = history
                             .lock()
                             .unwrap()
                             .iter()
                             .find(|entry| entry.id == id)
-                            .cloned();
+                            .cloned()
+                            .map(|mut entry| {
+                                if entry.sensitive {
+                                    entry.text_content = Some("masked".to_string());
+                                    entry.flavors.text_plain = Some("masked".to_string());
+                                    entry.flavors.text_html = None;
+                                    entry.flavors.text_rtf = None;
+                                    entry.flavors.file_list = None;
+                                }
+                                entry
+                            });
                         if let Some(entry) = found {
                             let reply = EntryResponse {
                                 entry,
@@ -2566,6 +2600,15 @@ mod partial_failure_tests {
         });
 
         (base, log)
+    }
+
+    fn empty_faults(blobs: HashMap<String, Vec<u8>>) -> ServerFaults {
+        ServerFaults {
+            blobs: Arc::new(Mutex::new(blobs)),
+            failing_blobs: Arc::new(Mutex::new(HashSet::new())),
+            gone_blobs: Arc::new(Mutex::new(HashSet::new())),
+            broken_blobs: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     fn history_with_blobs(
@@ -2639,19 +2682,16 @@ mod partial_failure_tests {
             let (entries, blobs) = history_with_blobs(250, &[failing_position]);
             let failing_id = entries[failing_position].id.clone();
             let history = Arc::new(Mutex::new(entries));
-            let blobs = Arc::new(Mutex::new(blobs));
-            let failing_blobs = Arc::new(Mutex::new(HashSet::from([failing_id.clone()])));
+            let faults = empty_faults(blobs);
+            faults
+                .failing_blobs
+                .lock()
+                .unwrap()
+                .insert(failing_id.clone());
             let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
             let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
-            let (url, log) = blob_history_server(
-                history.clone(),
-                blobs,
-                failing_blobs,
-                gates,
-                arrived_tx,
-                None,
-            )
-            .await;
+            let (url, log) =
+                blob_history_server(history.clone(), faults, gates, arrived_tx, None).await;
             let (_dir, storage) = storage_with_servers(&url, "");
             let client = SyncClient::new(&storage);
 
@@ -2685,15 +2725,18 @@ mod partial_failure_tests {
             {
                 let log = log.lock().unwrap();
                 assert_eq!(log.list.len(), 3, "one list request per history page");
-                assert!(log.entry_gets.is_empty());
+                assert!(
+                    log.entry_gets.is_empty(),
+                    "retry does not re-fetch masked metadata"
+                );
                 assert_eq!(
                     log.blob_gets.iter().filter(|id| *id == &failing_id).count(),
                     1
                 );
             }
 
-            // Sync Now tries every remembered clip now: one entry retry and
-            // one probe page, with no old page requested again.
+            // Sync Now tries every remembered clip now: one probe page and
+            // the blob retry, with no old page requested or metadata fetch.
             let second = client
                 .pull_new_entries_retrying_all(&storage)
                 .await
@@ -2703,7 +2746,7 @@ mod partial_failure_tests {
                 let log = log.lock().unwrap();
                 assert_eq!(log.list.len(), 4, "{:?}", log.list);
                 assert_eq!(log.list[3], (PROBE_PAGE_SIZE, None));
-                assert_eq!(log.entry_gets, vec![failing_id.clone()]);
+                assert!(log.entry_gets.is_empty());
                 assert_eq!(
                     log.blob_gets.iter().filter(|id| *id == &failing_id).count(),
                     2
@@ -2738,28 +2781,23 @@ mod partial_failure_tests {
     }
 
     #[tokio::test]
-    async fn a_remembered_clip_is_removed_when_a_retry_succeeds_or_the_entry_is_gone() {
+    async fn a_remembered_clip_is_removed_when_a_retry_succeeds_or_the_blob_is_gone() {
         let (entries, blobs) = history_with_blobs(2, &[0, 1]);
         let fixed_id = entries[0].id.clone();
         let gone_id = entries[1].id.clone();
         let history = Arc::new(Mutex::new(entries));
         let fixed_bytes = blobs.get(&fixed_id).unwrap().clone();
-        let blobs = Arc::new(Mutex::new(blobs));
-        let failing_blobs = Arc::new(Mutex::new(HashSet::from([
-            fixed_id.clone(),
-            gone_id.clone(),
-        ])));
+        let faults = empty_faults(blobs);
+        faults
+            .failing_blobs
+            .lock()
+            .unwrap()
+            .insert(fixed_id.clone());
+        faults.failing_blobs.lock().unwrap().insert(gone_id.clone());
         let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
         let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
-        let (url, _log) = blob_history_server(
-            history.clone(),
-            blobs,
-            failing_blobs.clone(),
-            gates,
-            arrived_tx,
-            None,
-        )
-        .await;
+        let (url, log) =
+            blob_history_server(history, faults.clone(), gates, arrived_tx, None).await;
         let (_dir, storage) = storage_with_servers(&url, "");
         let client = SyncClient::new(&storage);
 
@@ -2767,9 +2805,9 @@ mod partial_failure_tests {
         assert_eq!(first.pulled, 0);
         assert_eq!(storage.list_failed_sync_entries(None, 10).unwrap().len(), 2);
 
-        // One blob becomes available; the other server entry is deleted.
-        failing_blobs.lock().unwrap().remove(&fixed_id);
-        history.lock().unwrap().retain(|entry| entry.id != gone_id);
+        faults.failing_blobs.lock().unwrap().remove(&fixed_id);
+        faults.failing_blobs.lock().unwrap().remove(&gone_id);
+        faults.gone_blobs.lock().unwrap().insert(gone_id);
         let retried = client
             .pull_new_entries_retrying_all(&storage)
             .await
@@ -2788,6 +2826,146 @@ mod partial_failure_tests {
                 .as_deref(),
             Some(fixed_bytes.as_slice())
         );
+        assert!(log.lock().unwrap().entry_gets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retried_sensitive_clip_keeps_its_full_text_and_files() {
+        let entries_base = DateTime::parse_from_rfc3339("2026-09-01T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let id = "01JQZ0R0000000000000090003".to_string();
+        let path = "/invented/password=not-a-real-secret-123456.txt".to_string();
+        let full_text = "password=not-a-real-secret-123456 in an attached file".to_string();
+        let bytes = b"invented sensitive file payload".to_vec();
+        let blob_hash = hash_bytes(&bytes);
+        let flavors = ClipboardFlavors {
+            text_plain: Some(full_text.clone()),
+            file_list: Some(vec![path.clone()]),
+            ..ClipboardFlavors::default()
+        };
+        let entry = ClipboardEntry {
+            id: id.clone(),
+            content_type: ContentType::File,
+            text_content: Some(full_text.clone()),
+            blob_hash: Some(blob_hash.clone()),
+            blob_size: Some(bytes.len() as u64),
+            source_app: Some("Finder".to_string()),
+            flavors,
+            starred: false,
+            sensitive: true,
+            created_at: entries_base,
+            updated_at: entries_base,
+        };
+        let mut blob_map = HashMap::new();
+        blob_map.insert(id.clone(), bytes.clone());
+        let history = Arc::new(Mutex::new(vec![entry]));
+        let faults = empty_faults(blob_map);
+        faults.failing_blobs.lock().unwrap().insert(id.clone());
+        let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
+        let (url, log) =
+            blob_history_server(history, faults.clone(), gates, arrived_tx, None).await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        let client = SyncClient::new(&storage);
+
+        assert_eq!(client.pull_new_entries(&storage).await.unwrap().pulled, 0);
+        assert_eq!(storage.list_failed_sync_entries(None, 10).unwrap().len(), 1);
+        faults.failing_blobs.lock().unwrap().remove(&id);
+
+        let retried = client
+            .pull_new_entries_retrying_all(&storage)
+            .await
+            .unwrap();
+        assert_eq!(retried.pulled, 1);
+        assert!(storage
+            .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
+        let stored = storage.get_entry(&id).unwrap().expect("clip stored");
+        let flavors = stored.resolved_flavors();
+        assert_eq!(flavors.text_plain.as_deref(), Some(full_text.as_str()));
+        assert_eq!(flavors.file_list, Some(vec![path]));
+        assert_eq!(
+            storage
+                .get_blob(stored.blob_hash.as_deref().unwrap())
+                .unwrap(),
+            Some(bytes)
+        );
+        assert!(
+            log.lock().unwrap().entry_gets.is_empty(),
+            "the retry must not fetch the masked metadata endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_blob_download_is_remembered_not_stopping_the_page() {
+        let (entries, blobs) = history_with_blobs(120, &[110]);
+        let broken_id = entries[110].id.clone();
+        let history = Arc::new(Mutex::new(entries));
+        let faults = empty_faults(blobs);
+        faults
+            .broken_blobs
+            .lock()
+            .unwrap()
+            .insert(broken_id.clone());
+        let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
+        let (url, _log) = blob_history_server(history, faults, gates, arrived_tx, None).await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        let client = SyncClient::new(&storage);
+
+        let first = client.pull_new_entries(&storage).await.unwrap();
+        assert_eq!(first.pulled, 119);
+        assert!(storage.get_sync_watermark().is_some());
+        assert_eq!(
+            storage.get_entries(1000, 0, false, None).unwrap().len(),
+            119
+        );
+        let failed = storage.list_failed_sync_entries(None, 10).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].entry_id, broken_id);
+        assert!(failed[0].last_error.contains("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn a_clip_that_keeps_failing_is_given_up_after_ten_attempts() {
+        let (entries, blobs) = history_with_blobs(1, &[0]);
+        let failing_id = entries[0].id.clone();
+        let history = Arc::new(Mutex::new(entries));
+        let faults = empty_faults(blobs);
+        faults
+            .failing_blobs
+            .lock()
+            .unwrap()
+            .insert(failing_id.clone());
+        let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
+        let (url, log) = blob_history_server(history, faults, gates, arrived_tx, None).await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        let client = SyncClient::new(&storage);
+
+        assert_eq!(client.pull_new_entries(&storage).await.unwrap().pulled, 0);
+        assert_eq!(storage.list_failed_sync_entries(None, 10).unwrap().len(), 1);
+        for _ in 0..9 {
+            client
+                .pull_new_entries_retrying_all(&storage)
+                .await
+                .unwrap();
+        }
+        assert!(storage
+            .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .blob_gets
+                .iter()
+                .filter(|id| *id == &failing_id)
+                .count(),
+            10
+        );
     }
 
     #[tokio::test]
@@ -2795,12 +2973,10 @@ mod partial_failure_tests {
         let (entries, blobs) = history_with_blobs(250, &[]);
         let history = Arc::new(Mutex::new(entries));
         let first_entries = history.lock().unwrap().clone();
-        let blobs = Arc::new(Mutex::new(blobs));
-        let failing_blobs = Arc::new(Mutex::new(HashSet::new()));
+        let faults = empty_faults(blobs);
         let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
         let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (url, log) =
-            blob_history_server(history, blobs, failing_blobs, gates, arrived_tx, Some(2)).await;
+        let (url, log) = blob_history_server(history, faults, gates, arrived_tx, Some(2)).await;
         let (_dir, storage) = storage_with_servers(&url, "");
 
         let first = SyncClient::new(&storage)
@@ -2860,23 +3036,15 @@ mod partial_failure_tests {
     async fn a_new_clip_is_stored_before_the_old_pages_are_fetched_after_an_interrupted_walk() {
         let (entries, blobs) = history_with_blobs(250, &[]);
         let history = Arc::new(Mutex::new(entries));
-        let blobs = Arc::new(Mutex::new(blobs));
-        let failing_blobs = Arc::new(Mutex::new(HashSet::new()));
+        let faults = empty_faults(blobs);
         let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
         let (release_2_tx, release_2_rx) = tokio::sync::oneshot::channel();
         gates.lock().unwrap().insert(2, release_2_rx);
         let (release_5_tx, release_5_rx) = tokio::sync::oneshot::channel();
         gates.lock().unwrap().insert(5, release_5_rx);
         let (arrived_tx, mut arrived_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (url, _log) = blob_history_server(
-            history.clone(),
-            blobs,
-            failing_blobs,
-            gates,
-            arrived_tx,
-            None,
-        )
-        .await;
+        let (url, _log) =
+            blob_history_server(history.clone(), faults, gates, arrived_tx, None).await;
         let (_dir, storage) = storage_with_servers(&url, "");
         let first_entries = history.lock().unwrap().clone();
 
@@ -2930,6 +3098,41 @@ mod partial_failure_tests {
             new_id,
             "the watermark covers the new clip"
         );
+    }
+
+    #[tokio::test]
+    async fn new_clips_are_pulled_before_retried_clips() {
+        let (entries, blobs) = history_with_blobs(1, &[0]);
+        let failing_id = entries[0].id.clone();
+        let history = Arc::new(Mutex::new(entries));
+        let faults = empty_faults(blobs);
+        faults
+            .failing_blobs
+            .lock()
+            .unwrap()
+            .insert(failing_id.clone());
+        let (arrived_tx, _arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gates: Gates = Arc::new(Mutex::new(HashMap::new()));
+        let (url, log) =
+            blob_history_server(history.clone(), faults, gates, arrived_tx, None).await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        let client = SyncClient::new(&storage);
+
+        assert_eq!(client.pull_new_entries(&storage).await.unwrap().pulled, 0);
+        let new_id = "01JQZ0R0000000000000090004";
+        add_new_clip(&history, new_id, "a new clip before the retry");
+        let result = client
+            .pull_new_entries_retrying_all(&storage)
+            .await
+            .unwrap();
+        assert_eq!(result.pulled, 1);
+        assert!(storage.get_entry(new_id).unwrap().is_some());
+        let events = log.lock().unwrap().events.clone();
+        assert_eq!(events[0], "list:100");
+        assert_eq!(events[1], format!("blob:{failing_id}"));
+        assert_eq!(events[2], "list:1");
+        assert_eq!(events[3], "list:100");
+        assert_eq!(events[4], format!("blob:{failing_id}"));
     }
 }
 
@@ -3055,6 +3258,41 @@ mod cursor_reset_tests {
         assert!(client.pull_state.lock().unwrap().pending.is_none());
     }
 
+    #[test]
+    fn a_reset_drops_failed_entries_and_old_generations_do_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        let client = SyncClient::new(&storage);
+        let response = EntryResponse {
+            entry: ClipboardEntry::new_text("remembered failed clip".to_string()),
+            blob_url: None,
+        };
+        client
+            .remember_failed_entry(&storage, 0, &response, "HTTP 500")
+            .unwrap();
+        assert_eq!(storage.list_failed_sync_entries(None, 10).unwrap().len(), 1);
+
+        client.reset_pull_cursor(&storage);
+        assert!(storage
+            .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
+
+        // An in-flight pull from before the reset must not write its old ids.
+        client
+            .remember_failed_entry(&storage, 0, &response, "HTTP 500")
+            .unwrap();
+        assert!(storage
+            .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
+
+        client
+            .remember_failed_entry(&storage, 1, &response, "HTTP 500")
+            .unwrap();
+        assert_eq!(storage.list_failed_sync_entries(None, 10).unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_pull_in_flight_during_a_reset_does_not_restore_the_old_watermark() {
         let (received, request_arrived) = tokio::sync::oneshot::channel();
@@ -3084,6 +3322,22 @@ mod cursor_reset_tests {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    #[test]
+    fn failed_entry_backoff_grows_and_caps() {
+        assert_eq!(failed_entry_backoff(1), chrono::Duration::seconds(60));
+        assert_eq!(failed_entry_backoff(2), chrono::Duration::seconds(5 * 60));
+        assert_eq!(failed_entry_backoff(3), chrono::Duration::seconds(30 * 60));
+        assert_eq!(failed_entry_backoff(4), chrono::Duration::seconds(4 * 3600));
+        assert_eq!(
+            failed_entry_backoff(5),
+            chrono::Duration::seconds(24 * 3600)
+        );
+        assert_eq!(
+            failed_entry_backoff(9),
+            chrono::Duration::seconds(24 * 3600)
+        );
+    }
 
     #[test]
     fn small_requests_keep_the_base_deadline() {

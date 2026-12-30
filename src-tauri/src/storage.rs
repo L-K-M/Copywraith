@@ -60,6 +60,7 @@ pub struct FailedSyncEntry {
     pub attempts: u32,
     pub next_attempt_at: String,
     pub first_failed_at: String,
+    pub entry_json: String,
     pub last_error: String,
 }
 
@@ -247,6 +248,7 @@ impl LocalStorage {
                 attempts INTEGER NOT NULL,
                 next_attempt_at TEXT NOT NULL,
                 first_failed_at TEXT NOT NULL,
+                entry_json TEXT NOT NULL,
                 last_error TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sync_failed_next ON sync_failed_entries(next_attempt_at);
@@ -920,14 +922,16 @@ impl LocalStorage {
 
     /// Record a failed remote clip, incrementing its attempt count and calling
     /// `next_attempt_at` with the new count for the next retry time. Returns
-    /// how many oldest records were dropped to stay under the limit.
+    /// the new attempt count. When the table is full, adding a new entry is an
+    /// error so the caller can stop before advancing past the page.
     pub fn record_failed_sync_entry(
         &self,
         entry_id: &str,
+        entry_json: &str,
         error: &str,
         now: chrono::DateTime<Utc>,
         next_attempt_at: impl FnOnce(u32) -> chrono::DateTime<Utc>,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<u32> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let existing: Option<(u32, String)> = tx
@@ -939,44 +943,34 @@ impl LocalStorage {
             .optional()?;
         let (attempts, first_failed_at) = match existing {
             Some((attempts, first_failed_at)) => (attempts.saturating_add(1), first_failed_at),
-            None => (1, now.to_rfc3339()),
+            None => {
+                let count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM sync_failed_entries", [], |row| {
+                        row.get(0)
+                    })?;
+                if count as usize >= MAX_FAILED_SYNC_ENTRIES {
+                    anyhow::bail!(
+                        "failed sync entry list is full ({} entries)",
+                        MAX_FAILED_SYNC_ENTRIES
+                    );
+                }
+                (1, now.to_rfc3339())
+            }
         };
         let next = next_attempt_at(attempts).to_rfc3339();
         tx.execute(
             "INSERT INTO sync_failed_entries
-                (entry_id, attempts, next_attempt_at, first_failed_at, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+                (entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(entry_id) DO UPDATE SET
                 attempts = excluded.attempts,
                 next_attempt_at = excluded.next_attempt_at,
+                entry_json = excluded.entry_json,
                 last_error = excluded.last_error",
-            params![entry_id, attempts, next, first_failed_at, error],
+            params![entry_id, attempts, next, first_failed_at, entry_json, error],
         )?;
-
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM sync_failed_entries", [], |row| {
-            row.get(0)
-        })?;
-        let mut dropped = 0usize;
-        if count as usize > MAX_FAILED_SYNC_ENTRIES {
-            let excess = count as usize - MAX_FAILED_SYNC_ENTRIES;
-            let oldest: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT entry_id FROM sync_failed_entries
-                     ORDER BY first_failed_at ASC, entry_id ASC LIMIT ?1",
-                )?;
-                let rows = stmt.query_map(params![excess as i64], |row| row.get(0))?;
-                rows.collect::<Result<Vec<String>, _>>()?
-            };
-            for entry_id in &oldest {
-                tx.execute(
-                    "DELETE FROM sync_failed_entries WHERE entry_id = ?1",
-                    params![entry_id],
-                )?;
-            }
-            dropped = oldest.len();
-        }
         tx.commit()?;
-        Ok(dropped)
+        Ok(attempts)
     }
 
     /// Failed clips whose retry is due (or every remembered clip when
@@ -988,39 +982,27 @@ impl LocalStorage {
     ) -> anyhow::Result<Vec<FailedSyncEntry>> {
         let db = self.db.lock().unwrap();
         let limit = limit.min(MAX_FAILED_SYNC_ENTRIES) as i64;
-        let mut entries = Vec::new();
-        let map_row = |row: &rusqlite::Row| {
+        let due = due_by.map(|due| due.to_rfc3339());
+        let mut stmt = db.prepare(
+            "SELECT entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error
+             FROM sync_failed_entries
+             WHERE ?1 IS NULL OR next_attempt_at <= ?1
+             ORDER BY next_attempt_at ASC, entry_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![due, limit], |row| {
             Ok(FailedSyncEntry {
                 entry_id: row.get(0)?,
                 attempts: row.get(1)?,
                 next_attempt_at: row.get(2)?,
                 first_failed_at: row.get(3)?,
-                last_error: row.get(4)?,
+                entry_json: row.get(4)?,
+                last_error: row.get(5)?,
             })
-        };
-        if let Some(due) = due_by {
-            let mut stmt = db.prepare(
-                "SELECT entry_id, attempts, next_attempt_at, first_failed_at, last_error
-                 FROM sync_failed_entries
-                 WHERE next_attempt_at <= ?1
-                 ORDER BY next_attempt_at ASC, entry_id ASC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![due.to_rfc3339(), limit], map_row)?;
-            for row in rows {
-                entries.push(row?);
-            }
-        } else {
-            let mut stmt = db.prepare(
-                "SELECT entry_id, attempts, next_attempt_at, first_failed_at, last_error
-                 FROM sync_failed_entries
-                 ORDER BY next_attempt_at ASC, entry_id ASC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit], map_row)?;
-            for row in rows {
-                entries.push(row?);
-            }
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
         }
         Ok(entries)
     }
@@ -1040,6 +1022,7 @@ impl LocalStorage {
             "DELETE FROM settings WHERE key IN ('sync_watermark_updated_at', 'sync_watermark_id', 'sync_last_seen_server_id', 'sync_pending_top_updated_at', 'sync_pending_top_id', 'sync_pending_before_updated_at', 'sync_pending_before_id')",
             [],
         )?;
+        db.execute("DELETE FROM sync_failed_entries", [])?;
         Ok(())
     }
 }
@@ -1494,13 +1477,20 @@ mod tests {
         let (_dir, storage) = temp_storage();
         let now = ts("2026-09-05T12:00:00Z");
         let first = now + chrono::Duration::minutes(1);
-        let dropped = storage
-            .record_failed_sync_entry("01M1RKPBQ7JNSQ9DWFTYZT8QYZ", "HTTP 500", now, |attempts| {
-                assert_eq!(attempts, 1);
-                first
-            })
+        let entry_json = r#"{"id":"01M1RKPBQ7JNSQ9DWFTYZT8QYZ"}"#;
+        let attempts = storage
+            .record_failed_sync_entry(
+                "01M1RKPBQ7JNSQ9DWFTYZT8QYZ",
+                entry_json,
+                "HTTP 500",
+                now,
+                |attempts| {
+                    assert_eq!(attempts, 1);
+                    first
+                },
+            )
             .unwrap();
-        assert_eq!(dropped, 0);
+        assert_eq!(attempts, 1);
 
         let due_before = storage
             .list_failed_sync_entries(Some(now + chrono::Duration::seconds(30)), 10)
@@ -1510,12 +1500,14 @@ mod tests {
         assert_eq!(due_at.len(), 1);
         assert_eq!(due_at[0].attempts, 1);
         assert_eq!(due_at[0].last_error, "HTTP 500");
+        assert_eq!(due_at[0].entry_json, entry_json);
         assert_eq!(due_at[0].first_failed_at, now.to_rfc3339());
 
         let second = now + chrono::Duration::minutes(6);
-        storage
+        let attempts = storage
             .record_failed_sync_entry(
                 "01M1RKPBQ7JNSQ9DWFTYZT8QYZ",
+                entry_json,
                 "HTTP 500 again",
                 now,
                 |attempts| {
@@ -1524,6 +1516,7 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(attempts, 2);
         let all = storage.list_failed_sync_entries(None, 10).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].attempts, 2);
@@ -1536,6 +1529,51 @@ mod tests {
             .unwrap();
         assert!(storage
             .list_failed_sync_entries(None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn failed_sync_entry_list_rejects_new_entries_when_full_but_updates_existing() {
+        let (_dir, storage) = temp_storage();
+        let now = ts("2026-09-05T12:00:00Z");
+        {
+            let mut db = storage.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            for index in 0..MAX_FAILED_SYNC_ENTRIES {
+                let id = format!("01JQZ0R00000000000000{index:05}");
+                tx.execute(
+                    "INSERT INTO sync_failed_entries
+                        (entry_id, attempts, next_attempt_at, first_failed_at, entry_json, last_error)
+                     VALUES (?1, 1, ?2, ?2, '{}', 'old')",
+                    params![id, now.to_rfc3339()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let new_id = "01JQZ0R0000000000000099999";
+        let error = storage
+            .record_failed_sync_entry(new_id, "{}", "HTTP 500", now, |attempts| {
+                now + chrono::Duration::seconds(attempts as i64)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        assert_eq!(
+            storage.list_failed_sync_entries(None, 1000).unwrap().len(),
+            500
+        );
+
+        let existing_id = "01JQZ0R0000000000000000000";
+        let attempts = storage
+            .record_failed_sync_entry(existing_id, "{}", "HTTP 500", now, |attempts| {
+                now + chrono::Duration::seconds(attempts as i64)
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        storage.clear_sync_watermark().unwrap();
+        assert!(storage
+            .list_failed_sync_entries(None, 1000)
             .unwrap()
             .is_empty());
     }
