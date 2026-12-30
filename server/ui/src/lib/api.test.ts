@@ -165,11 +165,11 @@ it('keeps unlock unauthorized errors distinct and retains the previous session',
 	expect(api.getSessionPassword()).toBe(PASSWORD);
 });
 
-it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN])('clears the session after a lock response, including HTTP %i', async (status) => {
+it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN, HTTP.ERROR])('clears the session after a lock response, including HTTP %i', async (status) => {
 	fetchMock.mockResolvedValue(new Response(null, { status }));
 	const result = api.lockServer();
 	if (status === HTTP.UNAUTHORIZED) await expect(result).resolves.toBeUndefined();
-	else await expect(result).rejects.toThrow(new Error(`HTTP ${status}`));
+	else await expect(result).rejects.toThrow(`HTTP ${status}`);
 	expect(api.getSessionPassword()).toBeNull();
 });
 
@@ -249,4 +249,23 @@ it('skips a JSON-like 200 response that is not an auth status payload', async ()
 		'/api/auth/status',
 		'/clipboard/api/auth/status'
 	]);
+});
+
+it('clears the session even when the lock request fails before reaching the server', async () => {
+	const failure = new TypeError('Network unavailable');
+	fetchMock.mockRejectedValue(failure);
+	await expect(api.lockServer()).rejects.toBe(failure);
+	expect(api.getSessionPassword()).toBeNull();
+	expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: `Bearer ${PASSWORD}` });
+});
+
+it('clears the session when changing a password with an expired session', async () => {
+	fetchMock.mockResolvedValue(new Response(null, { status: HTTP.UNAUTHORIZED }));
+	await expect(api.changePassword(PASSWORD, 'replacement password')).rejects.toThrow('Unauthorized');
+	expect(api.getSessionPassword()).toBeNull();
+});
+
+it('keeps the HTTP status when the auth status endpoint fails', async () => {
+	fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'Internal server error' }), { status: HTTP.ERROR }));
+	await expect(api.fetchAuthStatus()).rejects.toMatchObject({ status: HTTP.ERROR });
 });
