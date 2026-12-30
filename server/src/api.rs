@@ -505,20 +505,21 @@ async fn get_entry(
     validate_entry_id(&id)?;
 
     let dek = get_dek(&state);
-    let entry = state
+    let listed = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry_checked(&id, dek.as_ref())?
         .ok_or(AppError::NotFound)?;
 
-    let blob_url = entry
+    let blob_url = listed
+        .entry
         .blob_hash
         .as_ref()
-        .map(|_| format!("/api/entries/{}/blob", entry.id));
+        .map(|_| format!("/api/entries/{}/blob", listed.entry.id));
 
     Ok(Json(EntryResponse {
         blob_url,
-        entry: mask_sensitive_entry(entry),
-        unreadable: false,
+        entry: mask_sensitive_entry(listed.entry),
+        unreadable: listed.unreadable,
     }))
 }
 
@@ -1239,6 +1240,7 @@ mod tests {
         });
         let app = super::router().with_state(state);
         let response = app
+            .clone()
             .oneshot(
                 Request::get("/entries")
                     .header(header::AUTHORIZATION, "Bearer fixture-password")
@@ -1258,6 +1260,23 @@ mod tests {
         assert!(bad_json.get("text_content").is_none());
         let good_json = entries.iter().find(|entry| entry["id"] == good.id).unwrap();
         assert!(good_json.get("unreadable").is_none());
+
+        let response = app
+            .oneshot(
+                Request::get(format!("/entries/{}", bad.id))
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["unreadable"], true);
+        assert!(json.get("text_content").is_none());
     }
 
     #[test]
