@@ -40,6 +40,26 @@ pub fn clear_remembered_foreground(app: &tauri::AppHandle) {
         .store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Forget the target for a paste that did not come from a shortcut of the
+/// target app (tray menu, command-line plaintext paste, non-shortcut open).
+#[cfg(desktop)]
+pub fn forget_paste_target(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut slot) = app.state::<crate::AppState>().last_focused_app.lock() {
+            *slot = None;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        clear_remembered_foreground(app);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+    }
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn remember_frontmost_app(_app: &tauri::AppHandle) {}
 
@@ -376,7 +396,10 @@ impl PasteKey {
 /// Nothing is sent unless the remembered window is still the window in front.
 /// Ctrl is pressed before held Shift/Alt/Windows keys are released so a lone
 /// Alt or Windows release cannot open a menu; if Ctrl is physically held, it
-/// is neither pressed nor released.
+/// is neither pressed nor released. Right Alt is AltGr on many layouts: Windows
+/// reports Left Ctrl as down with it and lifts it when Right Alt is released,
+/// so when Right Alt is held it is released first and Left Ctrl is pressed
+/// unless a real Right Ctrl is also held.
 #[cfg(any(target_os = "windows", test))]
 fn plan_windows_paste(
     remembered: Option<isize>,
@@ -387,16 +410,21 @@ fn plan_windows_paste(
     if foreground != Some(target) {
         return None;
     }
-    let ctrl_held = held.left_ctrl || held.right_ctrl;
+    let alt_gr = held.right_alt;
+    let ctrl_held = held.right_ctrl || (held.left_ctrl && !alt_gr);
+    let press_ctrl = !ctrl_held;
     let mut events = Vec::new();
-    if !ctrl_held {
+    if alt_gr {
+        events.push((PasteKey::RightAlt, false));
+    }
+    if press_ctrl {
         events.push((PasteKey::LeftControl, true));
     }
     for (was_held, key) in [
         (held.left_shift, PasteKey::LeftShift),
         (held.right_shift, PasteKey::RightShift),
         (held.left_alt, PasteKey::LeftAlt),
-        (held.right_alt, PasteKey::RightAlt),
+        (held.right_alt && !alt_gr, PasteKey::RightAlt),
         (held.left_windows, PasteKey::LeftWindows),
         (held.right_windows, PasteKey::RightWindows),
     ] {
@@ -406,7 +434,7 @@ fn plan_windows_paste(
     }
     events.push((PasteKey::V, true));
     events.push((PasteKey::V, false));
-    if !ctrl_held {
+    if press_ctrl {
         events.push((PasteKey::LeftControl, false));
     }
     Some(events)
@@ -787,7 +815,6 @@ mod windows_paste_tests {
             left_shift: true,
             right_shift: true,
             left_alt: true,
-            right_alt: true,
             ..Default::default()
         };
         assert_eq!(
@@ -797,7 +824,6 @@ mod windows_paste_tests {
                 (PasteKey::LeftShift, false),
                 (PasteKey::RightShift, false),
                 (PasteKey::LeftAlt, false),
-                (PasteKey::RightAlt, false),
                 (PasteKey::V, true),
                 (PasteKey::V, false),
                 (PasteKey::LeftControl, false),
@@ -821,6 +847,45 @@ mod windows_paste_tests {
                 (PasteKey::V, true),
                 (PasteKey::V, false),
                 (PasteKey::LeftControl, false),
+            ])
+        );
+    }
+
+    #[test]
+    fn altgr_left_ctrl_and_shift_releases_right_alt_then_presses_ctrl() {
+        let held = HeldPasteKeys {
+            left_ctrl: true,
+            right_alt: true,
+            left_shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_windows_paste(Some(10), Some(10), held),
+            Some(vec![
+                (PasteKey::RightAlt, false),
+                (PasteKey::LeftControl, true),
+                (PasteKey::LeftShift, false),
+                (PasteKey::V, true),
+                (PasteKey::V, false),
+                (PasteKey::LeftControl, false),
+            ])
+        );
+    }
+
+    #[test]
+    fn altgr_with_a_real_right_ctrl_keeps_ctrl_held() {
+        let held = HeldPasteKeys {
+            left_ctrl: true,
+            right_alt: true,
+            right_ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_windows_paste(Some(10), Some(10), held),
+            Some(vec![
+                (PasteKey::RightAlt, false),
+                (PasteKey::V, true),
+                (PasteKey::V, false),
             ])
         );
     }

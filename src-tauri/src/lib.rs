@@ -418,11 +418,10 @@ fn toggle_popup_impl(
         }
 
         log::debug!("Toggle requested open for popup");
-        #[cfg(target_os = "windows")]
         if !from_shortcut {
             // Only a shortcut knows the app to paste into. Opening from the
             // tray or another command must not reuse an old shortcut target.
-            paste::clear_remembered_foreground(app);
+            paste::forget_paste_target(app);
         }
         position_popup_near_cursor(&popup);
         #[cfg(target_os = "macos")]
@@ -807,6 +806,7 @@ fn dispatch_cli_command(app: &tauri::AppHandle, argv: &[String]) {
                 let _ = toggle_popup(app, true, false);
             }
             "--paste-plaintext" | "paste-plaintext" => {
+                paste::forget_paste_target(app);
                 paste::paste_most_recent_plaintext(app);
             }
             _ => {}
@@ -852,6 +852,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let _ = toggle_popup(app, true, false);
             }
             "tray_paste_plain" => {
+                paste::forget_paste_target(app);
                 paste::paste_most_recent_plaintext(app);
             }
             "tray_autostart" => {
