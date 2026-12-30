@@ -239,6 +239,46 @@ fn stored_gif_remains_decodable() {
     );
 }
 
+#[test]
+#[ignore = "requires an isolated native clipboard"]
+fn text_beside_a_rendering_is_captured_as_text() {
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let peer = ClipboardContext::new().unwrap();
+    const PLAIN: &str = "Region\tSales";
+    const HTML: &str = "<table><tr><td>Region</td><td>Sales</td></tr></table>";
+
+    // Spreadsheets and office apps publish a rendering beside the text.
+    // Image first so Windows' image write (which clears) keeps later formats.
+    peer.set(vec![
+        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
+        ClipboardContent::Text(PLAIN.into()),
+        ClipboardContent::Html(HTML.into()),
+    ])
+    .unwrap();
+    let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
+        panic!("text published with a rendering must be captured as text");
+    };
+    assert_eq!(flavors.text_plain.as_deref(), Some(PLAIN));
+    assert!(flavors
+        .text_html
+        .as_deref()
+        .is_some_and(|html| html.contains("Region") && html.contains("Sales")));
+
+    // An image copy with only an <img> wrapper stays an image.
+    peer.set(vec![
+        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
+        ClipboardContent::Html("<img src=\"https://example.test/cat.png\">".into()),
+    ])
+    .unwrap();
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::Image(_)
+    ));
+}
+
 /// The marker each platform's password managers actually publish.
 #[cfg(target_os = "macos")]
 const PASSWORD_MANAGER_MARKER: (&str, &[u8]) = ("org.nspasteboard.ConcealedType", b"secret");

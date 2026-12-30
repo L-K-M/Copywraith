@@ -42,11 +42,11 @@ pub fn start_monitoring(
 
 /// Handle a clipboard change by reading current clipboard contents and storing them.
 ///
-/// Priority order for primary entry type: Image > File > Text/HTML/RTF bundle.
-/// If an image is present, we store the image so the UI can render a thumbnail
-/// preview. If files are present, we store them as a file-list entry. For
-/// text-based payloads we capture all available standard flavors together
-/// (`text/plain`, `text/html`, `text/rtf`) in one logical entry.
+/// Priority order for primary entry type: Image > File > Text/HTML/RTF bundle,
+/// except that non-empty text published beside a rendered image is kept as
+/// text unless its HTML is only an `<img>` wrapper (see `read_payload`). Text
+/// entries capture all available standard flavors together (`text/plain`,
+/// `text/html`, `text/rtf`).
 fn handle_clipboard_change(
     app: &tauri::AppHandle,
     clipboard: &NativeClipboard,
