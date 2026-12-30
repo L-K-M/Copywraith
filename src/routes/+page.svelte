@@ -303,7 +303,6 @@
 						}
 					} catch (e) {
 						hadWarning = true;
-						progressShown = true;
 						console.error('Failed to import Android shared items:', e);
 						updateShareProgress('Share Import Failed', 'Could not import shared items.', 100, String(e));
 					} finally {
@@ -312,7 +311,6 @@
 				}
 			} catch (e) {
 				hadWarning = true;
-				progressShown = true;
 				console.error('Failed to check Android shared items:', e);
 			}
 		}
@@ -389,13 +387,16 @@
 				updateMobileSyncProgress('Reloading history...', 92, 'Refreshing local clipboard history.');
 			}
 			await loadEntries();
-			if (syncWithServer || progressShown) {
-				updateMobileSyncProgress(
-					hadWarning ? 'Refresh finished with warnings.' : 'Clipboard history is up to date.',
-					100,
-					hadWarning ? 'Open Sync Details if entries are missing.' : '',
-					hadWarning ? 'error' : 'success'
-				);
+			if (syncWithServer || progressShown || hadWarning) {
+				const label = hadWarning ? 'Refresh finished with warnings.' : 'Clipboard history is up to date.';
+				const detail = hadWarning ? 'Open Sync Details if entries are missing.' : '';
+				const tone = hadWarning ? 'error' : 'success';
+				if (progressShown || syncWithServer) {
+					updateMobileSyncProgress(label, 100, detail, tone);
+				} else {
+					progressShown = true;
+					showMobileSyncProgress(label, 100, detail, tone);
+				}
 			}
 		} catch (e) {
 			progressShown = true;
