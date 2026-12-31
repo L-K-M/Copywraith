@@ -10,6 +10,7 @@ use utoipa::{Modify, OpenApi, ToSchema};
 
 use copywraith_core::api_types::*;
 use copywraith_core::models::{ClipboardFlavors, ContentType};
+use copywraith_core::sync_protocol::*;
 
 use crate::crypto;
 use crate::AppState;
@@ -39,6 +40,11 @@ pub fn router() -> AppRouter {
         .route("/entries/{id}", patch(update_entry))
         .route("/entries/{id}", delete(delete_entry))
         .route("/entries/{id}/blob", get(get_blob))
+        .route("/sync", get(sync_info))
+        .route("/sync/{server_id}/heads/{hash}", get(sync_head))
+        .route("/sync/{server_id}/changes", get(sync_changes))
+        .route("/sync/{server_id}/operations", post(sync_mutation))
+        .route("/sync/{server_id}/entries/{id}/blob", get(sync_blob))
         // Clipboard entries can include large base64 payloads (images/files).
         // Axum's default request body limit is too low for these sync uploads.
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -787,6 +793,147 @@ async fn get_blob(
 }
 
 // ---------------------------------------------------------------------------
+// Native replication is separate from presentation CRUD: tombstones have no payload.
+async fn sync_info(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<SyncInfo>, AppError> {
+    let dek = authorize_data(&state, &headers).await?;
+    state.storage.prepare_sync_identities(&dek)?;
+    Ok(Json(state.storage.sync_info()?))
+}
+
+fn ensure_sync_server(state: &AppState, expected: &str) -> Result<(), AppError> {
+    if state.storage.sync_info()?.server_id != expected {
+        return Err(AppError::Protocol(SyncProtocolError::ServerMismatch));
+    }
+    Ok(())
+}
+
+async fn sync_head(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((server_id, hash)): Path<(String, String)>,
+) -> Result<Json<SyncHead>, AppError> {
+    let dek = authorize_data(&state, &headers).await?;
+    state.storage.prepare_sync_identities(&dek)?;
+    ensure_sync_server(&state, &server_id)?;
+    if !copywraith_core::content::is_valid_hash(&hash) {
+        return Err(AppError::BadRequest("Invalid content hash".into()));
+    }
+    Ok(Json(state.storage.sync_head(&hash)?))
+}
+
+#[derive(Deserialize)]
+struct ChangesQuery {
+    #[serde(default)]
+    cursor: u64,
+    #[serde(default = "sync_page_size")]
+    limit: u32,
+}
+
+fn sync_page_size() -> u32 {
+    SYNC_PAGE_SIZE
+}
+
+async fn sync_changes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(server_id): Path<String>,
+    Query(query): Query<ChangesQuery>,
+) -> Result<Json<SyncChanges>, AppError> {
+    let dek = authorize_data(&state, &headers).await?;
+    state.storage.prepare_sync_identities(&dek)?;
+    ensure_sync_server(&state, &server_id)?;
+    Ok(Json(state.storage.sync_changes(
+        &server_id,
+        query.cursor,
+        query.limit,
+        &dek,
+    )?))
+}
+
+fn validate_operation_id(id: &str) -> Result<(), AppError> {
+    const MAX_OPERATION_ID_BYTES: usize = 128;
+    if id.is_empty()
+        || id.len() > MAX_OPERATION_ID_BYTES
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
+    {
+        return Err(AppError::BadRequest("Invalid operation ID".into()));
+    }
+    Ok(())
+}
+
+async fn sync_mutation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(server_id): Path<String>,
+    Json(request): Json<SyncMutation>,
+) -> Result<Json<SyncReceipt>, AppError> {
+    let dek = authorize_data(&state, &headers).await?;
+    state.storage.prepare_sync_identities(&dek)?;
+    ensure_sync_server(&state, &server_id)?;
+    if request.server_id != server_id {
+        return Err(AppError::Protocol(SyncProtocolError::ServerMismatch));
+    }
+    validate_operation_id(&request.operation_id)?;
+    match &request.action {
+        SyncAction::Create { expected, payload } => {
+            if let Some(expected) = expected {
+                validate_entry_id(&expected.id)?;
+            }
+            check_text_field_len("text_content", payload.text_content.as_deref())?;
+            let flavors = payload
+                .flavors
+                .clone()
+                .unwrap_or_default()
+                .merge_legacy(payload.content_type, payload.text_content.as_deref());
+            check_text_field_len("text_plain", flavors.text_plain.as_deref())?;
+            check_text_field_len("text_html", flavors.text_html.as_deref())?;
+            check_text_field_len("text_rtf", flavors.text_rtf.as_deref())?;
+            let blob = payload
+                .blob_base64
+                .as_deref()
+                .map(copywraith_core::content::base64_to_bytes)
+                .transpose()
+                .map_err(|_| AppError::BadRequest("Invalid blob encoding".into()))?;
+            let blob_hash = blob.as_deref().map(copywraith_core::content::hash_bytes);
+            if flavors.payload_hash(payload.content_type, blob_hash.as_deref())
+                != payload.content_hash
+            {
+                return Err(AppError::BadRequest(
+                    "Content hash does not match its payload".into(),
+                ));
+            }
+            if payload.content_type == ContentType::Image && blob.is_none() {
+                return Err(AppError::BadRequest("Image payload is required".into()));
+            }
+        }
+        SyncAction::Star { generation_id, .. } => validate_entry_id(generation_id)?,
+        SyncAction::Delete {
+            target: DeleteTarget::Generation { id },
+        } => validate_entry_id(id)?,
+        SyncAction::Delete {
+            target: DeleteTarget::Create { operation_id },
+        } => validate_operation_id(operation_id)?,
+    }
+    Ok(Json(state.storage.apply_sync_mutation(&request, &dek)?))
+}
+
+async fn sync_blob(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((server_id, id)): Path<(String, String)>,
+) -> Result<Response, AppError> {
+    let dek = authorize_data(&state, &headers).await?;
+    state.storage.prepare_sync_identities(&dek)?;
+    ensure_sync_server(&state, &server_id)?;
+    get_blob(State(state), headers, Path(id)).await
+}
+
+// ---------------------------------------------------------------------------
 // Error handling
 // ---------------------------------------------------------------------------
 
@@ -795,36 +942,74 @@ enum AppError {
     Unauthorized,
     NotFound,
     BadRequest(String),
+    Protocol(SyncProtocolError),
     SetupRequired,
     Internal(anyhow::Error),
 }
 
 impl From<anyhow::Error> for AppError {
     fn from(err: anyhow::Error) -> Self {
-        AppError::Internal(err)
+        match err.downcast::<SyncProtocolError>() {
+            Ok(protocol) => AppError::Protocol(protocol),
+            Err(error) => AppError::Internal(error),
+        }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized".to_string()),
-            AppError::NotFound => (StatusCode::NOT_FOUND, "Not found".to_string()),
-            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+        let (status, code, message) = match self {
+            AppError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                SyncErrorCode::Unauthorized,
+                "Unauthorized".to_string(),
+            ),
+            AppError::NotFound => (
+                StatusCode::NOT_FOUND,
+                SyncErrorCode::NotFound,
+                "Not found".to_string(),
+            ),
+            AppError::BadRequest(msg) => {
+                (StatusCode::BAD_REQUEST, SyncErrorCode::InvalidRequest, msg)
+            }
+            AppError::Protocol(error) => {
+                let code = match error {
+                    SyncProtocolError::ServerMismatch => SyncErrorCode::ServerMismatch,
+                    SyncProtocolError::OperationReuse => SyncErrorCode::OperationReuse,
+                    SyncProtocolError::WrongOperationKind => SyncErrorCode::WrongOperationKind,
+                    SyncProtocolError::LegacyRecreation => SyncErrorCode::LegacyRecreation,
+                    SyncProtocolError::InvalidCursor => SyncErrorCode::InvalidCursor,
+                };
+                let status = if code == SyncErrorCode::WrongOperationKind {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::CONFLICT
+                };
+                (status, code, error.to_string())
+            }
             AppError::SetupRequired => (
                 StatusCode::FORBIDDEN,
+                SyncErrorCode::SetupRequired,
                 "Password not configured. Set up a password first.".to_string(),
             ),
             AppError::Internal(err) => {
                 tracing::error!("Internal error: {:?}", err);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    SyncErrorCode::Internal,
                     "Internal server error".to_string(),
                 )
             }
         };
 
-        (status, Json(ErrorResponse { error: message })).into_response()
+        (
+            status,
+            Json(SyncErrorResponse {
+                code,
+                error: message,
+            }),
+        )
+            .into_response()
     }
 }
 

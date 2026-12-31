@@ -11,6 +11,9 @@ use ulid::Ulid;
 
 use crate::crypto;
 
+#[path = "storage/sync.rs"]
+mod sync;
+
 pub struct Storage {
     db: Mutex<Connection>,
     blob_dir: PathBuf,
@@ -505,7 +508,7 @@ impl Storage {
             std::fs::set_permissions(&blob_dir, std::fs::Permissions::from_mode(0o700))?;
         }
 
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -586,6 +589,15 @@ impl Storage {
 
         ensure_flavor_columns_backfilled(&conn)?;
         ensure_entries_fts_schema(&conn)?;
+        sync::initialize(&mut conn)?;
+        // Re-key adopted rich rows along with their retained generation.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS entries_sync_rekey AFTER UPDATE OF content_hash ON entries
+             WHEN new.content_hash <> old.content_hash BEGIN
+               UPDATE sync_generations SET content_hash = new.content_hash WHERE id = new.id;
+               UPDATE sync_heads SET content_hash = new.content_hash WHERE generation_id = new.id;
+             END;"
+        )?;
         cleanup_stale_blob_temp_files(&blob_dir)?;
         let version_marker = |key: &str| -> anyhow::Result<bool> {
             let value: Option<String> = conn
@@ -626,8 +638,40 @@ impl Storage {
         content_hash: &str,
         dek: Option<&[u8; 32]>,
     ) -> anyhow::Result<(ClipboardEntry, bool)> {
-        let db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if sync::legacy_create_is_retired(&tx, content_hash)? {
+            return Err(copywraith_core::sync_protocol::SyncProtocolError::LegacyRecreation.into());
+        }
+        let result = self.create_entry_in(
+            &tx,
+            content_type,
+            flavors,
+            blob_base64,
+            source_app,
+            starred,
+            content_hash,
+            dek,
+        )?;
+        tx.commit()?;
+        if result.1 {
+            self.entry_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(result)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn create_entry_in(
+        &self,
+        db: &Connection,
+        content_type: ContentType,
+        flavors: &ClipboardFlavors,
+        blob_base64: Option<&str>,
+        source_app: Option<&str>,
+        starred: Option<bool>,
+        content_hash: &str,
+        dek: Option<&[u8; 32]>,
+    ) -> anyhow::Result<(ClipboardEntry, bool)> {
         // A rich row stored by v1 may occupy the incoming plain text's
         // digest. Move it under the DB lock, after verifying the decrypted
         // flavors. A new rich upload must find that same row by its old key.
@@ -774,8 +818,6 @@ impl Storage {
                 now.to_rfc3339(),
             ],
         )?;
-        self.entry_count.fetch_add(1, Ordering::Relaxed);
-
         let entry = ClipboardEntry {
             id,
             content_type,
@@ -1246,9 +1288,19 @@ impl Storage {
     }
 
     pub fn delete_entry(&self, id: &str) -> anyhow::Result<bool> {
-        let db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let (deleted, blob_hash) = self.delete_entry_in(&tx, id)?;
+        tx.commit()?;
+        if deleted {
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.remove_unreferenced_blob(&db, blob_hash.as_deref())?;
+        Ok(deleted)
+    }
 
-        // Get blob_hash before deleting to clean up blob file
+    fn delete_entry_in(&self, db: &Connection, id: &str) -> anyhow::Result<(bool, Option<String>)> {
+        // Payload deletion and the trigger's retained generation commit together.
         let blob_hash: Option<String> = db
             .query_row(
                 "SELECT blob_hash FROM entries WHERE id = ?1",
@@ -1259,16 +1311,12 @@ impl Storage {
             .flatten();
 
         let rows = db.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
-        if rows > 0 {
-            let _ = self
-                .entry_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    count.checked_sub(1)
-                });
-        }
+        Ok((rows > 0, blob_hash))
+    }
 
-        // Clean up blob file if no other entries reference it
-        if let Some(hash) = blob_hash {
+    fn remove_unreferenced_blob(&self, db: &Connection, hash: Option<&str>) -> anyhow::Result<()> {
+        // Reclaim only after commit, holding the same lock as blob creation.
+        if let Some(hash) = hash {
             let count: i64 = db.query_row(
                 "SELECT COUNT(*) FROM entries WHERE blob_hash = ?1",
                 params![hash],
@@ -1276,12 +1324,12 @@ impl Storage {
             )?;
             if count == 0 {
                 let _blob_guard = self.blob_lock.lock().unwrap();
-                let blob_path = self.blob_dir.join(&hash);
+                let blob_path = self.blob_dir.join(hash);
                 let _ = std::fs::remove_file(blob_path);
             }
         }
 
-        Ok(rows > 0)
+        Ok(())
     }
 
     pub fn get_blob(&self, hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
