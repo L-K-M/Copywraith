@@ -17,23 +17,37 @@ secret so that clipboard managers leave it alone:
 | Windows | `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or `CanIncludeInClipboardHistory` set to 0 |
 | Linux (X11 and Wayland) | `x-kde-passwordManagerHint` |
 
+On X11 only the source itself can tell which formats it offers. A source that
+does not answer is asked again for about three seconds; if it stays silent, its
+content is not recorded. On Linux and Windows the markers are checked once more
+after the payload was read, because something private may have been copied in
+the meantime.
+
 Marked content is skipped before reading its payload, so it is not stored or
 synced and never reaches the heuristics below. On macOS, capture also checks
 `NSPasteboard.changeCount` around the entire marker check and payload read.
 If another app copies during capture, the result is discarded and capture
 retries up to three times; continuing changes fail closed. This prevents a
 racing copy from reaching storage even if its payload was already fetched. The check lives in `NativeClipboard::read`
-(`src-tauri/src/native_clipboard.rs`). Android capture does not check
-`ClipDescription.EXTRA_IS_SENSITIVE` yet.
+(`src-tauri/src/native_clipboard.rs`).
+
+Windows also has `CanUploadToCloudClipboard = 0`, which permits local history
+but forbids cloud upload. Those clips are stored locally with a `local_only`
+flag; the push loop and capture-triggered sync skip them. Recopying the same
+content from an app without the marker makes it syncable again.
+
+Android checks `ClipDescription.EXTRA_IS_SENSITIVE` (API 33+) in both Shizuku
+capture and the app's foreground clipboard reader, and skips those clips.
 
 ## What happens to a sensitive entry
 
-When an entry is created (client or server), its best plain-text representation
-is run through `contains_sensitive_data`. If it matches, the entry's `sensitive`
-flag is set, and from then on:
+When an entry is created (client or server), its representations are run
+through `contains_sensitive_data` (or `contains_sensitive_file_path` for file
+paths). If it matches, the entry's `sensitive` flag is set, and from then on:
 
-- **Previews and full text are masked** before leaving Rust: the UI never
-  receives the full secret. Masking reveals the first and last four characters
+- **Previews and full text are masked** before leaving Rust: apart from the
+  explicit timed reveal below, the UI never receives the full secret. Masking
+  reveals the first and last four characters
   with one mask character per hidden character, so the value's shape and length
   stay recognizable (`mask_sensitive`). A value too short to hide at least eight
   characters is replaced by mask characters alone, because revealing its
@@ -44,6 +58,21 @@ flag is set, and from then on:
   flavor.
 - The entry is still stored and still syncs; only its *display* is masked. (It
   is encrypted at rest on the server like any other entry.)
+
+Reading an entry combines the saved flag with a fresh check. Copying the
+same content again keeps the existing entry.
+
+## Showing a clip and correcting its sensitivity
+
+Choose **Show** in the preview to reveal masked text or an image for up to
+15 seconds. Closing the preview or leaving the window hides it immediately.
+Only the open preview holds the revealed content.
+
+Choose **Mark as Sensitive on This Device** to mask an ordinary clip. To
+clear a false alarm, reveal the clip first and choose **Not Sensitive on
+This Device**. This choice overrides detection on this device, including
+when deciding which clips to leave out of a backup. It does not change
+how the server or other devices classify the clip.
 
 ## Pasting entries from history
 
@@ -80,15 +109,53 @@ boundary. There is no MCP or agent API in Copywraith.
 `sensitive.rs` combines specific high-signal patterns with a couple of
 entropy/heuristic checks. Categories include:
 
-- **Cloud / provider keys**: AWS access keys, OpenAI-style keys, and other
-  prefixed tokens.
+- **Cloud / provider keys**: AWS access keys, OpenAI-style keys, Anthropic,
+  Google, Hugging Face, GitHub, GitLab, Slack, Stripe, SendGrid and other
+  prefixed tokens (including Slack webhook URLs and AWS secret access keys in
+  assignments).
 - **JWTs**: three base64url segments separated by dots.
 - **Private keys**: PEM `-----BEGIN ... PRIVATE KEY-----` blocks.
 - **Credit-card numbers**: digit sequences that pass a Luhn check.
 - **US SSNs**: with area/group/serial validity rules to reduce false positives.
-- **Assignments**: `password=…`, `secret=…`, `token=…`, `api_key=…`, etc.
+- **Assignments**: `password=…`, `secret=…`, `token=…`, `api_key=…`, etc.,
+  in English, German, French, Spanish, Portuguese, Italian, Dutch, Russian,
+  Chinese, Japanese and Korean; quoted values may contain spaces. Code
+  expressions, masks and placeholder words (`required`, `omitted`, `null`,
+  `$PASSWORD`, `********`, type signatures) are not treated as secrets.
+- **Credential headers and URLs**: long `Authorization: Bearer` tokens, base64
+  `Basic user:password` headers and `scheme://user:password@host` URLs.
+- **Wallet recovery phrases**: labelled seed/recovery phrases in the languages
+  above, and bare 12/15/18/21/24-word English phrases where every word is in the
+  embedded MIT-licensed BIP-39 English wordlist (`bip39_english.txt`), including
+  wallet-style numbered lists (`1. word 2. word`). Other languages need a label;
+  their word lists are not bundled.
 - **Standalone secrets**: a single high-entropy token, or a token mixing
-  letters/digits/symbols, that looks generated rather than prose.
+  letters/digits/symbols, that looks generated rather than prose. Base64 that
+  decodes to readable prose with spaces is left alone.
+- **File paths**: a file clip is not sensitive because of its path; only
+  well-known key formats in a path name (provider API tokens, AWS access key
+  IDs, JWTs and PEM private-key headers) mark it sensitive. For plain text, the
+  path rule only refines the standalone-token check; all other whole-text rules
+  still run, so a file listing or config snippet containing a password, key or
+  card number remains sensitive. A single-token plain-text path (`/…`, `~/…`,
+  Windows drive, UNC network share, `file://…`, with at least two separators)
+  is checked component by component. Folder names and the file name without
+  its last extension are ordinary when they are a UUID in either case, a
+  reverse-domain name, a plain hex build-folder name, or split at `_`, `-`,
+  `.` or space into words, numbers, short letter/digit mixes up to seven
+  characters and hex pieces. A longer random mix such as `9Lw4Tn8R` is then
+  checked with the standalone rule. This piece splitting applies only to path
+  components, not to tokens outside a path. Root-relative
+  `/…` paths need a known first folder (`Users`, `home`, `root`, `tmp`, `var`,
+  `etc`, `opt`, `usr`, `srv`, `mnt`, `media`, `private`, `Volumes`,
+  `Applications`, `Library`, `System`, `storage`, `sdcard`, `data` and other
+  standard system folders); an unknown root keeps the old standalone-token
+  behaviour and may stay masked. Ordinary paths such as
+  `/Users/example/Documents/list.txt` and
+  `C:\Users\Example\Documents\Report-2026.docx` are not masked, while a
+  generated token in one component (for example `/tmp/x7Kp2mQz9Lw4Tn8R`) still
+  is. A standalone base64 token that happens to contain `/` is still tested as
+  a token.
 
 The unit tests at the bottom of `sensitive.rs` document both the positive cases
 and the negatives that must *not* trip (normal numbers, short text, common
@@ -102,10 +169,12 @@ some high-entropy non-secrets (long IDs, hashes) may be masked.
 
 ## Known gaps / future work
 
-- Assignment patterns stop at the first whitespace, so quoted values containing
-  spaces (`password = "two words"`) are only partially matched.
+- Quoted assignment values are matched whole, but an unquoted value still ends
+  at the first whitespace or non-word syntax.
 - The JWT and generic-secret patterns are structural, not semantic, so they can
   match innocent base64-looking data.
+- Unlabelled recovery phrases in languages other than English are not detected.
+  A 12-word English phrase with a typo (one word outside the BIP-39 list) is not
+  matched either; labelled phrases in any language only check word count and
+  word shape.
 - Entropy thresholds are heuristic; tuning them changes the false-positive rate.
-- There is no per-entry override yet (e.g. "treat this as not sensitive").
-</content>

@@ -10,11 +10,22 @@ const source = readFileSync(new URL('../../src/lib/components/SettingsDialog.sve
 const begin = source.indexOf('<div class="section-label">Keyboard Shortcuts</div>');
 const end = source.indexOf('\n\t\t{/if}', begin);
 const markup = source.slice(begin, end);
-const component = `<script>let {shortcutStatus} = $props(); let shortcutTogglePopup = ''; let shortcutStarredPopup = ''; let shortcutPastePlaintext = ''; function refreshShortcutStatus() {}</script>${markup}`;
+// The fields are a component of their own; a button that shows its keys stands in for it.
+const field = `<script>let { id, label, value } = $props();</script><div><label for={id}>{label}</label><button id={id}>{value}</button></div>`;
+// Only what the shortcut markup reads; the services it calls are not part of this test.
+const prelude = [
+    "import ShortcutField from './ShortcutField.svelte.js';",
+    'let {shortcutStatus} = $props();',
+    "let shortcutTogglePopup = ''; let shortcutStarredPopup = ''; let shortcutPastePlaintext = ''; let saveNote = '';",
+    'function refreshShortcutStatus() {} function recorded() {} function shortcutSentence() {}'
+].join('\n');
+const component = `<script>${prelude}</script>${markup}`;
 
 test('KDE unavailable gives recovery guidance without exposing app accelerators', async () => {
     const directory = await mkdtemp(new URL('./kde-render-', import.meta.url));
     try {
+        const stub = compile(field, { generate: 'server' });
+        await writeFile(`${directory}/ShortcutField.svelte.js`, stub.js.code);
         const output = compile(component, { generate: 'server' });
         await writeFile(`${directory}/settings.mjs`, output.js.code);
         const { default: Settings } = await import(`${directory}/settings.mjs`);

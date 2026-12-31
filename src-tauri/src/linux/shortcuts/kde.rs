@@ -146,10 +146,17 @@ impl Session {
         let action = self.activation(message)?;
         match &*message.member()? {
             RELEASED => {
-                self.held.remove(&action);
-                None
+                // Plaintext paste injects Ctrl+V; wait until the shortcut's
+                // modifiers are up and the key is released before running it.
+                let was_held = self.held.remove(&action);
+                (action == Activation::Plaintext && was_held).then_some(action)
             }
-            PRESSED if self.held.insert(action) => Some(action),
+            PRESSED => {
+                if !self.held.insert(action) {
+                    return None;
+                }
+                (action != Activation::Plaintext).then_some(action)
+            }
             _ => None,
         }
     }

@@ -26,7 +26,7 @@ const DEK_LEN: usize = 32;
 const TAG_LEN: usize = 16; // AES-GCM authentication tag
 
 /// On-disk auth configuration stored as `{data_dir}/auth.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthConfig {
     pub version: u32,
     /// Base64-encoded 16-byte Argon2 salt.
@@ -47,6 +47,23 @@ pub struct CryptoState {
     dek: Option<[u8; DEK_LEN]>,
     /// SHA-256 of the verified password for fast subsequent checks.
     password_hash_cache: Option<[u8; 32]>,
+    /// Bumped whenever the auth config or lock state changes, so a derivation
+    /// that started before a concurrent change cannot install stale state.
+    generation: u64,
+}
+
+/// What a password check needs to do, decided under a short lock.
+pub enum VerifyPlan {
+    Uninitialized,
+    /// The unlocked password cache matched; the DEK can be used immediately.
+    Verified {
+        dek: [u8; DEK_LEN],
+    },
+    /// A full Argon2id derivation is needed outside the state lock.
+    Derive {
+        config: AuthConfig,
+        generation: u64,
+    },
 }
 
 impl CryptoState {
@@ -77,6 +94,7 @@ impl CryptoState {
             auth_config,
             dek: None,
             password_hash_cache: None,
+            generation: 0,
         })
     }
 
@@ -93,174 +111,94 @@ impl CryptoState {
         self.dek
     }
 
-    /// Set up a new password. Fails if already initialized.
-    pub fn setup_password(&mut self, password: &str) -> anyhow::Result<()> {
+    /// Install material already derived outside the lock.
+    pub fn install_setup(
+        &mut self,
+        password: &str,
+        config: AuthConfig,
+        dek: [u8; DEK_LEN],
+    ) -> anyhow::Result<()> {
         if self.auth_config.is_some() {
             anyhow::bail!("Password already configured");
         }
-
-        // Generate random salt
-        let mut salt = [0u8; SALT_LEN];
-        rand::rng().fill_bytes(&mut salt);
-
-        // Derive master key via Argon2id
-        let master_key = derive_master_key(password, &salt)?;
-
-        // Derive auth key and KEK via HKDF
-        let auth_key = hkdf_derive(&master_key, b"copywraith-auth")?;
-        let kek = hkdf_derive(&master_key, b"copywraith-kek")?;
-
-        // Generate random DEK
-        let mut dek = [0u8; DEK_LEN];
-        rand::rng().fill_bytes(&mut dek);
-
-        // Encrypt DEK with KEK
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut nonce_bytes);
-
-        let cipher = Aes256Gcm::new_from_slice(&kek)
-            .map_err(|e| anyhow::anyhow!("Failed to create cipher: {}", e))?;
-        let nonce = Nonce::from(nonce_bytes);
-        let encrypted_dek = cipher
-            .encrypt(&nonce, dek.as_ref())
-            .map_err(|e| anyhow::anyhow!("Failed to encrypt DEK: {}", e))?;
-
-        let config = AuthConfig {
-            version: 1,
-            argon2_salt: base64_encode(&salt),
-            auth_key: base64_encode(&auth_key),
-            encrypted_dek: base64_encode(&encrypted_dek),
-            dek_nonce: base64_encode(&nonce_bytes),
-        };
-
-        // Write auth.json atomically (crash-safe)
         let auth_path = self.data_dir.join("auth.json");
         let json = serde_json::to_string_pretty(&config)?;
         atomic_write(&auth_path, json.as_bytes())?;
 
-        // Cache in memory
         self.auth_config = Some(config);
         self.dek = Some(dek);
         self.password_hash_cache = Some(sha256_hash(password.as_bytes()));
-
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
-    /// Verify password and unlock (derive DEK). Returns Ok(true) on success.
-    pub fn verify_and_unlock(&mut self, password: &str) -> anyhow::Result<bool> {
-        let config = match &self.auth_config {
-            Some(c) => c.clone(),
-            None => anyhow::bail!("No password configured"),
-        };
-
-        // Fast path: if already unlocked, compare against cached password hash.
-        // On a mismatch we deliberately fall through to the slow path below so
-        // that wrong-password attempts always pay the Argon2id cost — returning
-        // early would let attackers brute-force at SHA-256 speed whenever the
-        // server is unlocked (i.e. almost always).
-        if let Some(cached_hash) = &self.password_hash_cache {
-            let incoming_hash = sha256_hash(password.as_bytes());
-            if constant_time_eq(&incoming_hash, cached_hash) {
-                return Ok(true);
-            }
-        }
-
-        // Slow path: full Argon2id verification
-        let salt = base64_decode(&config.argon2_salt)?;
-        let stored_auth_key = base64_decode(&config.auth_key)?;
-
-        let master_key = derive_master_key(password, &salt)?;
-        let auth_key = hkdf_derive(&master_key, b"copywraith-auth")?;
-
-        if !constant_time_eq(&auth_key, &stored_auth_key) {
-            return Ok(false);
-        }
-
-        // Password verified -- derive KEK and decrypt DEK
-        let kek = hkdf_derive(&master_key, b"copywraith-kek")?;
-        let encrypted_dek = base64_decode(&config.encrypted_dek)?;
-        let nonce_bytes = base64_decode(&config.dek_nonce)?;
-
-        let cipher = Aes256Gcm::new_from_slice(&kek)
-            .map_err(|e| anyhow::anyhow!("Failed to create cipher: {}", e))?;
-        // Persisted nonces are untrusted; reject invalid lengths without panicking.
-        let nonce = Nonce::try_from(nonce_bytes.as_slice())
-            .map_err(|_| anyhow::anyhow!("Invalid DEK nonce length"))?;
-        let dek_bytes = cipher
-            .decrypt(&nonce, encrypted_dek.as_ref())
-            .map_err(|e| anyhow::anyhow!("Failed to decrypt DEK: {}", e))?;
-
-        let mut dek = [0u8; DEK_LEN];
-        if dek_bytes.len() != DEK_LEN {
-            anyhow::bail!("Decrypted DEK has wrong length: {}", dek_bytes.len());
-        }
-        dek.copy_from_slice(&dek_bytes);
-
-        // Cache
-        self.dek = Some(dek);
-        self.password_hash_cache = Some(sha256_hash(password.as_bytes()));
-
-        Ok(true)
+    /// Snapshot of the auth configuration for a password change or verify.
+    pub fn auth_config_snapshot(&self) -> Option<AuthConfig> {
+        self.auth_config.clone()
     }
 
-    /// Change password. Requires the old password for verification.
-    pub fn change_password(
-        &mut self,
-        old_password: &str,
-        new_password: &str,
-    ) -> anyhow::Result<()> {
-        // Verify old password (force slow path by temporarily clearing cache)
-        let cached_hash = self.password_hash_cache.take();
-        let cached_dek = self.dek.take();
-        let verified = self.verify_and_unlock(old_password)?;
-        if !verified {
-            // Restore cache if old password didn't verify
-            self.password_hash_cache = cached_hash;
-            self.dek = cached_dek;
-            anyhow::bail!("Old password is incorrect");
-        }
-
-        let dek = self
-            .dek
-            .ok_or_else(|| anyhow::anyhow!("DEK not available after verification"))?;
-
-        // Generate new salt
-        let mut salt = [0u8; SALT_LEN];
-        rand::rng().fill_bytes(&mut salt);
-
-        // Derive new keys from new password
-        let master_key = derive_master_key(new_password, &salt)?;
-        let auth_key = hkdf_derive(&master_key, b"copywraith-auth")?;
-        let kek = hkdf_derive(&master_key, b"copywraith-kek")?;
-
-        // Re-encrypt same DEK with new KEK
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut nonce_bytes);
-
-        let cipher = Aes256Gcm::new_from_slice(&kek)
-            .map_err(|e| anyhow::anyhow!("Failed to create cipher: {}", e))?;
-        let nonce = Nonce::from(nonce_bytes);
-        let encrypted_dek = cipher
-            .encrypt(&nonce, dek.as_ref())
-            .map_err(|e| anyhow::anyhow!("Failed to encrypt DEK: {}", e))?;
-
-        let config = AuthConfig {
-            version: 1,
-            argon2_salt: base64_encode(&salt),
-            auth_key: base64_encode(&auth_key),
-            encrypted_dek: base64_encode(&encrypted_dek),
-            dek_nonce: base64_encode(&nonce_bytes),
+    /// Decide whether a password can be checked from the unlocked cache or
+    /// needs a derivation outside the lock. Never runs Argon2 here.
+    pub fn plan_verify(&self, password: &str) -> VerifyPlan {
+        let Some(config) = &self.auth_config else {
+            return VerifyPlan::Uninitialized;
         };
 
-        // Write updated auth.json atomically (crash-safe)
+        if let (Some(cached_hash), Some(dek)) = (&self.password_hash_cache, &self.dek) {
+            let incoming_hash = sha256_hash(password.as_bytes());
+            if constant_time_eq(&incoming_hash, cached_hash) {
+                return VerifyPlan::Verified { dek: *dek };
+            }
+            // On a mismatch deliberately fall through to the slow path so
+            // wrong-password attempts always pay the full Argon2id cost;
+            // returning early would let attackers brute-force at SHA-256 speed
+            // whenever the server is unlocked (i.e. almost always).
+        }
+
+        VerifyPlan::Derive {
+            config: config.clone(),
+            generation: self.generation,
+        }
+    }
+
+    /// Record a successful derivation unless the auth config changed while
+    /// the thread was working. A concurrent lock does not invalidate this
+    /// request's key snapshot, but prevents repopulating the unlocked cache.
+    pub fn finish_derived_verify(
+        &mut self,
+        config: &AuthConfig,
+        generation: u64,
+        password: &str,
+        dek: [u8; DEK_LEN],
+    ) -> bool {
+        if self.auth_config.as_ref() != Some(config) {
+            return false;
+        }
+        if self.generation == generation {
+            self.dek = Some(dek);
+            self.password_hash_cache = Some(sha256_hash(password.as_bytes()));
+        }
+        true
+    }
+
+    /// Install a new password config that wraps the existing DEK.
+    pub fn install_changed_password(
+        &mut self,
+        password: &str,
+        config: AuthConfig,
+        dek: [u8; DEK_LEN],
+    ) -> anyhow::Result<()> {
+        if self.auth_config.is_none() {
+            anyhow::bail!("No password configured");
+        }
         let auth_path = self.data_dir.join("auth.json");
         let json = serde_json::to_string_pretty(&config)?;
         atomic_write(&auth_path, json.as_bytes())?;
 
-        // Update cache
         self.auth_config = Some(config);
-        self.password_hash_cache = Some(sha256_hash(new_password.as_bytes()));
-
+        self.dek = Some(dek);
+        self.password_hash_cache = Some(sha256_hash(password.as_bytes()));
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -268,7 +206,147 @@ impl CryptoState {
     pub fn lock(&mut self) {
         self.dek = None;
         self.password_hash_cache = None;
+        self.generation = self.generation.wrapping_add(1);
     }
+}
+
+/// Derive a fresh random DEK, wrap it with a new password, and return both.
+pub fn create_auth_material(password: &str) -> anyhow::Result<(AuthConfig, [u8; DEK_LEN])> {
+    let mut salt = [0u8; SALT_LEN];
+    rand::rng().fill_bytes(&mut salt);
+    let master_key = derive_master_key(password, &salt)?;
+    let auth_key = hkdf_derive(&master_key, b"copywraith-auth")?;
+    let kek = hkdf_derive(&master_key, b"copywraith-kek")?;
+
+    let mut dek = [0u8; DEK_LEN];
+    rand::rng().fill_bytes(&mut dek);
+
+    let config = build_auth_config(&salt, &auth_key, &kek, &dek)?;
+    Ok((config, dek))
+}
+
+/// Wrap an existing DEK with a new password and fresh salt/nonce.
+pub fn rewrap_auth_config(dek: &[u8; DEK_LEN], password: &str) -> anyhow::Result<AuthConfig> {
+    let mut salt = [0u8; SALT_LEN];
+    rand::rng().fill_bytes(&mut salt);
+    let master_key = derive_master_key(password, &salt)?;
+    let auth_key = hkdf_derive(&master_key, b"copywraith-auth")?;
+    let kek = hkdf_derive(&master_key, b"copywraith-kek")?;
+    build_auth_config(&salt, &auth_key, &kek, dek)
+}
+
+fn build_auth_config(
+    salt: &[u8; SALT_LEN],
+    auth_key: &[u8; 32],
+    kek: &[u8; 32],
+    dek: &[u8; DEK_LEN],
+) -> anyhow::Result<AuthConfig> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let cipher = Aes256Gcm::new_from_slice(kek)
+        .map_err(|e| anyhow::anyhow!("Failed to create cipher: {}", e))?;
+    let nonce = Nonce::from(nonce_bytes);
+    let encrypted_dek = cipher
+        .encrypt(&nonce, dek.as_ref())
+        .map_err(|e| anyhow::anyhow!("Failed to encrypt DEK: {}", e))?;
+
+    Ok(AuthConfig {
+        version: 1,
+        argon2_salt: base64_encode(salt),
+        auth_key: base64_encode(auth_key),
+        encrypted_dek: base64_encode(&encrypted_dek),
+        dek_nonce: base64_encode(&nonce_bytes),
+    })
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct VerifyPasswordStats {
+    pub calls: usize,
+    pub active: usize,
+    pub max_active: usize,
+}
+
+#[cfg(test)]
+pub(crate) static VERIFY_PASSWORD_TRACE: std::sync::Mutex<Vec<(String, VerifyPasswordStats)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct VerifyPasswordGuard(String);
+
+#[cfg(test)]
+impl Drop for VerifyPasswordGuard {
+    fn drop(&mut self) {
+        let mut trace = VERIFY_PASSWORD_TRACE.lock().unwrap();
+        if let Some((_, stats)) = trace.iter_mut().find(|(name, _)| name == &self.0) {
+            stats.active = stats.active.saturating_sub(1);
+        }
+    }
+}
+
+#[cfg(test)]
+fn trace_verify_start(password: &str) -> VerifyPasswordGuard {
+    let mut trace = VERIFY_PASSWORD_TRACE.lock().unwrap();
+    let stats = match trace.iter_mut().find(|(name, _)| name == password) {
+        Some((_, stats)) => stats,
+        None => {
+            trace.push((password.to_string(), VerifyPasswordStats::default()));
+            &mut trace.last_mut().unwrap().1
+        }
+    };
+    stats.calls += 1;
+    stats.active += 1;
+    stats.max_active = stats.max_active.max(stats.active);
+    VerifyPasswordGuard(password.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn verify_password_stats(password: &str) -> VerifyPasswordStats {
+    let trace = VERIFY_PASSWORD_TRACE.lock().unwrap();
+    trace
+        .iter()
+        .find(|(name, _)| name == password)
+        .map(|(_, stats)| VerifyPasswordStats {
+            calls: stats.calls,
+            active: stats.active,
+            max_active: stats.max_active,
+        })
+        .unwrap_or_default()
+}
+
+/// Run the full password derivation and return the DEK on success, or `None`
+/// when the password does not match. Intended to run on a blocking worker.
+pub fn verify_password(
+    config: &AuthConfig,
+    password: &str,
+) -> anyhow::Result<Option<[u8; DEK_LEN]>> {
+    #[cfg(test)]
+    let _verify_guard = trace_verify_start(password);
+    let salt = base64_decode(&config.argon2_salt)?;
+    let stored_auth_key = base64_decode(&config.auth_key)?;
+    let master_key = derive_master_key(password, &salt)?;
+    let auth_key = hkdf_derive(&master_key, b"copywraith-auth")?;
+    if !constant_time_eq(&auth_key, &stored_auth_key) {
+        return Ok(None);
+    }
+
+    let kek = hkdf_derive(&master_key, b"copywraith-kek")?;
+    let encrypted_dek = base64_decode(&config.encrypted_dek)?;
+    let nonce_bytes = base64_decode(&config.dek_nonce)?;
+    let cipher = Aes256Gcm::new_from_slice(&kek)
+        .map_err(|e| anyhow::anyhow!("Failed to create cipher: {}", e))?;
+    let nonce = Nonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| anyhow::anyhow!("Invalid DEK nonce length"))?;
+    let dek_bytes = cipher
+        .decrypt(&nonce, encrypted_dek.as_ref())
+        .map_err(|e| anyhow::anyhow!("Failed to decrypt DEK: {}", e))?;
+
+    let mut dek = [0u8; DEK_LEN];
+    if dek_bytes.len() != DEK_LEN {
+        anyhow::bail!("Decrypted DEK has wrong length: {}", dek_bytes.len());
+    }
+    dek.copy_from_slice(&dek_bytes);
+    Ok(Some(dek))
 }
 
 // ---------------------------------------------------------------------------
@@ -361,9 +439,13 @@ pub fn decrypt_blob(dek: &[u8; DEK_LEN], data: &[u8]) -> anyhow::Result<Vec<u8>>
     Ok(plaintext)
 }
 
-/// Returns true if the stored value is encrypted text.
+/// Returns true if the stored value has the form `encrypt_text` gives it. The
+/// prefix alone is not enough: people also copy text that starts with it.
 pub fn is_encrypted_text(stored: &str) -> bool {
-    stored.starts_with(ENC_TEXT_PREFIX)
+    stored
+        .strip_prefix(ENC_TEXT_PREFIX)
+        .and_then(|payload| base64_decode(payload).ok())
+        .is_some_and(|combined| combined.len() >= NONCE_LEN + TAG_LEN)
 }
 
 /// Returns true if the stored blob has the ENCB header.
@@ -469,6 +551,39 @@ fn atomic_write(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn setup(state: &mut CryptoState, password: &str) -> anyhow::Result<()> {
+        let (config, dek) = create_auth_material(password)?;
+        state.install_setup(password, config, dek)
+    }
+
+    fn verify_and_unlock(state: &mut CryptoState, password: &str) -> anyhow::Result<bool> {
+        match state.plan_verify(password) {
+            VerifyPlan::Uninitialized => anyhow::bail!("No password configured"),
+            VerifyPlan::Verified { .. } => Ok(true),
+            VerifyPlan::Derive { config, generation } => {
+                let Some(dek) = verify_password(&config, password)? else {
+                    return Ok(false);
+                };
+                Ok(state.finish_derived_verify(&config, generation, password, dek))
+            }
+        }
+    }
+
+    fn change_password(
+        state: &mut CryptoState,
+        old_password: &str,
+        new_password: &str,
+    ) -> anyhow::Result<()> {
+        let config = state
+            .auth_config_snapshot()
+            .ok_or_else(|| anyhow::anyhow!("No password configured"))?;
+        let Some(dek) = verify_password(&config, old_password)? else {
+            anyhow::bail!("Old password is incorrect");
+        };
+        let new_config = rewrap_auth_config(&dek, new_password)?;
+        state.install_changed_password(new_password, new_config, dek)
+    }
+
     #[cfg(unix)]
     #[test]
     fn auth_config_is_private_to_its_owner() {
@@ -476,7 +591,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        state.setup_password("fixture-password").unwrap();
+        setup(&mut state, "fixture-password").unwrap();
         let mode = std::fs::metadata(dir.path().join("auth.json"))
             .unwrap()
             .permissions()
@@ -518,13 +633,11 @@ mod tests {
         )
         .unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        assert!(state.verify_and_unlock("fixture-password").unwrap());
+        assert!(verify_and_unlock(&mut state, "fixture-password").unwrap());
         assert_eq!(state.get_dek().unwrap(), *LEGACY_DEK);
-        state
-            .change_password("fixture-password", "replacement-password")
-            .unwrap();
+        change_password(&mut state, "fixture-password", "replacement-password").unwrap();
         let mut reopened = CryptoState::load(dir.path()).unwrap();
-        assert!(reopened.verify_and_unlock("replacement-password").unwrap());
+        assert!(verify_and_unlock(&mut reopened, "replacement-password").unwrap());
         assert_eq!(reopened.get_dek().unwrap(), *LEGACY_DEK);
     }
 
@@ -570,7 +683,7 @@ mod tests {
         )
         .unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        assert!(state.verify_and_unlock("fixture-password").is_err());
+        assert!(verify_and_unlock(&mut state, "fixture-password").is_err());
         assert!(!state.is_unlocked());
     }
 
@@ -587,8 +700,8 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         let mut a = CryptoState::load(a.path()).unwrap();
         let mut b = CryptoState::load(b.path()).unwrap();
-        a.setup_password("same-password").unwrap();
-        b.setup_password("same-password").unwrap();
+        setup(&mut a, "same-password").unwrap();
+        setup(&mut b, "same-password").unwrap();
         assert_ne!(a.get_dek(), b.get_dek());
         assert_ne!(
             a.auth_config.as_ref().unwrap().argon2_salt,
@@ -605,11 +718,11 @@ mod tests {
     fn malformed_auth_nonce_returns_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
-        state.setup_password("fixture-password").unwrap();
+        setup(&mut state, "fixture-password").unwrap();
         state.lock();
         for len in [0, NONCE_LEN - 1, NONCE_LEN, NONCE_LEN + 1] {
             state.auth_config.as_mut().unwrap().dek_nonce = base64_encode(&vec![0; len]);
-            assert!(state.verify_and_unlock("fixture-password").is_err());
+            assert!(verify_and_unlock(&mut state, "fixture-password").is_err());
         }
     }
 
@@ -676,7 +789,7 @@ mod tests {
         assert!(!state.is_initialized());
         assert!(!state.is_unlocked());
 
-        state.setup_password("test-password-123").unwrap();
+        setup(&mut state, "test-password-123").unwrap();
         assert!(state.is_initialized());
         assert!(state.is_unlocked());
 
@@ -686,12 +799,12 @@ mod tests {
         assert!(!state.is_unlocked());
 
         // Unlock with correct password
-        assert!(state.verify_and_unlock("test-password-123").unwrap());
+        assert!(verify_and_unlock(&mut state, "test-password-123").unwrap());
         assert!(state.is_unlocked());
 
         // Lock and try wrong password
         state.lock();
-        assert!(!state.verify_and_unlock("wrong-password").unwrap());
+        assert!(!verify_and_unlock(&mut state, "wrong-password").unwrap());
         assert!(!state.is_unlocked());
     }
 
@@ -700,14 +813,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
 
-        state.setup_password("test-password-123").unwrap();
+        setup(&mut state, "test-password-123").unwrap();
         assert!(state.is_unlocked());
 
         // A wrong password must be rejected on the cached fast path too,
         // and must not lock the server.
-        assert!(!state.verify_and_unlock("wrong-password").unwrap());
+        assert!(!verify_and_unlock(&mut state, "wrong-password").unwrap());
         assert!(state.is_unlocked());
-        assert!(state.verify_and_unlock("test-password-123").unwrap());
+        assert!(verify_and_unlock(&mut state, "test-password-123").unwrap());
     }
 
     #[test]
@@ -715,12 +828,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = CryptoState::load(dir.path()).unwrap();
 
-        state.setup_password("old-password").unwrap();
+        setup(&mut state, "old-password").unwrap();
         let dek_before = state.get_dek().unwrap();
 
-        state
-            .change_password("old-password", "new-password")
-            .unwrap();
+        change_password(&mut state, "old-password", "new-password").unwrap();
         let dek_after = state.get_dek().unwrap();
 
         // DEK should be the same after password change
@@ -728,9 +839,9 @@ mod tests {
 
         // Old password should no longer work
         state.lock();
-        assert!(!state.verify_and_unlock("old-password").unwrap());
+        assert!(!verify_and_unlock(&mut state, "old-password").unwrap());
 
         // New password should work
-        assert!(state.verify_and_unlock("new-password").unwrap());
+        assert!(verify_and_unlock(&mut state, "new-password").unwrap());
     }
 }

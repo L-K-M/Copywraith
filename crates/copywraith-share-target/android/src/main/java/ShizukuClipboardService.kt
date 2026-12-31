@@ -1,6 +1,7 @@
 package ch.lkmc.copywraith.share
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -8,35 +9,22 @@ import android.os.Parcel
 import android.os.RemoteException
 import android.system.Os
 import android.util.Log
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 
 class ShizukuClipboardService : IShizukuClipboardService.Stub() {
   private var callback: IShizukuClipboardCallback? = null
   private var listener: IBinder? = null
   private var clipboard: IBinder? = null
   private var callingPackage: String = "ch.lkmc.copywraith"
-  private var primaryServerUrl: String = ""
-  private var fallbackServerUrl: String = ""
-  private var apiKey: String = ""
   private var lastText: String? = null
-  private var lastUploadedHash: String? = null
   private var statusText: String = "idle"
 
   override fun start(
     callback: IShizukuClipboardCallback?,
-    callingPackage: String?,
-    primaryServerUrl: String?,
-    fallbackServerUrl: String?,
-    apiKey: String?
+    callingPackage: String?
   ) {
+    lastText = null
     this.callback = callback
-    this.callingPackage = callingPackage?.takeIf { it.isNotBlank() } ?: "ch.lkmc.copywraith"
-    this.primaryServerUrl = normalizeBaseUrl(primaryServerUrl)
-    this.fallbackServerUrl = normalizeBaseUrl(fallbackServerUrl)
-    this.apiKey = apiKey.orEmpty()
+    this.callingPackage = resolveCallingPackage(callingPackage)
     try {
       val service = getSystemServiceBinder("clipboard")
       clipboard = service
@@ -91,9 +79,9 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
   }
 
   override fun readCurrentText(callingPackage: String?): String {
-    if (!callingPackage.isNullOrBlank()) {
-      this.callingPackage = callingPackage
-    }
+    // The app passes its own package here, but the service runs as shell or
+    // root, so resolve the package that belongs to that UID instead.
+    this.callingPackage = resolveCallingPackage(callingPackage)
     return readClipboardText() ?: ""
   }
 
@@ -107,67 +95,27 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
   private fun publishCurrentClipboard() {
     val text = readClipboardText()?.takeIf { it.isNotBlank() } ?: return
     if (text == lastText) return
-    lastText = text
     try {
-      callback?.onClipboardText(text)
+      callback?.onClipboardText(text) ?: return
+      lastText = text
     } catch (e: RemoteException) {
       Log.d(TAG, "Clipboard callback failed", e)
     }
-    uploadClipboardText(text)
   }
 
-  private fun uploadClipboardText(text: String) {
-    val contentHash = sha256Hex(text.toByteArray(Charsets.UTF_8))
-    if (contentHash == lastUploadedHash) return
-    val endpoints = listOf(primaryServerUrl, fallbackServerUrl).filter { it.isNotBlank() }
-    if (endpoints.isEmpty()) {
-      setStatus("listening", "Shizuku listener captured clipboard; no server URL configured for direct upload.")
-      return
-    }
-
-    Thread {
-      val uploaded = endpoints.any { endpoint -> postClipboardText(endpoint, text, contentHash) }
-      if (uploaded) {
-        lastUploadedHash = contentHash
-        setStatus("listening", "Shizuku listener uploaded clipboard text to the server.")
-      } else {
-        setStatus("sync_failed", "Shizuku listener captured clipboard, but direct server upload failed.")
-      }
-    }.start()
-  }
-
-  private fun postClipboardText(endpoint: String, text: String, contentHash: String): Boolean {
-    return try {
-      val body = JSONObject()
-        .put("content_type", "text")
-        .put("text_content", text)
-        .put("flavors", JSONObject().put("text_plain", text))
-        .put("source_app", "Android Shizuku clipboard")
-        .put("starred", false)
-        .put("content_hash", contentHash)
-        .toString()
-        .toByteArray(Charsets.UTF_8)
-
-      val connection = (URL("$endpoint/api/entries").openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        connectTimeout = 10000
-        readTimeout = 30000
-        doOutput = true
-        setRequestProperty("Content-Type", "application/json")
-        if (apiKey.isNotBlank()) {
-          setRequestProperty("Authorization", "Bearer $apiKey")
-        }
-      }
-      connection.outputStream.use { it.write(body) }
-      val code = connection.responseCode
-      val responseStream = if (code >= 400) connection.errorStream else connection.inputStream
-      responseStream?.close()
-      connection.disconnect()
-      code in 200..299
-    } catch (e: Throwable) {
-      Log.d(TAG, "Failed direct Shizuku upload to $endpoint", e)
-      false
-    }
+  /**
+   * Package name that matches the UID this helper runs as.
+   *
+   * Shizuku runs the helper as ADB shell (uid 2000) or root (uid 0), never as
+   * Copywraith's own app UID. AOSP's clipboard service checks the calling
+   * package against the caller's UID and checks
+   * READ_CLIPBOARD_IN_BACKGROUND for that package, which com.android.shell
+   * holds. Passing the app package made shell mode fail the check.
+   */
+  private fun resolveCallingPackage(requested: String?): String {
+    val uid = Os.getuid()
+    if (uid == 0 || uid == 2000) return SHELL_PACKAGE
+    return requested?.takeIf { it.isNotBlank() } ?: DEFAULT_PACKAGE
   }
 
   private fun readClipboardText(): String? {
@@ -177,6 +125,7 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
 
     return try {
       val clip = getPrimaryClip(service) ?: return null
+      if (isSensitiveClip(clip)) return null
       val item = if (clip.itemCount > 0) clip.getItemAt(0) else return null
       item.text?.toString()?.takeIf { it.isNotBlank() }
         ?: item.coerceToText(null)?.toString()?.takeIf { it.isNotBlank() }
@@ -185,6 +134,16 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
       Log.d(TAG, "Failed to read clipboard", e)
       null
     }
+  }
+
+  private fun isSensitiveClip(clip: ClipData): Boolean {
+    val extras = clip.description.extras ?: return false
+    val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      ClipDescription.EXTRA_IS_SENSITIVE
+    } else {
+      "android.content.extra.IS_SENSITIVE"
+    }
+    return extras.getBoolean(key, false)
   }
 
   private fun getPrimaryClip(service: IBinder): ClipData? {
@@ -271,15 +230,6 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
     }
   }
 
-  private fun normalizeBaseUrl(url: String?): String {
-    return url.orEmpty().trim().trimEnd('/')
-  }
-
-  private fun sha256Hex(bytes: ByteArray): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-    return digest.joinToString("") { byte -> "%02x".format(byte) }
-  }
-
   private fun setStatus(state: String, message: String) {
     statusText = "$state: $message"
     try {
@@ -290,6 +240,8 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
 
   private companion object {
     const val TAG = "CopywraithShizuku"
+    const val SHELL_PACKAGE = "com.android.shell"
+    const val DEFAULT_PACKAGE = "ch.lkmc.copywraith"
     const val CLIPBOARD_DESCRIPTOR = "android.content.IClipboard"
     const val CLIP_LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
     const val TRANSACTION_DISPATCH_PRIMARY_CLIP_CHANGED = IBinder.FIRST_CALL_TRANSACTION

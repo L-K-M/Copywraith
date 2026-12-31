@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-12-28
 
-Earlier history lives in the commit log and any GitHub releases.
+### Fixed
+
+- The Android app builds again with version 9 of the Android build tools and
+  keeps its list of open-source licenses. Because of these errors 0.4.0 was
+  tagged but never published, so this release contains all of its changes.
+
+## 0.4.0 - 2026-12-28
 
 ### Added
 
+- A Flatpak for Linux, next to the `.deb`, the `.rpm` and the AppImage. The
+  README lists what it cannot do. Every release now installs the `.rpm` on
+  Fedora and openSUSE before it goes out.
 - Pause clipboard capture for 5 minutes, 1 hour or until resumed from the
   status bar. A restart always resumes capture. (#161)
 - Popup keyboard shortcuts: Mod+1 to Mod+9 paste a row, Mod+S stars,
@@ -62,6 +71,10 @@ Earlier history lives in the commit log and any GitHub releases.
 
 ### Fixed
 
+- The AppImage starts on distributions with a recent Mesa, such as Fedora 45.
+  An old Wayland library inside it left the window empty there.
+- "Start at login" works in the AppImage. The saved entry pointed to a
+  temporary folder that is gone after a restart.
 - On an Android phone in dark mode the status bar clock and battery, and
   the navigation buttons, were drawn white on Copywraith's white window
   and could not be seen. They are now dark (the navigation buttons from
@@ -104,3 +117,5 @@ Earlier history lives in the commit log and any GitHub releases.
   than the window, and the shaded popup is 39px tall so the title bar is not
   clipped. Dialogs keep their 12px margin and Android toasts their position
   through the library's new safe-area and toast offset tokens.
+
+Earlier history lives in the commit log and any GitHub releases.

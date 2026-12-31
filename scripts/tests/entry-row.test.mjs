@@ -46,7 +46,7 @@ for (const altKey of [false, true]) {
 }
 
 // Compile the actual image state/effect with Svelte so dependency tracking is tested.
-test('refreshing metadata retains the image; changing identity fetches again', async () => {
+test('refreshing metadata, sensitivity, and identity control the row image', async () => {
   const { compileModule } = await import('svelte/compiler');
   const { effect_root, flush } = await import('svelte/internal/client');
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
@@ -61,23 +61,46 @@ test('refreshing metadata retains the image; changing identity fetches again', a
       ${declarations}
       imageVisible = true;
       ${source.slice(effectStart, effectEnd)}
-      return (replacement) => { entry = replacement; };
+      return {
+        replace: (replacement) => { entry = replacement; },
+        imageData: () => imageData,
+        imageEntryId: () => imageEntryId
+      };
     }`;
     const compiled = compileModule(ts.transpile(module, { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }), { filename: 'image.svelte.js' });
     const path = `${directory}/image.mjs`;
     await writeFile(path, compiled.js.code);
     const { create } = await import(path);
     const calls = [];
-    let replace;
+    let controls;
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
     dispose = effect_root(() => {
-      replace = create({ getEntryImage: async (id) => { calls.push(id); return 'image'; } });
+      controls = create({ getEntryImage: async (id) => { calls.push(id); return 'image'; } });
     });
     flush();
+    await settle();
     assert.deepEqual(calls, ['image-a']);
-    flush(() => replace({ id: 'image-a', has_image: true, starred: true }));
+    assert.equal(controls.imageData(), 'image');
+
+    flush(() => controls.replace({ id: 'image-a', has_image: true, starred: true, sensitive: false }));
+    await settle();
     assert.deepEqual(calls, ['image-a']);
-    flush(() => replace({ id: 'image-b', has_image: true, starred: false }));
-    assert.deepEqual(calls, ['image-a', 'image-b']);
+    assert.equal(controls.imageData(), 'image', 'a metadata refresh keeps the decoded thumbnail');
+
+    flush(() => controls.replace({ id: 'image-a', has_image: true, starred: true, sensitive: true }));
+    await settle();
+    assert.deepEqual(calls, ['image-a'], 'marking sensitive does not ask the backend for the image again');
+    assert.equal(controls.imageEntryId(), null);
+    assert.equal(controls.imageData(), null, 'marking sensitive drops the decoded thumbnail');
+
+    flush(() => controls.replace({ id: 'image-a', has_image: true, starred: true, sensitive: false }));
+    await settle();
+    assert.deepEqual(calls, ['image-a', 'image-a'], 'clearing sensitive fetches the thumbnail again');
+    assert.equal(controls.imageData(), 'image');
+
+    flush(() => controls.replace({ id: 'image-b', has_image: true, starred: false, sensitive: false }));
+    await settle();
+    assert.deepEqual(calls, ['image-a', 'image-a', 'image-b']);
   } finally {
     dispose?.();
     await rm(directory, { recursive: true, force: true });

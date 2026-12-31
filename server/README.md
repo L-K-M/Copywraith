@@ -142,6 +142,23 @@ Server data is stored under `COPYWRAITH_DATA_DIR`:
 
 Entries are deduplicated by SHA-256 `content_hash`.
 
+### Upgrading an existing password-protected server
+
+On the first authorized request after upgrading (or first unlock), the server
+checks stored data once in the background: rows are encrypted where needed,
+the search index is rebuilt, SQLite `VACUUM` and a WAL truncation remove old
+plaintext remnants, and blobs are encrypted where needed. Expect one longer
+moment for that first request, and make sure the data directory has free disk
+space roughly equal to the size of `copywraith.db` for `VACUUM`. If that space
+is not available, the server logs a warning, keeps serving, and retries after
+the next start. New and migrated blob files get mode `0600` on Unix, so backup
+jobs running as another user may no longer read them. A blob that cannot be
+read is logged once per start and does not block serving.
+
+The upgrade only affects the live data directory. Earlier backups and snapshots
+can still contain plaintext clips and files. Restrict access to them and keep
+a verified, protected backup during the upgrade.
+
 ## Docker Notes
 
 The server Docker builder image must use Rust 1.98 or newer. If a build fails with ``feature `edition2024` is required``, rebuild with the current Dockerfile:

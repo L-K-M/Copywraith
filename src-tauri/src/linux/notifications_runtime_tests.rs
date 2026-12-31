@@ -59,7 +59,7 @@ fn plasma_runtime_native_guidance_keeps_target_focus() {
         .success());
     let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
     loop {
-        if manual_paste().is_ok() {
+        if manual_paste(&PasteFailure::Missing, None).is_ok() {
             break;
         }
         assert!(

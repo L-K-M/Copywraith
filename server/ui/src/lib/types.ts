@@ -15,6 +15,8 @@ export interface EntryResponse {
 	source_app: string | null;
 	starred: boolean;
 	sensitive: boolean;
+	/** The server could not decrypt this row (for example a damaged key). */
+	unreadable?: boolean;
 	created_at: string;
 	updated_at: string;
 	blob_url: string | null;

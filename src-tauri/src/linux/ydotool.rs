@@ -16,11 +16,34 @@ enum KeySyntax {
     Evdev,
 }
 
-pub(super) fn paste() -> Result<(), String> {
+/// Why automatic paste could not run. The message names the actual problem so
+/// the notification does not always suggest installing ydotool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PasteFailure {
+    Missing,
+    Daemon,
+    Permission,
+    Unsupported(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for PasteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PasteFailure::Missing => formatter.write_str("ydotool is not installed"),
+            PasteFailure::Daemon => formatter.write_str("the ydotoold service is not running"),
+            PasteFailure::Permission => formatter.write_str("no permission to use /dev/uinput"),
+            PasteFailure::Unsupported(reason) => formatter.write_str(reason),
+            PasteFailure::Failed(diagnostic) => formatter.write_str(diagnostic),
+        }
+    }
+}
+
+pub(super) fn paste() -> Result<(), PasteFailure> {
     paste_with(Path::new("ydotool"))
 }
 
-fn paste_with(program: &Path) -> Result<(), String> {
+fn paste_with(program: &Path) -> Result<(), PasteFailure> {
     let keys = match key_syntax(program)? {
         KeySyntax::Symbolic => vec![LEGACY_PASTE_KEYS.to_string()],
         KeySyntax::Evdev => vec![
@@ -34,31 +57,56 @@ fn paste_with(program: &Path) -> Result<(), String> {
         .arg("key")
         .args(keys)
         .output()
-        .map_err(|e| format!("failed to run ydotool: {e}"))?;
+        .map_err(|error| classify_io_error("run ydotool", error))?;
 
     if output.status.success() {
         return Ok(());
     }
 
-    let diagnostic = output_text(&output);
-    Err(if diagnostic.is_empty() {
-        "ydotool failed (is ydotoold running?)".to_string()
-    } else {
-        format!("ydotool failed: {diagnostic}")
-    })
+    Err(classify_failed_output(&output))
 }
 
-fn key_syntax(program: &Path) -> Result<KeySyntax, String> {
+fn classify_io_error(action: &str, error: std::io::Error) -> PasteFailure {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        PasteFailure::Missing
+    } else {
+        PasteFailure::Failed(format!("could not {action}: {error}"))
+    }
+}
+
+fn classify_failed_output(output: &Output) -> PasteFailure {
+    let diagnostic = output_text(output);
+    let lower = diagnostic.to_ascii_lowercase();
+    let uinput_blocked = lower.contains("/dev/uinput")
+        && (lower.contains("permission denied") || lower.contains("operation not permitted"));
+    if uinput_blocked {
+        return PasteFailure::Permission;
+    }
+    if lower.contains("ydotoold") || lower.contains("socket") {
+        return PasteFailure::Daemon;
+    }
+    if diagnostic.is_empty() {
+        return PasteFailure::Failed(format!(
+            "ydotool exited with {} and no output",
+            output.status
+        ));
+    }
+    PasteFailure::Failed(diagnostic)
+}
+
+fn key_syntax(program: &Path) -> Result<KeySyntax, PasteFailure> {
     // Top-level help needs neither a daemon nor /dev/uinput. 0.1.8 treats
     // numeric arguments as digit keys, so never try both syntaxes as fallback.
     let output = Command::new(program)
         .arg("help")
         .output()
-        .map_err(|e| format!("failed to inspect ydotool: {e}"))?;
+        .map_err(|error| classify_io_error("inspect ydotool", error))?;
     let help = output_text(&output);
     let has_key_command = help.lines().any(|line| line.trim() == "key");
     if !help.contains("Usage: ydotool <cmd> <args>") || !has_key_command {
-        return Err("unrecognized ydotool help; refusing to inject keys".to_string());
+        return Err(PasteFailure::Unsupported(
+            "unrecognized ydotool help; refusing to inject keys".to_string(),
+        ));
     }
 
     // The 1.x rewrite advertises its configurable socket; 0.1.8 has a fixed
@@ -69,7 +117,9 @@ fn key_syntax(program: &Path) -> Result<KeySyntax, String> {
     if output.status.code() == Some(LEGACY_HELP_EXIT_CODE) && !help.contains(SOCKET_OVERRIDE_ENV) {
         return Ok(KeySyntax::Symbolic);
     }
-    Err("unsupported ydotool help; refusing to inject keys".to_string())
+    Err(PasteFailure::Unsupported(
+        "unsupported ydotool help; refusing to inject keys".to_string(),
+    ))
 }
 
 fn output_text(output: &Output) -> String {
@@ -161,6 +211,7 @@ esac
         );
         assert!(paste_with(&program.path)
             .unwrap_err()
+            .to_string()
             .contains("refusing to inject keys"));
     }
 
@@ -174,9 +225,92 @@ case "$*" in
 esac
 "#,
         );
-        assert!(paste_with(&program.path)
-            .unwrap_err()
-            .contains("failed to connect socket"));
+        assert_eq!(paste_with(&program.path), Err(PasteFailure::Daemon));
+    }
+
+    #[test]
+    fn uinput_permission_errors_are_not_reported_as_a_missing_program() {
+        let program = FakeYdotool::new(
+            r#"
+case "$*" in
+    help) printf 'Usage: ydotool <cmd> <args>\n  key\nYDOTOOL_SOCKET\n' ;;
+    *) echo 'Failed to open /dev/uinput: Permission denied' >&2; exit 1 ;;
+esac
+"#,
+        );
+        assert_eq!(paste_with(&program.path), Err(PasteFailure::Permission));
+    }
+
+    #[test]
+    fn an_absent_ydotool_program_is_missing() {
+        assert_eq!(
+            paste_with(Path::new("/nonexistent/copywraith-ydotool")),
+            Err(PasteFailure::Missing)
+        );
+    }
+
+    #[test]
+    fn other_ydotool_failures_keep_their_diagnostic() {
+        let program = FakeYdotool::new(
+            r#"
+case "$*" in
+    help) printf 'Usage: ydotool <cmd> <args>\n  key\nYDOTOOL_SOCKET\n' ;;
+    *) echo 'device is busy' >&2; exit 2 ;;
+esac
+"#,
+        );
+        assert_eq!(
+            paste_with(&program.path),
+            Err(PasteFailure::Failed("device is busy".into()))
+        );
+    }
+
+    #[test]
+    fn a_missing_uinput_device_is_not_reported_as_a_permission_problem() {
+        let program = FakeYdotool::new(
+            r#"
+case "$*" in
+    help) printf 'Usage: ydotool <cmd> <args>\n  key\nYDOTOOL_SOCKET\n' ;;
+    *) echo 'Failed to open /dev/uinput: No such file or directory' >&2; exit 1 ;;
+esac
+"#,
+        );
+        assert_eq!(
+            paste_with(&program.path),
+            Err(PasteFailure::Failed(
+                "Failed to open /dev/uinput: No such file or directory".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn empty_failure_output_is_a_neutral_unknown_failure() {
+        let program = FakeYdotool::new(
+            r#"
+case "$*" in
+    help) printf 'Usage: ydotool <cmd> <args>\n  key\nYDOTOOL_SOCKET\n' ;;
+    *) exit 3 ;;
+esac
+"#,
+        );
+        let failure = paste_with(&program.path).unwrap_err();
+        assert!(
+            matches!(&failure, PasteFailure::Failed(message) if message.contains("no output") && !message.contains('?')),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn io_errors_do_not_repeat_the_word_failed() {
+        let failure = classify_io_error(
+            "run ydotool",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert_eq!(
+            failure,
+            PasteFailure::Failed("could not run ydotool: denied".into())
+        );
+        assert!(!failure.to_string().contains("failed to run"));
     }
 
     #[test]

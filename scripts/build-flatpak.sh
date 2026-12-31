@@ -73,8 +73,19 @@ if ! find "$WORK/stage/share/icons" "$WORK/stage/share/pixmaps" -name "$APP_ID.*
   ICON="$(find "$WORK/stage/share/icons" "$WORK/stage/share/pixmaps" -name '*.png' -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -n1 | cut -f2- || true)"
   [ -n "$ICON" ] || ICON="$(find "$WORK/stage/share/icons" "$WORK/stage/share/pixmaps" \( -name '*.svg' -o -name '*.png' \) -print -quit 2>/dev/null || true)"
   [ -n "$ICON" ] || die "no icon inside $DEB"
-  cp "$ICON" "$(dirname "$ICON")/$APP_ID.${ICON##*.}"
+  # Copy every size of that icon: AppStream compose (flatpak-builder runs it
+  # on the metainfo) needs one of at least 64x64 in a plain size directory,
+  # and Tauri puts its largest icon in 256x256@2.
+  while IFS= read -r size; do
+    cp "$size" "$(dirname "$size")/$APP_ID.${size##*.}"
+  done < <(find "$WORK/stage/share/icons" "$WORK/stage/share/pixmaps" -name "$(basename "$ICON")" 2>/dev/null || true)
 fi
+
+# Software centers and `flatpak list` read the version from here.
+VERSION="$(dpkg-deb -f "$DEB" Version)"
+mkdir -p "$WORK/stage/share/metainfo"
+sed -e "s|@VERSION@|$VERSION|" -e "s|@DATE@|$(date -u +%F)|" "$ROOT/flatpak/$APP_ID.metainfo.xml" \
+  > "$WORK/stage/share/metainfo/$APP_ID.metainfo.xml"
 
 flatpak remote-add --user --if-not-exists flathub "$FLATHUB_REPO"
 # --disable-rofiles-fuse: containers (CI) have no FUSE, and a copy-only build
@@ -91,8 +102,10 @@ COMMAND_NAME="$(sed -n '/^command:[[:space:]]*/{s///;p;q}' "$MANIFEST")"
 [ -n "$COMMAND_NAME" ] || die "no command: key in $MANIFEST"
 flatpak-builder --run "$WORK/build" "$MANIFEST" \
   sh -c 'bin="/app/bin/$1"; test -x "$bin" || { echo "missing $bin" >&2; ls -l /app/bin >&2; exit 1; }; bad="$(ldd "$bin" 2>/dev/null | grep "not found" || true)"; [ -z "$bad" ] || { printf "unresolved libraries:\n%s\n" "$bad" >&2; exit 1; }; for f in copyright Third-Party-Notices.txt Rust-Licenses.html; do test -s "/app/share/doc/copywraith/$f" || { echo "missing /app/share/doc/copywraith/$f" >&2; exit 1; }; done' _ "$COMMAND_NAME"
+# Copywraith loads the tray library while it starts, where ldd cannot see it.
+flatpak-builder --run "$WORK/build" "$MANIFEST" \
+  python3 -c 'import ctypes; ctypes.CDLL("libayatana-appindicator3.so.1")'
 
-VERSION="$(dpkg-deb -f "$DEB" Version)"
 BUNDLE="$ROOT/dist/Copywraith-$VERSION-linux.flatpak"
 flatpak build-bundle --runtime-repo="$FLATHUB_REPO" \
   "$WORK/repo" "$BUNDLE" "$APP_ID"

@@ -18,6 +18,17 @@
 		filterInput?.select();
 	}
 
+	/** Append a printable key pressed outside the field and focus the filter. */
+	export function typeToFilter(character: string) {
+		if (!filterInput) return;
+		const nextValue = `${$filterText}${character}`;
+		filterInput.focus();
+		filterInput.value = nextValue;
+		filterText.set(nextValue);
+		debouncedLoad();
+		filterInput.setSelectionRange(nextValue.length, nextValue.length);
+	}
+
 	function handleInput(e: Event) {
 		const target = e.target as HTMLInputElement;
 		filterText.set(target.value);
@@ -176,20 +187,22 @@
 	 * library, hence :global; the label stays the tap target it already is.
 	 */
 	.filter-bar.mobile .filter-input {
-		min-height: 40px;
+		min-height: 44px;
+		padding-right: 64px;
 	}
 
 	.filter-bar.mobile .clear-filter-btn {
-		height: 32px;
+		height: 44px;
+		min-width: 52px;
 		font-size: 16px;
 	}
 
 	.filter-bar.mobile :global(.sys7-checkbox) {
-		min-height: 40px;
+		min-height: 44px;
 	}
 
 	.filter-bar.mobile :global(.sys7-btn) {
-		min-height: 36px;
+		min-height: 44px;
 	}
 
 	@media (max-width: 520px) {

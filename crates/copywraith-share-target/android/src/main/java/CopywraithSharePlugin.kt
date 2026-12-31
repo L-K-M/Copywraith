@@ -1,6 +1,10 @@
 package ch.lkmc.copywraith.share
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Intent
@@ -8,6 +12,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -24,12 +29,6 @@ import java.io.FileOutputStream
 import java.util.UUID
 import rikka.shizuku.Shizuku
 
-class ShizukuStartArgs {
-  var server_url_primary: String? = null
-  var server_url_fallback: String? = null
-  var api_key: String? = null
-}
-
 @TauriPlugin
 class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
   private var shizukuService: IShizukuClipboardService? = null
@@ -39,7 +38,6 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
   private var shizukuBackendUid: Int? = null
   private var lastShizukuText: String? = null
   private var lastShizukuTextAt: Long = 0L
-  private var pendingShizukuConfig = ShizukuStartArgs()
 
   private val shizukuCallback = object : IShizukuClipboardCallback.Stub() {
     override fun onClipboardText(text: String?) {
@@ -50,7 +48,7 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
 
       val items = JSONArray()
       items.put(textShareItem(text).put("source_app", "Android Shizuku clipboard"))
-      if (!persistShareBatch(items)) return
+      if (!persistShareBatch(items, JSONArray())) return
 
       val payload = JSObject()
       payload.put("captured_at", lastShizukuTextAt)
@@ -71,14 +69,8 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
         return
       }
       try {
-        boundService.start(
-          shizukuCallback,
-          activity.packageName,
-          pendingShizukuConfig.server_url_primary.orEmpty(),
-          pendingShizukuConfig.server_url_fallback.orEmpty(),
-          pendingShizukuConfig.api_key.orEmpty()
-        )
-        updateShizukuStatus("listening", "Shizuku clipboard listener is running.")
+        boundService.start(shizukuCallback, activity.packageName)
+        updateStatusFromService(boundService.status())
       } catch (e: Exception) {
         updateShizukuStatus("error", "Failed to start Shizuku listener: ${e.message ?: e.javaClass.simpleName}")
       }
@@ -149,11 +141,6 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun startShizukuClipboardListener(invoke: Invoke) {
-    pendingShizukuConfig = try {
-      invoke.parseArgs(ShizukuStartArgs::class.java)
-    } catch (_: Exception) {
-      ShizukuStartArgs()
-    }
     shizukuRequested = true
     val started = startShizukuListenerIfReady(requestPermission = true)
     val result = shizukuStatusObject()
@@ -172,6 +159,41 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
     unbindShizukuService(remove = true)
     updateShizukuStatus("disabled", "Shizuku clipboard listener is disabled.")
     invoke.resolve(shizukuStatusObject())
+  }
+
+  @Command
+  fun readClipboardText(invoke: Invoke) {
+    val result = JSObject()
+    try {
+      val manager = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      val clip = if (manager.hasPrimaryClip()) manager.primaryClip else null
+      val sensitive = clip?.let { isSensitiveClip(it) } ?: false
+      result.put("sensitive", sensitive)
+      if (sensitive || clip == null || clip.itemCount == 0) {
+        result.put("text", "")
+      } else {
+        val item = clip.getItemAt(0)
+        val text = item.text?.toString()
+          ?: item.coerceToText(activity)?.toString()
+          ?: ""
+        result.put("text", text)
+      }
+    } catch (e: Exception) {
+      result.put("sensitive", false)
+      result.put("text", "")
+      result.put("error", e.message ?: e.javaClass.simpleName)
+    }
+    invoke.resolve(result)
+  }
+
+  private fun isSensitiveClip(clip: ClipData): Boolean {
+    val extras = clip.description.extras ?: return false
+    val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      ClipDescription.EXTRA_IS_SENSITIVE
+    } else {
+      "android.content.extra.IS_SENSITIVE"
+    }
+    return extras.getBoolean(key, false)
   }
 
   @Command
@@ -286,6 +308,21 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
       .version(SHIZUKU_USER_SERVICE_VERSION)
   }
 
+  /**
+   * Reflect the helper's own report after start instead of always claiming it
+   * is listening. A failed bind or a denied clipboard read sets an error or
+   * unavailable status in the service, which used to be overwritten.
+   */
+  private fun updateStatusFromService(reported: String) {
+    val separator = reported.indexOf(": ")
+    val state = if (separator > 0) reported.substring(0, separator) else ""
+    val message = if (separator > 0) reported.substring(separator + 2) else reported
+    when (state) {
+      "error", "unavailable" -> updateShizukuStatus(state, message)
+      else -> updateShizukuStatus("listening", "Shizuku clipboard listener is running.")
+    }
+  }
+
   private fun updateShizukuStatus(state: String, message: String) {
     shizukuState = state
     shizukuMessage = message
@@ -316,36 +353,45 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
       else -> false
     }
 
-    if (staged) {
-      intent.action = Intent.ACTION_MAIN
-      intent.removeExtra(Intent.EXTRA_TEXT)
-      intent.removeExtra(Intent.EXTRA_STREAM)
-    }
+    // A share intent is one-shot. Consume it even when nothing could be staged
+    // (an oversized file, an unreadable URI) so every refresh does not copy a
+    // large video again. A rejected file is already recorded in the batch.
+    intent.action = Intent.ACTION_MAIN
+    intent.removeExtra(Intent.EXTRA_TEXT)
+    intent.removeExtra(Intent.EXTRA_STREAM)
 
     return staged
   }
 
   private fun handleSendIntent(intent: Intent): Boolean {
     val items = JSONArray()
+    val rejected = JSONArray()
 
     intent.getStringExtra(Intent.EXTRA_TEXT)
       ?.takeIf { it.isNotBlank() }
       ?.let { text -> items.put(textShareItem(text)) }
 
     intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-      ?.let { uri -> persistSharedUri(uri, intent.type)?.let(items::put) }
+      ?.let { uri ->
+        val outcome = persistSharedUri(uri, intent.type)
+        outcome.item?.let(items::put)
+        outcome.rejected?.let(rejected::put)
+      }
 
-    return persistShareBatch(items)
+    return persistShareBatch(items, rejected)
   }
 
   private fun handleSendMultipleIntent(intent: Intent): Boolean {
     val items = JSONArray()
+    val rejected = JSONArray()
     val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: return false
     for (uri in uris) {
-      persistSharedUri(uri, intent.type)?.let(items::put)
+      val outcome = persistSharedUri(uri, intent.type)
+      outcome.item?.let(items::put)
+      outcome.rejected?.let(rejected::put)
     }
 
-    return persistShareBatch(items)
+    return persistShareBatch(items, rejected)
   }
 
   private fun textShareItem(text: String): JSONObject {
@@ -354,19 +400,31 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
       .put("text", text)
   }
 
-  private fun persistSharedUri(uri: Uri, fallbackMimeType: String?): JSONObject? {
+  private data class SharedUriOutcome(val item: JSONObject?, val rejected: JSONObject?)
+
+  private fun persistSharedUri(uri: Uri, fallbackMimeType: String?): SharedUriOutcome {
     if (!isForeignContentUri(uri)) {
       // Scheme and authority only: the path can name the sender's files.
       android.util.Log.w(
         "CopywraithShare",
         "Ignoring shared URI (scheme=${uri.scheme}, authority=${uri.authority})"
       )
-      return null
+      // An untrusted URI is not a user-facing failure; leave it out of the
+      // skipped list so a hostile share cannot inject text into the modal.
+      return SharedUriOutcome(null, null)
     }
 
     val resolver = activity.contentResolver
     val mimeType = resolver.getType(uri) ?: fallbackMimeType ?: "application/octet-stream"
     val displayName = getDisplayName(uri) ?: fallbackFileName(mimeType)
+
+    // Check the provider's declared size before reading. Without this an
+    // oversized video was copied up to 64 MiB and then discarded.
+    val declaredSize = getDeclaredSize(uri)
+    if (declaredSize != null && declaredSize > MAX_SHARED_FILE_BYTES) {
+      return SharedUriOutcome(null, rejectedShareItem(displayName, REJECT_TOO_LARGE))
+    }
+
     val targetDir = File(activity.dataDir, "pending-shares/files").apply { mkdirs() }
     val target = File(
       targetDir,
@@ -374,32 +432,60 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
     )
 
     return try {
-      resolver.openInputStream(uri)?.use { input ->
+      val input = resolver.openInputStream(uri)
+        ?: return SharedUriOutcome(null, rejectedShareItem(displayName, REJECT_UNREADABLE))
+      input.use { stream ->
         FileOutputStream(target).use { output ->
-          if (!copyWithLimit(input, output, MAX_SHARED_FILE_BYTES)) {
+          if (!copyWithLimit(stream, output, MAX_SHARED_FILE_BYTES)) {
             target.delete()
-            return null
+            return SharedUriOutcome(null, rejectedShareItem(displayName, REJECT_TOO_LARGE))
           }
         }
-      } ?: return null
+      }
 
-      JSONObject()
-        .put("type", "file")
-        .put("mime_type", mimeType)
-        .put("file_name", displayName)
-        .put("stored_path", target.absolutePath)
+      SharedUriOutcome(
+        JSONObject()
+          .put("type", "file")
+          .put("mime_type", mimeType)
+          .put("file_name", displayName)
+          .put("stored_path", target.absolutePath),
+        null
+      )
     } catch (_: Exception) {
       target.delete()
+      SharedUriOutcome(null, rejectedShareItem(displayName, REJECT_UNREADABLE))
+    }
+  }
+
+  private fun rejectedShareItem(fileName: String, reason: String): JSONObject {
+    return JSONObject()
+      .put("file_name", fileName)
+      .put("reason", reason)
+  }
+
+  private fun getDeclaredSize(uri: Uri): Long? {
+    return try {
+      activity.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+        ?.use { cursor ->
+          val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+          if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) {
+            cursor.getLong(index)
+          } else {
+            null
+          }
+        }
+    } catch (_: Exception) {
       null
     }
   }
 
-  private fun persistShareBatch(items: JSONArray): Boolean {
-    if (items.length() == 0) return false
+  private fun persistShareBatch(items: JSONArray, rejected: JSONArray): Boolean {
+    if (items.length() == 0 && rejected.length() == 0) return false
 
     val pendingDir = File(activity.dataDir, "pending-shares").apply { mkdirs() }
     val batch = JSONObject()
       .put("items", items)
+      .put("rejected", rejected)
       .put("created_at", System.currentTimeMillis())
     val name = "${System.currentTimeMillis()}-${UUID.randomUUID()}.json"
     val target = File(pendingDir, name)
@@ -494,7 +580,9 @@ class CopywraithSharePlugin(private val activity: Activity) : Plugin(activity) {
 
   private companion object {
     const val MAX_SHARED_FILE_BYTES = 64L * 1024L * 1024L
+    const val REJECT_TOO_LARGE = "too_large"
+    const val REJECT_UNREADABLE = "unreadable"
     const val SHIZUKU_PERMISSION_REQUEST_CODE = 3742
-    const val SHIZUKU_USER_SERVICE_VERSION = 1
+    const val SHIZUKU_USER_SERVICE_VERSION = 2
   }
 }

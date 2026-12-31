@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LicensesActivity looks this file up by name, which the resource shrinker
+     cannot see. Without the rule the licenses are missing from the app. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/aboutlibraries" />

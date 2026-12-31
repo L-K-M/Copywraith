@@ -47,10 +47,25 @@ const PRIVATE_CONTENT_MARKERS: &[&str] = &[
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const PRIVATE_CONTENT_MARKERS: &[&str] = &["x-kde-passwordManagerHint"];
 
+/// clipboard-rs gives the application that holds an X11 clipboard 500 ms for an
+/// answer and then reports an error, as it does at once when nobody holds it. An
+/// error after more than this is silence.
+#[cfg(target_os = "linux")]
+const SILENCE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often it is asked for its formats before its content is left alone.
+#[cfg(any(target_os = "linux", test))]
+const FORMAT_QUESTIONS: usize = 6;
+
 /// Windows clipboard history skips content whose DWORD value for this format
 /// is zero; a non-zero value explicitly allows it.
 #[cfg(target_os = "windows")]
 const CLIPBOARD_HISTORY_OPT_OUT: &str = "CanIncludeInClipboardHistory";
+
+/// Windows apps set this format to zero to allow local history but forbid
+/// cloud clipboard upload. Such clips stay in local storage and are never sent
+/// to a sync server.
+#[cfg(target_os = "windows")]
+const CLOUD_UPLOAD_OPT_OUT: &str = "CanUploadToCloudClipboard";
 
 // A per-adapter prefix and per-write token distinguish our writes from an
 // external copy of identical content, without relying on notification timing.
@@ -83,6 +98,8 @@ pub(crate) enum ClipboardPayload {
     Flavors(ClipboardFlavors),
     /// The source asked clipboard managers not to record this content.
     Private,
+    /// The clipboard still holds one of Copywraith's own writes.
+    OwnWrite,
     Empty,
 }
 
@@ -132,74 +149,78 @@ impl NativeClipboard {
     }
 
     // Serialize reads against app writes and preserve image/file/text priority.
+    // The app needs the marker too and calls `read_with_local_only`; the native
+    // clipboard tests only look at the payload.
+    #[allow(dead_code)]
     pub(crate) fn read(&self) -> Result<ClipboardPayload> {
+        self.read_with_local_only().map(|(payload, _)| payload)
+    }
+
+    /// Read the clipboard and report whether Windows asked for local history
+    /// only (`CanUploadToCloudClipboard = 0`). Other platforms always return
+    /// `false`.
+    pub(crate) fn read_with_local_only(&self) -> Result<(ClipboardPayload, bool)> {
         let context = self.context()?;
 
         #[cfg(target_os = "macos")]
         return read_consistent(macos::change_count, || self.read_payload(&context));
         #[cfg(not(target_os = "macos"))]
-        self.read_payload(&context)
+        {
+            let (payload, local_only) = unless_replaced_by_private(
+                || self.read_payload(&context),
+                || is_marked_private(&context),
+            )?;
+            Ok((payload, local_only || cloud_upload_denied(&context)))
+        }
     }
 
-    fn read_payload(&self, context: &ClipboardContext) -> Result<ClipboardPayload> {
+    fn read_payload(&self, context: &ClipboardContext) -> Result<(ClipboardPayload, bool)> {
         // Check markers before requesting any payload. On macOS the enclosing
         // change-count guard discards the entire result if another app copies
         // while we check markers or read any of the representations.
-        if is_marked_private(context) {
-            return Ok(ClipboardPayload::Private);
+        if is_marked_private(context)? {
+            return Ok((ClipboardPayload::Private, false));
         }
         if context
             .get_buffer(OWNER_FORMAT)
             .is_ok_and(|owner| owner.starts_with(self.owner_prefix.as_bytes()))
         {
-            return Ok(ClipboardPayload::Empty);
+            return Ok((ClipboardPayload::OwnWrite, false));
         }
+        let local_only = cloud_upload_denied(context);
 
         // Advertised formats can be unreadable; keep trying lower-priority data.
         let mut read_error = None;
         if context.has(ContentFormat::Image) {
+            // Spreadsheets and some office apps publish a rendering of the
+            // selection next to its text. Keep the text so history stays
+            // searchable and pastes values rather than a picture of them.
+            // File listings keep their existing priority over text and image.
+            if !context.has(ContentFormat::Files) {
+                if let Some(flavors) = text_flavors_over_image(context, &mut read_error) {
+                    return Ok((ClipboardPayload::Flavors(flavors), local_only));
+                }
+            }
             match context.get_image().and_then(|image| image.to_png()) {
-                Ok(png) => return Ok(ClipboardPayload::Image(png.get_bytes().to_vec())),
+                Ok(png) => {
+                    return Ok((
+                        ClipboardPayload::Image(png.get_bytes().to_vec()),
+                        local_only,
+                    ))
+                }
                 Err(error) => read_error = Some(error.to_string()),
             }
         }
-        if context.has(ContentFormat::Files) {
-            match context.get_files() {
-                Ok(files) if !files.is_empty() => {
-                    return Ok(ClipboardPayload::Files(
-                        files
-                            .iter()
-                            .map(|entry| clipboard_file_path(entry))
-                            .collect(),
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    read_error.get_or_insert_with(|| error.to_string());
-                }
-            }
+        if let Some(files) = read_files(context, &mut read_error) {
+            return Ok((ClipboardPayload::Files(files), local_only));
         }
-        let flavors = read_text_flavors(
-            |format| {
-                if !context.has(format.clone()) {
-                    return Ok(String::new());
-                }
-                match format {
-                    ContentFormat::Text => context.get_text(),
-                    ContentFormat::Html => context.get_html(),
-                    ContentFormat::Rtf => context.get_rich_text(),
-                    _ => unreachable!("Only text formats are requested"),
-                }
-                .map_err(|error| error.to_string())
-            },
-            &mut read_error,
-        );
+        let flavors = read_text_flavors_from_context(context, &mut read_error);
         if !flavors.is_empty() {
-            return Ok(ClipboardPayload::Flavors(flavors));
+            return Ok((ClipboardPayload::Flavors(flavors), local_only));
         }
         match read_error {
             Some(error) => Err(error),
-            None => Ok(ClipboardPayload::Empty),
+            None => Ok((ClipboardPayload::Empty, local_only)),
         }
     }
 
@@ -209,22 +230,7 @@ impl NativeClipboard {
         flavors: &ClipboardFlavors,
         sensitivity: ClipboardSensitivity,
     ) -> Result<()> {
-        let plain = flavors
-            .text_plain
-            .clone()
-            .or_else(|| {
-                flavors
-                    .text_html
-                    .as_ref()
-                    .map(|s| copywraith_core::content::strip_html(s))
-            })
-            .or_else(|| {
-                flavors
-                    .text_rtf
-                    .as_ref()
-                    .map(|s| copywraith_core::content::strip_rtf(s))
-            })
-            .and_then(nonempty);
+        let plain = plain_flavor_for_write(flavors);
         let mut contents = Vec::new();
         if let Some(text) = plain {
             contents.push(ClipboardContent::Text(text));
@@ -482,6 +488,33 @@ fn nonempty(text: String) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Plain-text flavour to publish with a rich write.
+///
+/// Each candidate is checked for blankness before falling through, so an
+/// entry whose stored `text_plain` is whitespace-only still publishes the text
+/// derived from its HTML or RTF flavour. Non-blank plain text keeps its exact
+/// whitespace, because plain-text paste must not trim copied code.
+fn plain_flavor_for_write(flavors: &ClipboardFlavors) -> Option<String> {
+    flavors
+        .text_plain
+        .clone()
+        .and_then(nonempty)
+        .or_else(|| {
+            flavors
+                .text_html
+                .as_deref()
+                .map(copywraith_core::content::strip_html)
+                .and_then(nonempty)
+        })
+        .or_else(|| {
+            flavors
+                .text_rtf
+                .as_deref()
+                .map(copywraith_core::content::strip_rtf)
+                .and_then(nonempty)
+        })
+}
+
 /// Windows and X11/Wayland password managers read this marker's presence.
 /// macOS publishes its own concealed type in the AppKit writer.
 #[cfg(not(target_os = "macos"))]
@@ -494,7 +527,57 @@ fn push_sensitive_marker(contents: &mut Vec<ClipboardContent>, sensitivity: Clip
     }
 }
 
-fn is_marked_private(context: &ClipboardContext) -> bool {
+/// Whether the source marked its content as private. On X11 only the source
+/// itself can tell, and a busy one may answer too late. That is not a "no": the
+/// next question, for the text, may well be answered.
+#[cfg(target_os = "linux")]
+fn is_marked_private(context: &ClipboardContext) -> Result<bool> {
+    has_private_marker(|| {
+        let asked = std::time::Instant::now();
+        match context.available_formats() {
+            Ok(formats) => Some(formats),
+            Err(_) if asked.elapsed() > SILENCE => None,
+            Err(_) => Some(Vec::new()),
+        }
+    })
+}
+
+/// `formats` returns nothing when a question was not answered in time.
+#[cfg(any(target_os = "linux", test))]
+fn has_private_marker(mut formats: impl FnMut() -> Option<Vec<String>>) -> Result<bool> {
+    (0..FORMAT_QUESTIONS)
+        .find_map(|_| formats())
+        .map(|formats| {
+            formats
+                .iter()
+                .any(|format| PRIVATE_CONTENT_MARKERS.contains(&format.as_str()))
+        })
+        .ok_or_else(|| {
+            "The source did not say whether its content is private, so it was not recorded".into()
+        })
+}
+
+/// Outside macOS nothing tells whether the clipboard changed during a read.
+/// Something private may have been copied while the parts of older content were
+/// read, so ask once more before the result is used.
+#[cfg(any(not(target_os = "macos"), test))]
+fn unless_replaced_by_private(
+    read: impl FnOnce() -> Result<(ClipboardPayload, bool)>,
+    is_private: impl FnOnce() -> Result<bool>,
+) -> Result<(ClipboardPayload, bool)> {
+    let (payload, local_only) = read()?;
+    let nothing_foreign = matches!(
+        payload,
+        ClipboardPayload::Private | ClipboardPayload::OwnWrite | ClipboardPayload::Empty
+    );
+    if nothing_foreign || !is_private()? {
+        return Ok((payload, local_only));
+    }
+    Ok((ClipboardPayload::Private, false))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_marked_private(context: &ClipboardContext) -> Result<bool> {
     let has_marker = PRIVATE_CONTENT_MARKERS
         .iter()
         .any(|marker| context.has(ContentFormat::Other((*marker).to_string())));
@@ -506,13 +589,33 @@ fn is_marked_private(context: &ClipboardContext) -> bool {
                 .get_buffer(CLIPBOARD_HISTORY_OPT_OUT)
                 .is_ok_and(|value| history_opt_out_denies(&value)));
 
-    has_marker
+    Ok(has_marker)
 }
 
 /// Interpret the `CanIncludeInClipboardHistory` DWORD: zero denies recording.
 /// A malformed empty value is treated as a denial, erring toward privacy.
 #[cfg(any(target_os = "windows", test))]
 fn history_opt_out_denies(value: &[u8]) -> bool {
+    value.iter().all(|byte| *byte == 0)
+}
+
+#[cfg(target_os = "windows")]
+fn cloud_upload_denied(context: &ClipboardContext) -> bool {
+    context.has(ContentFormat::Other(CLOUD_UPLOAD_OPT_OUT.to_string()))
+        && context
+            .get_buffer(CLOUD_UPLOAD_OPT_OUT)
+            .ok()
+            .is_none_or(|value| cloud_upload_opt_out_denies(&value))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cloud_upload_denied(_context: &ClipboardContext) -> bool {
+    false
+}
+
+/// A zero DWORD forbids cloud clipboard upload; any non-zero value allows it.
+#[cfg(any(target_os = "windows", test))]
+fn cloud_upload_opt_out_denies(value: &[u8]) -> bool {
     value.iter().all(|byte| *byte == 0)
 }
 
@@ -597,6 +700,147 @@ fn percent_encode_path(path: &str) -> String {
         }
     }
     encoded
+}
+
+fn read_files(context: &ClipboardContext, read_error: &mut Option<String>) -> Option<Vec<String>> {
+    if !context.has(ContentFormat::Files) {
+        return None;
+    }
+    match context.get_files() {
+        Ok(files) if !files.is_empty() => Some(
+            files
+                .iter()
+                .map(|entry| clipboard_file_path(entry))
+                .collect(),
+        ),
+        Ok(_) => None,
+        Err(error) => {
+            read_error.get_or_insert_with(|| error.to_string());
+            None
+        }
+    }
+}
+
+fn read_text_flavors_from_context(
+    context: &ClipboardContext,
+    read_error: &mut Option<String>,
+) -> ClipboardFlavors {
+    read_text_flavors(
+        |format| {
+            if !context.has(format.clone()) {
+                return Ok(String::new());
+            }
+            match format {
+                ContentFormat::Text => context.get_text(),
+                ContentFormat::Html => context.get_html(),
+                ContentFormat::Rtf => context.get_rich_text(),
+                _ => unreachable!("Only text formats are requested"),
+            }
+            .map_err(|error| error.to_string())
+        },
+        read_error,
+    )
+}
+
+/// Text representations worth keeping when the source also published an image.
+///
+/// Returns `None` for a plain screenshot or a browser "copy image" (whose
+/// markup is only an `<img>` wrapper), and for an unreadable plain flavour so
+/// the caller can still capture the picture.
+fn text_flavors_over_image(
+    context: &ClipboardContext,
+    read_error: &mut Option<String>,
+) -> Option<ClipboardFlavors> {
+    if !context.has(ContentFormat::Text) {
+        return None;
+    }
+    let plain = match context.get_text() {
+        Ok(text) => nonempty(text)?,
+        Err(error) => {
+            read_error.get_or_insert(error.to_string());
+            return None;
+        }
+    };
+    let html = if context.has(ContentFormat::Html) {
+        match context.get_html() {
+            Ok(html) => Some(html),
+            Err(_) => return None,
+        }
+    } else {
+        None
+    };
+    if !text_outweighs_image(Some(&plain), html.as_deref()) {
+        return None;
+    }
+    let rtf = if context.has(ContentFormat::Rtf) {
+        context.get_rich_text().ok().and_then(nonempty)
+    } else {
+        None
+    };
+    Some(ClipboardFlavors {
+        text_plain: Some(plain),
+        text_html: html.and_then(nonempty),
+        text_rtf: rtf,
+        file_list: None,
+    })
+}
+
+/// Whether copied text is the real content rather than a label that
+/// accompanies an image copy. Text wins unless the HTML only wraps an `<img>`,
+/// or the plain flavour is only a picture address and no HTML has visible text.
+/// WebKit publishes an image copy's URL as the string type with no HTML text;
+/// Chromium and other apps put the URL in image-only markup.
+fn text_outweighs_image(plain: Option<&str>, html: Option<&str>) -> bool {
+    let Some(plain) = plain.filter(|text| !is_blank_text_decision(text)) else {
+        return false;
+    };
+    let html_text = html.map(copywraith_core::content::strip_html);
+    let html_has_text = html_text
+        .as_deref()
+        .is_some_and(|text| !is_blank_text_decision(text));
+    if !html_has_text && (html.is_some_and(contains_img_tag) || is_single_picture_address(plain)) {
+        return false;
+    }
+    true
+}
+
+/// Characters that carry no readable text beside a picture: whitespace,
+/// zero-width and bidi formatting characters, soft hyphens, and the object
+/// replacement character a rich-text editor writes for an embedded picture.
+fn is_blank_text_decision(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{180B}'..='\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFFC}'
+            )
+    })
+}
+
+fn contains_img_tag(html: &str) -> bool {
+    html.as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"<img"))
+}
+
+fn is_single_picture_address(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    ["http:", "https:", "file:", "data:", "blob:"]
+        .iter()
+        .any(|scheme| {
+            trimmed
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })
 }
 
 // Attempt every text representation; the caller reports errors only if none work.
@@ -689,6 +933,56 @@ mod read_tests {
     }
 
     #[test]
+    fn a_source_that_does_not_answer_in_time_is_asked_again() {
+        let marked = || {
+            Some(vec![
+                "UTF8_STRING".into(),
+                PRIVATE_CONTENT_MARKERS[0].into(),
+            ])
+        };
+        let mut answers = vec![None, None, marked()].into_iter();
+        assert_eq!(has_private_marker(|| answers.next().unwrap()), Ok(true));
+
+        let mut answers = vec![None, Some(vec!["UTF8_STRING".into()])].into_iter();
+        assert_eq!(has_private_marker(|| answers.next().unwrap()), Ok(false));
+        assert_eq!(has_private_marker(|| Some(Vec::new())), Ok(false));
+
+        // Silence is not a "no", however often it is asked.
+        let mut questions = 0;
+        let unanswered = has_private_marker(|| {
+            questions += 1;
+            None
+        });
+        assert!(unanswered.is_err());
+        assert_eq!(questions, FORMAT_QUESTIONS);
+    }
+
+    #[test]
+    fn a_secret_copied_during_a_read_is_not_recorded() {
+        let text = || {
+            let flavors = ClipboardFlavors {
+                text_plain: Some("read a moment too late".into()),
+                ..Default::default()
+            };
+            Ok((ClipboardPayload::Flavors(flavors), true))
+        };
+        assert!(matches!(
+            unless_replaced_by_private(text, || Ok(true)),
+            Ok((ClipboardPayload::Private, false))
+        ));
+        assert!(unless_replaced_by_private(text, || Err("no answer".into())).is_err());
+        assert!(matches!(
+            unless_replaced_by_private(text, || Ok(false)),
+            Ok((ClipboardPayload::Flavors(_), true))
+        ));
+        // Nothing was read, so there is nothing to ask about.
+        assert!(matches!(
+            unless_replaced_by_private(|| Ok((ClipboardPayload::Empty, false)), || unreachable!()),
+            Ok((ClipboardPayload::Empty, false))
+        ));
+    }
+
+    #[test]
     #[ignore = "requires an isolated native clipboard"]
     fn expiry_clears_only_the_exact_write_that_scheduled_it() {
         let _guard = NATIVE_CLIPBOARD_TEST_LOCK
@@ -703,6 +997,10 @@ mod read_tests {
         clear_if_owned(&peer, &first).unwrap();
         assert!(peer.get_text().map_or(true, |text| text.is_empty()));
 
+        // An X11 context hears a moment later that it lost the clipboard and then
+        // drops its data, even if it has written again by then. The next writes
+        // therefore come from contexts that never lost it.
+        let adapter = NativeClipboard::new().unwrap();
         adapter
             .write_text("same text", ClipboardSensitivity::Sensitive)
             .unwrap();
@@ -714,6 +1012,7 @@ mod read_tests {
         assert_eq!(peer.get_text().unwrap(), "same text");
 
         let third = peer.get_buffer(OWNER_FORMAT).unwrap();
+        let peer = ClipboardContext::new().unwrap();
         peer.set_text("same text".into()).unwrap();
         clear_if_owned(&peer, &third).unwrap();
         assert_eq!(peer.get_text().unwrap(), "same text");
@@ -728,6 +1027,9 @@ mod read_tests {
         assert!(history_opt_out_denies(&0u32.to_le_bytes()));
         assert!(history_opt_out_denies(&[]));
         assert!(!history_opt_out_denies(&1u32.to_le_bytes()));
+        assert!(cloud_upload_opt_out_denies(&0u32.to_le_bytes()));
+        assert!(cloud_upload_opt_out_denies(&[]));
+        assert!(!cloud_upload_opt_out_denies(&1u32.to_le_bytes()));
     }
 
     #[test]
@@ -804,5 +1106,137 @@ mod read_tests {
                 (!matches!(failed_format, ContentFormat::Rtf)).then_some("usable")
             );
         }
+    }
+
+    #[test]
+    fn blank_plain_flavor_falls_back_to_the_rich_flavors_for_paste() {
+        let blank_plain = ClipboardFlavors {
+            text_plain: Some("  \n\t ".into()),
+            text_html: Some("<p>rich <b>text</b></p>".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_flavor_for_write(&blank_plain).as_deref(),
+            Some("rich text")
+        );
+
+        let whitespace_rtf = ClipboardFlavors {
+            text_plain: Some("   ".into()),
+            text_rtf: Some("{\\rtf1 fallback text}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_flavor_for_write(&whitespace_rtf).as_deref(),
+            Some("fallback text")
+        );
+
+        let empty_rich = ClipboardFlavors {
+            text_plain: Some("".into()),
+            text_html: Some("<p> </p>".into()),
+            ..Default::default()
+        };
+        assert_eq!(plain_flavor_for_write(&empty_rich), None);
+    }
+
+    #[test]
+    fn real_plain_flavor_keeps_its_whitespace_when_html_is_present() {
+        let code = ClipboardFlavors {
+            text_plain: Some("    indented();\n".into()),
+            text_html: Some("<pre><b>different</b></pre>".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_flavor_for_write(&code).as_deref(),
+            Some("    indented();\n")
+        );
+        assert_eq!(plain_flavor_for_write(&ClipboardFlavors::default()), None);
+    }
+
+    #[test]
+    fn copied_text_outweighs_a_rendering_published_with_it() {
+        // Spreadsheet and office copies publish rendered pictures beside text.
+        assert!(text_outweighs_image(
+            Some("Region\tSales\nNorth\t120"),
+            Some("<table><tr><td>Region</td><td>Sales</td></tr></table>")
+        ));
+        assert!(text_outweighs_image(
+            Some("plain text"),
+            Some("<p>plain <b>text</b></p>")
+        ));
+        assert!(text_outweighs_image(Some("text without html"), None));
+        assert!(text_outweighs_image(
+            Some("caption"),
+            Some("<p>caption <img src=\"https://example.test/pic.png\"></p>")
+        ));
+    }
+
+    #[test]
+    fn image_copies_keep_the_picture_over_accompanying_text() {
+        // A browser's Copy Image can publish an image with an image-only HTML
+        // wrapper and a URL as plain text (WebKit writes the address as the
+        // string type, with no HTML text). Screenshots have no text at all.
+        assert!(!text_outweighs_image(None, None));
+        assert!(!text_outweighs_image(Some("  \n "), Some("<p>x</p>")));
+        assert!(!text_outweighs_image(Some(""), None));
+        for html in [
+            "<img src=\"https://example.test/cat.png\">",
+            "<meta charset=\"utf-8\"><IMG SRC=\"cat.png\">",
+            "<!--StartFragment--><img src=\"cat.png\"><!--EndFragment-->",
+            "<style>.a { color: red; }</style><img src=\"cat.png\">",
+        ] {
+            assert!(
+                !text_outweighs_image(Some("https://example.test/cat.png"), Some(html)),
+                "{html}"
+            );
+        }
+        // A lone picture address without HTML text must not turn an image
+        // copy into a link.
+        for address in [
+            "https://example.test/cat.png",
+            "HTTP://example.test/cat.png",
+            "file:///Users/me/Desktop/cat.png",
+            "data:image/png;base64,AAAA",
+            "blob:https://example.test/1234",
+            "  https://example.test/cat.png\n",
+        ] {
+            assert!(!text_outweighs_image(Some(address), None), "{address:?}");
+            assert!(
+                !text_outweighs_image(Some(address), Some("<p> </p>")),
+                "{address:?}"
+            );
+        }
+        // Sentences containing an address, or HTML with its own visible text,
+        // are still copied text.
+        assert!(text_outweighs_image(
+            Some("See https://example.test/cat.png for the original"),
+            None
+        ));
+        assert!(text_outweighs_image(
+            Some("https://example.test/cat.png"),
+            Some("<p>A cat on a mat</p>")
+        ));
+        assert!(text_outweighs_image(
+            Some("https://example.test/cat.png"),
+            Some("<img src=\"cat.png\"><p>A cat on a mat</p>")
+        ));
+    }
+
+    #[test]
+    fn object_placeholders_and_zero_width_characters_are_blank_text() {
+        for blank in [
+            "\u{FFFC}",
+            " \u{FFFC}\u{200B}\n",
+            "\u{200C}\u{200D}\u{FEFF}\u{00AD}",
+            "\u{202E}\u{2060} \t",
+        ] {
+            assert!(
+                !text_outweighs_image(Some(blank), Some("<p>\u{FFFC}</p>")),
+                "{blank:?}"
+            );
+        }
+        assert!(text_outweighs_image(
+            Some("\u{FFFC} caption"),
+            Some("<p>\u{FFFC} caption</p>")
+        ));
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use clipboard_rs::{
-    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, RustImageData,
+    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ContentFormat, RustImageData,
 };
 use copywraith_core::models::ClipboardFlavors;
 use native_clipboard::{ClipboardPayload, ClipboardSensitivity, MonitorStatus, NativeClipboard};
@@ -15,10 +15,17 @@ use native_clipboard::{ClipboardPayload, ClipboardSensitivity, MonitorStatus, Na
 use native_clipboard::NATIVE_CLIPBOARD_TEST_LOCK;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
-// Upstream exposes no subscription-ready notification. This is a startup grace
-// period, not clipboard polling; each assertion below waits for a native event.
+// Upstream exposes no subscription-ready notification, so `first_event` copies
+// again after this pause until the watcher reports something.
 const WATCHER_STARTUP: Duration = Duration::from_millis(300);
 const PNG: &[u8] = include_bytes!("../../src-tauri/icons/32x32.png");
+
+/// An application that has not copied anything yet. After losing an X11
+/// clipboard, a context can process the delayed SelectionClear after it copies
+/// again and erase that new copy. Reusing it cannot model a new application.
+fn fresh_peer() -> ClipboardContext {
+    ClipboardContext::new().unwrap()
+}
 
 #[test]
 #[ignore = "requires an isolated native clipboard (Xvfb on Linux)"]
@@ -45,14 +52,17 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
         .unwrap();
     assert_eq!(adapter.monitor_status(), MonitorStatus::Watching);
     assert!(adapter.start_monitor(|| {}, |_| {}).is_err());
-    std::thread::sleep(WATCHER_STARTUP);
+    first_event(&peer, &receiver).unwrap();
 
     peer.set_text("external plain".into()).unwrap();
     expect_flavors(&receiver, "external plain", None, None);
     adapter
         .write_text("app plain", ClipboardSensitivity::Ordinary)
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     assert_eq!(peer.get_text().unwrap(), "app plain");
 
@@ -60,6 +70,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     // unchanged on every backend without discarding that valid native context.
     let html = "<html><body><b>rich text</b></body></html>";
     let rtf = "{\\rtf1 rich text}";
+    let peer = fresh_peer();
     peer.set(vec![
         ClipboardContent::Text("rich text".into()),
         ClipboardContent::Html(html.into()),
@@ -78,7 +89,10 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
             ClipboardSensitivity::Ordinary,
         )
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     assert_eq!(peer.get_html().unwrap(), html);
     assert_eq!(peer.get_rich_text().unwrap(), rtf);
@@ -91,19 +105,27 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
     adapter
         .write_files(std::slice::from_ref(&path), ClipboardSensitivity::Ordinary)
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     let native_files = peer.get_files().unwrap();
+    let peer = fresh_peer();
     peer.set_files(native_files).unwrap();
     expect_files(&receiver, &path);
 
     adapter
         .write_image(PNG, ClipboardSensitivity::Ordinary)
         .unwrap();
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     expect_own_write(&receiver);
     let image = peer.get_image().unwrap();
     assert_pixels(&image);
+    let peer = fresh_peer();
     peer.set_image(RustImageData::from_bytes(PNG).unwrap())
         .unwrap();
     expect_image(&receiver);
@@ -136,9 +158,7 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
             |error| panic!("{error}"),
         )
         .unwrap();
-    std::thread::sleep(WATCHER_STARTUP);
-    peer.set_text("after restart".into()).unwrap();
-    receiver.recv_timeout(EVENT_TIMEOUT).unwrap();
+    first_event(&peer, &receiver);
     drop(adapter);
     while receiver.try_recv().is_ok() {}
     assert!(matches!(
@@ -156,14 +176,25 @@ fn native_clipboard_roundtrip_events_and_cleanup() {
             },
         )
         .unwrap();
-    std::thread::sleep(WATCHER_STARTUP);
-    peer.set_text("trigger failure".into()).unwrap();
-    assert!(receiver
-        .recv_timeout(EVENT_TIMEOUT)
-        .unwrap()
-        .contains("panicked"));
+    assert!(first_event(&peer, &receiver).contains("panicked"));
     assert!(matches!(adapter.monitor_status(), MonitorStatus::Failed(_)));
     adapter.stop_monitor().unwrap();
+}
+
+/// What a monitor that was just started reports first. Nothing tells when its
+/// watcher is ready, and on a busy machine that takes longer than a fixed wait.
+fn first_event<T>(peer: &ClipboardContext, receiver: &mpsc::Receiver<T>) -> T {
+    let deadline = std::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        if let Ok(event) = receiver.recv_timeout(WATCHER_STARTUP) {
+            return event;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the monitor did not report any copy"
+        );
+        peer.set_text("is anybody watching?".into()).unwrap();
+    }
 }
 
 // Native backends may queue multiple notifications for one write (including
@@ -239,6 +270,80 @@ fn stored_gif_remains_decodable() {
     );
 }
 
+/// Write a PNG picture together with other representations.
+///
+/// On Windows clipboard-rs's image write reopens and clears the clipboard,
+/// dropping any text after it; the raw registered PNG format goes through
+/// `set_without_clear` like the other formats, and is close to what office
+/// apps publish.
+#[cfg(target_os = "windows")]
+fn set_clipboard_with_picture(peer: &ClipboardContext, mut contents: Vec<ClipboardContent>) {
+    contents.push(ClipboardContent::Other("PNG".into(), PNG.to_vec()));
+    peer.set(contents).unwrap();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_clipboard_with_picture(peer: &ClipboardContext, mut contents: Vec<ClipboardContent>) {
+    contents.insert(
+        0,
+        ClipboardContent::Image(RustImageData::from_bytes(PNG).unwrap()),
+    );
+    peer.set(contents).unwrap();
+}
+
+#[test]
+#[ignore = "requires an isolated native clipboard"]
+fn text_beside_a_rendering_is_captured_as_text() {
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let peer = ClipboardContext::new().unwrap();
+    const PLAIN: &str = "Region\tSales";
+    const HTML: &str = "<table><tr><td>Region</td><td>Sales</td></tr></table>";
+
+    // Spreadsheets and office apps publish a rendering beside the text.
+    set_clipboard_with_picture(
+        &peer,
+        vec![
+            ClipboardContent::Text(PLAIN.into()),
+            ClipboardContent::Html(HTML.into()),
+        ],
+    );
+    assert!(peer.has(ContentFormat::Image), "picture must be published");
+    assert!(peer.has(ContentFormat::Text), "text must be published");
+    assert!(peer.has(ContentFormat::Html), "HTML must be published");
+    let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
+        panic!("text published with a rendering must be captured as text");
+    };
+    assert_eq!(flavors.text_plain.as_deref(), Some(PLAIN));
+    assert!(flavors
+        .text_html
+        .as_deref()
+        .is_some_and(|html| html.contains("Region") && html.contains("Sales")));
+
+    // An image copy with only an <img> wrapper stays an image.
+    set_clipboard_with_picture(
+        &peer,
+        vec![ClipboardContent::Html(
+            "<img src=\"https://example.test/cat.png\">".into(),
+        )],
+    );
+    assert!(peer.has(ContentFormat::Image), "picture must be published");
+    assert!(
+        peer.has(ContentFormat::Html),
+        "img wrapper must be published"
+    );
+    assert!(
+        !peer.has(ContentFormat::Text),
+        "this half must not publish plain text"
+    );
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::Image(_)
+    ));
+}
+
 /// The marker each platform's password managers actually publish.
 #[cfg(target_os = "macos")]
 const PASSWORD_MANAGER_MARKER: (&str, &[u8]) = ("org.nspasteboard.ConcealedType", b"secret");
@@ -277,6 +382,74 @@ fn content_marked_private_by_its_source_is_not_read() {
     assert_eq!(flavors.text_plain.as_deref(), Some(SECRET));
 }
 
+/// Not a test of its own: holds a marked secret in a process that the test below
+/// can stop, as a password manager that is busy or swapped out.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "started by a_private_source_that_answers_late_is_not_read"]
+fn private_source_process() {
+    if std::env::var_os("COPYWRAITH_TEST_PRIVATE_SOURCE").is_none() {
+        return;
+    }
+    let source = ClipboardContext::new().unwrap();
+    source
+        .set(vec![
+            ClipboardContent::Text("invented-secret".into()),
+            ClipboardContent::Other(
+                PASSWORD_MANAGER_MARKER.0.into(),
+                PASSWORD_MANAGER_MARKER.1.to_vec(),
+            ),
+        ])
+        .unwrap();
+    println!("the secret is on the clipboard");
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated X11 clipboard (Xvfb)"]
+fn a_private_source_that_answers_late_is_not_read() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let mut source = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "private_source_process",
+        ])
+        .env("COPYWRAITH_TEST_PRIVATE_SOURCE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(source.stdout.take().unwrap()).lines();
+    while !said.next().unwrap().unwrap().contains("on the clipboard") {}
+
+    let process = source.id().to_string();
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &process]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    let payload = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Longer than the clipboard waits for one answer.
+            std::thread::sleep(Duration::from_millis(700));
+            signal("-CONT");
+        });
+        adapter.read()
+    });
+    source.kill().unwrap();
+    source.wait().unwrap();
+    assert!(matches!(payload.unwrap(), ClipboardPayload::Private));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires an isolated native clipboard"]
@@ -298,6 +471,35 @@ fn windows_clipboard_history_opt_out_is_honoured() {
             matches!(adapter.read().unwrap(), ClipboardPayload::Private),
             private,
             "CanIncludeInClipboardHistory = {value}"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires an isolated native clipboard"]
+fn windows_cloud_upload_opt_out_is_local_only() {
+    let _clipboard_guard = NATIVE_CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let adapter = NativeClipboard::new().unwrap();
+    let peer = ClipboardContext::new().unwrap();
+    const CLOUD_FORMAT: &str = "CanUploadToCloudClipboard";
+
+    for (value, expected_local_only) in [(0u32, true), (1u32, false)] {
+        peer.set(vec![
+            ClipboardContent::Text("local-only note".into()),
+            ClipboardContent::Other(CLOUD_FORMAT.into(), value.to_le_bytes().to_vec()),
+        ])
+        .unwrap();
+        let Ok((ClipboardPayload::Flavors(flavors), local_only)) = adapter.read_with_local_only()
+        else {
+            panic!("unmarked text must still be captured")
+        };
+        assert_eq!(flavors.text_plain.as_deref(), Some("local-only note"));
+        assert_eq!(
+            local_only, expected_local_only,
+            "CanUploadToCloudClipboard = {value}"
         );
     }
 }
@@ -364,7 +566,10 @@ fn assert_not_captured(adapter: &NativeClipboard, concealed: bool) {
     if concealed {
         assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Private));
     } else {
-        assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+        assert!(matches!(
+            adapter.read().unwrap(),
+            ClipboardPayload::OwnWrite
+        ));
     }
 }
 
@@ -497,13 +702,17 @@ fn file_manager_uris_are_decoded_and_written_back_encoded() {
     // Pasting writes a valid URI again, for new decoded rows and for rows
     // stored encoded before decoding existed.
     for stored in [&path, &encoded] {
+        let peer = fresh_peer();
         adapter
             .write_files(std::slice::from_ref(stored), ClipboardSensitivity::Ordinary)
             .unwrap();
         let native = peer.get_files().unwrap();
         assert_eq!(native.len(), 1);
         assert!(!native[0].contains(' '), "{native:?}");
-        assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+        assert!(matches!(
+            adapter.read().unwrap(),
+            ClipboardPayload::OwnWrite
+        ));
         peer.set_files(native).unwrap();
         let ClipboardPayload::Files(files) = adapter.read().unwrap() else {
             panic!("expected files")
@@ -525,7 +734,10 @@ fn own_writes_are_ignored_without_losing_external_copies() {
         .unwrap();
     // Read well after the old 500 ms suppression deadline.
     std::thread::sleep(Duration::from_millis(600));
-    assert!(matches!(adapter.read().unwrap(), ClipboardPayload::Empty));
+    assert!(matches!(
+        adapter.read().unwrap(),
+        ClipboardPayload::OwnWrite
+    ));
     // A user can immediately copy even exactly the same text again.
     peer.set_text("restored history".into()).unwrap();
     assert!(matches!(
@@ -533,14 +745,19 @@ fn own_writes_are_ignored_without_losing_external_copies() {
         ClipboardPayload::Flavors(_)
     ));
     // There is also no grace period that hides an immediate external copy.
-    adapter
-        .write_text("rapid copy", ClipboardSensitivity::Ordinary)
-        .unwrap();
-    peer.set_text("rapid copy".into()).unwrap();
-    let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
-        panic!("an immediate external copy must be captured")
-    };
-    assert_eq!(flavors.text_plain.as_deref(), Some("rapid copy"));
+    // Repeat the transition so the X11 ownership race is exercised reliably.
+    for iteration in 0..8 {
+        let peer = fresh_peer();
+        let text = format!("rapid copy {iteration}");
+        adapter
+            .write_text(&text, ClipboardSensitivity::Ordinary)
+            .unwrap();
+        peer.set_text(text.clone()).unwrap();
+        let ClipboardPayload::Flavors(flavors) = adapter.read().unwrap() else {
+            panic!("an immediate external copy must be captured: {text}")
+        };
+        assert_eq!(flavors.text_plain.as_deref(), Some(text.as_str()));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -593,7 +810,7 @@ fn sensitive_history_writes_publish_concealed_and_source_together() {
 
 fn expect_own_write(receiver: &mpsc::Receiver<Result<ClipboardPayload, String>>) {
     expect_payload(receiver, |payload| {
-        matches!(payload, ClipboardPayload::Empty)
+        matches!(payload, ClipboardPayload::OwnWrite)
     });
 }
 

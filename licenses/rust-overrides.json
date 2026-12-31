@@ -164,6 +164,14 @@
   ],
   "extra": [
     {
+      "name": "BIP-39 English wordlist",
+      "license": "MIT",
+      "spdx": "MIT",
+      "copyright": "Copyright (c) 2013 Marek Palatinus, Pavol Rusnak, Aaron Voisine, Sean Bowe",
+      "source_url": "https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt",
+      "reason": "crates/copywraith-core embeds the 2048-word English BIP-39 list to detect wallet recovery phrases. BIP-39 declares the MIT license in bip-0039.mediawiki; the wordlist is copied verbatim from bip-0039/english.txt."
+    },
+    {
       "name": "Microsoft WebView2 SDK loader (WebView2LoaderStatic.lib)",
       "version": "1.0.3800.47",
       "license": "BSD-3-Clause",

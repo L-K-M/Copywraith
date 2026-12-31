@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Cancel in-progress runs for the same ref (e.g. new pushes to a PR).
+concurrency:
+  group: clipboard-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   native-clipboard:
     strategy:

@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the collectPendingShare command without any pre-configured scope."
         },
         {
+          "description": "Enables the readClipboardText command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-readClipboardText",
+          "markdownDescription": "Enables the readClipboardText command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the readClipboardText command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-readClipboardText",
+          "markdownDescription": "Denies the readClipboardText command without any pre-configured scope."
+        },
+        {
           "description": "Enables the readShizukuClipboard command without any pre-configured scope.",
           "type": "string",
           "const": "allow-readShizukuClipboard",
@@ -317,6 +329,30 @@
           "type": "string",
           "const": "deny-readShizukuClipboard",
           "markdownDescription": "Denies the readShizukuClipboard command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-listener",
+          "markdownDescription": "Enables the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-listener",
+          "markdownDescription": "Denies the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-listener",
+          "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-listener",
+          "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
         },
         {
           "description": "Enables the shizukuStatus command without any pre-configured scope.",
