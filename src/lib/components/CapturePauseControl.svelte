@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { listen } from '@tauri-apps/api/event';
 	import { TauriService } from '#lib/tauri.ts';
 	import { now } from '#lib/util/clock.ts';
@@ -14,11 +14,16 @@
 
 	let status: CapturePauseStatus = $state(NOT_PAUSED);
 	let menuOpen = $state(false);
-	let paused = $derived(isPausedAt(status, $now));
-	let label = $derived(pauseLabel(status, $now));
+	let pauseButtonElement: HTMLButtonElement | undefined = $state();
+	let menuElement: HTMLDivElement | undefined = $state();
+	// The shared clock ticks slowly; use the current time too so a new pause
+	// does not round up to an extra minute until the next tick.
+	let paused = $derived(isPausedAt(status, Math.max($now, Date.now())));
+	let label = $derived(pauseLabel(status, Math.max($now, Date.now())));
 
 	onMount(() => {
 		let unlisten: (() => void) | undefined;
+		let unlistenPopupShow: (() => void) | undefined;
 		let disposed = false;
 
 		TauriService.getCapturePause()
@@ -36,14 +41,49 @@
 			})
 			.catch((e) => console.error('Failed to watch the capture pause:', e));
 
+		void listen('popup-show', () => {
+			// A hidden popup keeps its component mounted; a menu left open must
+			// not still be waiting on the next activation.
+			menuOpen = false;
+		})
+			.then((stop) => {
+				if (disposed) stop();
+				else unlistenPopupShow = stop;
+			})
+			.catch((e) => console.error('Failed to watch popup activation:', e));
+
 		return () => {
 			disposed = true;
 			unlisten?.();
+			unlistenPopupShow?.();
 		};
 	});
 
-	async function choose(minutes: number | null | 'resume') {
+	function menuItems(): HTMLButtonElement[] {
+		return menuElement ? [...menuElement.querySelectorAll<HTMLButtonElement>('button')] : [];
+	}
+
+	async function focusMenuItem(index: number) {
+		await tick();
+		const items = menuItems();
+		if (items.length === 0) return;
+		const wrapped = ((index % items.length) + items.length) % items.length;
+		items[wrapped]?.focus();
+	}
+
+	function closeMenu(restoreFocus = false) {
+		if (!menuOpen) return;
 		menuOpen = false;
+		if (restoreFocus) pauseButtonElement?.focus();
+	}
+
+	function toggleMenu() {
+		menuOpen = !menuOpen;
+		if (menuOpen) void focusMenuItem(0);
+	}
+
+	async function choose(minutes: number | null | 'resume') {
+		closeMenu(true);
 		try {
 			status =
 				minutes === 'resume'
@@ -55,13 +95,59 @@
 	}
 
 	function handleMenuKeydown(e: KeyboardEvent) {
-		// Close only the menu; Escape elsewhere hides the popup. Captured on the
-		// window, before the popup's handler, because WebKit does not focus a
-		// clicked button, so focus may be anywhere while the menu is open.
-		if (menuOpen && e.key === 'Escape') {
+		// Captured on the window, before the popup's handler, because WebKit does
+		// not focus a clicked button and focus may be anywhere while the menu is
+		// open. Menu keys must not reach the list shortcuts behind the menu.
+		if (!menuOpen) return;
+
+		const inMenu =
+			menuElement !== undefined && e.target instanceof Node && menuElement.contains(e.target);
+
+		if (e.key === 'Escape') {
 			e.preventDefault();
 			e.stopPropagation();
-			menuOpen = false;
+			closeMenu(true);
+			return;
+		}
+
+		if (!inMenu) {
+			if (e.key === 'Tab') {
+				closeMenu(false);
+				return;
+			}
+			e.preventDefault();
+			e.stopPropagation();
+			closeMenu(e.key === 'Enter' || e.key === ' ');
+			return;
+		}
+
+		if (e.key === 'Tab') {
+			closeMenu(false);
+			return;
+		}
+
+		if (e.metaKey || e.ctrlKey || e.altKey) {
+			e.preventDefault();
+			e.stopPropagation();
+			closeMenu(false);
+			return;
+		}
+
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+			const items = menuItems();
+			if (items.length === 0) return;
+			e.preventDefault();
+			e.stopPropagation();
+			const current = items.indexOf(document.activeElement as HTMLButtonElement);
+			const next =
+				e.key === 'Home'
+					? 0
+					: e.key === 'End'
+						? items.length - 1
+						: e.key === 'ArrowDown'
+							? (current + 1 + items.length) % items.length
+							: (current - 1 + items.length) % items.length;
+			items[next]?.focus();
 		}
 	}
 </script>
@@ -75,6 +161,7 @@
 
 <div class="capture-pause">
 	<button
+		bind:this={pauseButtonElement}
 		type="button"
 		class="pause-button"
 		class:paused
@@ -85,7 +172,7 @@
 			: 'Temporarily stop recording the clipboard'}
 		onclick={(e) => {
 			e.stopPropagation();
-			menuOpen = !menuOpen;
+			toggleMenu();
 		}}
 	>
 		{paused ? label : 'Pause'}
@@ -94,6 +181,7 @@
 	{#if menuOpen}
 		<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 		<div
+			bind:this={menuElement}
 			class="pause-menu"
 			role="menu"
 			tabindex="-1"

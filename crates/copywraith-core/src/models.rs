@@ -73,7 +73,7 @@ impl ClipboardFlavors {
             || self.file_list.as_ref().is_some_and(|files| {
                 files
                     .iter()
-                    .any(|path| crate::sensitive::contains_sensitive_data(path))
+                    .any(|path| crate::sensitive::contains_sensitive_file_path(path))
             })
     }
 
@@ -406,6 +406,39 @@ mod tests {
             ..Default::default()
         };
         assert!(flavors.contains_sensitive_data());
+    }
+
+    #[test]
+    fn file_clips_ignore_ordinary_paths_but_keep_well_known_keys() {
+        for path in [
+            "/Users/example/Documents/list.txt",
+            "/Users/example/Downloads/IMG_4711.HEIC",
+            "C:\\Users\\Example\\Documents\\Report-2026.docx",
+            "/Volumes/Backup2TB/Fotos/2026/12/DSC_0042.JPG",
+            "\\\\nas\\share\\Filme\\Film2026.mkv",
+            "/home/example/Dokumente/Übersicht.pdf",
+            "file:///Users/example/Documents/My Report 2026.txt",
+            "https://example.com/Documents/Report-2026.pdf",
+        ] {
+            let flavors = ClipboardFlavors {
+                file_list: Some(vec![path.into()]),
+                ..Default::default()
+            };
+            assert!(!flavors.contains_sensitive_data(), "{path}");
+        }
+
+        for path in [
+            "/tmp/sk_live_abcdefghijklmnopqrstuvwx",
+            "/tmp/AKIAIOSFODNN7EXAMPLE",
+            "/tmp/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+            "/tmp/-----BEGIN PRIVATE KEY-----",
+        ] {
+            let flavors = ClipboardFlavors {
+                file_list: Some(vec![path.into()]),
+                ..Default::default()
+            };
+            assert!(flavors.contains_sensitive_data(), "{path}");
+        }
     }
 
     #[test]

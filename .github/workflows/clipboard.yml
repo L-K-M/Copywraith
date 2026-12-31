@@ -9,12 +9,22 @@ on:
 permissions:
   contents: read
 
+# Cancel in-progress runs for the same ref (e.g. new pushes to a PR).
+concurrency:
+  group: clipboard-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   native-clipboard:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os:
+          - ubuntu-22.04
+          # Keep PRs running when the hosted arm64 pool is full. Main and
+          # manual runs exercise Apple Silicon, so both architectures run.
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+          - windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:

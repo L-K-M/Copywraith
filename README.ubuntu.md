@@ -83,14 +83,19 @@ fields:
   GNOME one whose settings could not be written. Bind the listed commands in
   your own keyboard settings.
 
-### Shortcut format
+### Choosing the keys
 
-Shortcuts use the Tauri accelerator syntax, e.g. `CmdOrCtrl+Shift+V`,
-`Super+V`, `Alt+Space`, `Ctrl+F12`. On Linux `CmdOrCtrl` means Control and
-`Super`/`Meta` mean the Super (Windows) key. Copywraith translates them into the
-GTK form GNOME stores (`<Control><Shift>v`). If a combination cannot be
-translated, Settings says so instead of leaving a shortcut that looks bound but
-does nothing.
+In Settings, click a shortcut and press the keys you want. The close box next
+to it turns the shortcut off. A letter or symbol needs Control, Alt or Super
+(the Windows key) next to it; the function keys F1 to F24, Insert, Print
+Screen and Scroll Lock work on their own. No two shortcuts may use the same
+keys. Settings says so under the shortcut. Letters are taken as the keys type
+them, so a shortcut follows the keyboard layout; a key that types a character
+Copywraith cannot use, such as `ü` with Control, is refused with a note.
+
+Copywraith translates the keys into the form GNOME stores
+(`<Control><Shift>v`). A combination GNOME cannot store is named by Settings
+instead of leaving a shortcut that looks bound but does nothing.
 
 ## System tray
 
@@ -104,7 +109,9 @@ Right-click it for:
 - **Quit Copywraith**.
 
 The popup window starts hidden; the tray icon and the global shortcuts are how
-you summon it.
+you summon it. Choosing Copywraith in the overview, or running `copywraith`
+without arguments, opens it. The autostart entry runs `copywraith --background`,
+which starts it without the popup.
 
 If the icon is missing, make sure `libayatana-appindicator3-1` is installed and
 the *Ubuntu AppIndicators* extension is enabled (`gnome-extensions list`).

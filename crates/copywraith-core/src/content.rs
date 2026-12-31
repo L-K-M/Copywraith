@@ -202,7 +202,9 @@ pub fn strip_rtf(rtf: &str) -> String {
     // Track whether we're in a group that should be skipped (like \fonttbl, \colortbl, etc.)
     let mut skip_depth: Option<usize> = None;
     // Number of fallback characters following each \uN escape (set by \ucN).
+    // \ucN counts only inside its group: `{` keeps the value, `}` restores it.
     let mut uc_skip: usize = 1;
+    let mut outer_uc_skips: Vec<usize> = Vec::new();
     // High half of a UTF-16 surrogate pair from a previous \uN escape.
     let mut pending_high_surrogate: Option<u32> = None;
 
@@ -210,6 +212,7 @@ pub fn strip_rtf(rtf: &str) -> String {
         match chars[i] {
             '{' => {
                 depth += 1;
+                outer_uc_skips.push(uc_skip);
                 // Check if this starts a skippable group
                 if skip_depth.is_none() && i + 1 < len && chars[i + 1] == '\\' {
                     let rest: String = chars[i + 1..].iter().take(20).collect();
@@ -217,6 +220,8 @@ pub fn strip_rtf(rtf: &str) -> String {
                         || rest.starts_with("\\colortbl")
                         || rest.starts_with("\\stylesheet")
                         || rest.starts_with("\\info")
+                        // The image itself, written out in hexadecimal.
+                        || rest.starts_with("\\pict")
                         || rest.starts_with("\\*\\")
                         || rest.starts_with("\\expandedcolortbl")
                     {
@@ -233,6 +238,7 @@ pub fn strip_rtf(rtf: &str) -> String {
                 // must not underflow `depth` (which would panic in debug builds
                 // and wrap to a huge value in release builds).
                 depth = depth.saturating_sub(1);
+                uc_skip = outer_uc_skips.pop().unwrap_or(1);
                 i += 1;
             }
             '\\' if skip_depth.is_none() => {
@@ -608,6 +614,27 @@ mod tests {
     fn test_strip_rtf_uc0_no_fallback_skip() {
         let rtf = r"{\rtf1\ansi\uc0 caf\u233 done}";
         assert_eq!(strip_rtf(rtf), "caf\u{e9}done");
+    }
+
+    #[test]
+    fn test_strip_rtf_uc_is_scoped_to_its_group() {
+        // Word sets \uc0 inside fields. Outside, \'e9 is a fallback again and
+        // must not be printed next to the character it stands for.
+        let rtf = r"{\rtf1\ansi{\uc0 a\u233 b} caf\u233\'e9 au lait}";
+        assert_eq!(strip_rtf(rtf), "a\u{e9}b caf\u{e9} au lait");
+        // The count reaches into the groups below the one that sets it.
+        let nested = r"{\rtf1\ansi\uc2 {\b caf\u233 e?} au lait}";
+        assert_eq!(strip_rtf(nested), "caf\u{e9} au lait");
+    }
+
+    #[test]
+    fn test_strip_rtf_leaves_out_embedded_pictures() {
+        let rtf = r"{\rtf1\ansi Before{\pict\pngblip\picw16 89504e470d0a1a0a} after}";
+        assert_eq!(strip_rtf(rtf), "Before after");
+        // Word adds a second copy for older readers.
+        let word =
+            r"{\rtf1\ansi A{\*\shppict{\pict\pngblip 8950}}{\nonshppict{\pict\wmetafile8 0100}}B}";
+        assert_eq!(strip_rtf(word), "AB");
     }
 
     #[test]

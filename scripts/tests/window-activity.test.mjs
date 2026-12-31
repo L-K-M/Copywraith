@@ -51,6 +51,7 @@ function popup(t, platformName = 'linux') {
 	const TauriService = {
 		getPlatform: async () => platformName,
 		hidePopup: async () => { state.hidden++; },
+		popupReady: async () => {},
 		getSettings: async () => ({}),
 		captureClipboard: async () => { state.captured++; return false; },
 		syncNow: async () => ({ pulled: 0, endpoint_status: { state: 'disabled' } }),
@@ -59,6 +60,7 @@ function popup(t, platformName = 'linux') {
 	};
 	const modules = {
 		'@tauri-apps/api/window': { getCurrentWindow: () => appWindow },
+		'@tauri-apps/api/app': { onBackButtonPress: async () => ({ unregister: async () => {} }) },
 		'@tauri-apps/api/event': { listen },
 		'@tauri-apps/api/core': { invoke: async (command) => {
 			assert.equal(command, 'is_window_active');
@@ -66,11 +68,19 @@ function popup(t, platformName = 'linux') {
 			return state.nativeActive;
 		} },
 		'#lib/tauri.ts': { TauriService },
+		'#lib/util/mobileRefresh.ts': {
+			planMobileRefresh: () => 'full',
+			nextMobileRefreshFinishedAt: (_previous, _plan, _endpointState, now) => now
+		},
 		'#lib/util/windowState.ts': { windowFocused: { set: (active) => { state.active = active; } } },
 		'#lib/util/platform.ts': { platform: { set() {} } },
 		'#lib/util/syncStatusStore.ts': { setSyncEndpointStatus() {} },
 		'#lib/util/clipboardStore.ts': { loadEntries: async () => {} },
 		'#lib/util/notifications.ts': { notify() {} },
+		'#lib/util/shareImport.ts': {
+			summarizeShareImport: () => ({ title: '', message: '', detail: '', notify: null })
+		},
+		'#lib/util/androidBack.ts': { resolveBackAction: () => 'none' },
 		svelte: { onMount: (callback) => mounts.push(callback), onDestroy: (callback) => destroys.push(callback) }
 	};
 	modules['#lib/windowManager.ts'] = load(manager, modules);
@@ -78,6 +88,7 @@ function popup(t, platformName = 'linux') {
 	const handlers = load(`${script}\nexport { handleWindowDrag };`, modules, {
 		$state: (value) => value,
 		$derived: (value) => value,
+		$effect: () => {},
 		$platform: platformName
 	});
 	t.after(async () => {

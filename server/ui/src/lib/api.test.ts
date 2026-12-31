@@ -49,7 +49,7 @@ describe.each(dataRequests)('$name requests', ({ run, url, method }) => {
 	it('clears the session on unauthorized responses without reading the body', async () => {
 		const response = new Response('not JSON', { status: HTTP.UNAUTHORIZED });
 		fetchMock.mockResolvedValue(response);
-		await expect(run(api)).rejects.toThrow(new Error('Unauthorized'));
+		await expect(run(api)).rejects.toThrow('Unauthorized');
 		expect(api.getSessionPassword()).toBeNull();
 		expect(response.bodyUsed).toBe(false);
 	});
@@ -57,7 +57,7 @@ describe.each(dataRequests)('$name requests', ({ run, url, method }) => {
 	it.each([HTTP.FORBIDDEN, HTTP.ERROR])('reports HTTP %i without clearing the session or reading the body', async (status) => {
 		const response = new Response('not JSON', { status });
 		fetchMock.mockResolvedValue(response);
-		await expect(run(api)).rejects.toThrow(new Error(`HTTP ${status}`));
+		await expect(run(api)).rejects.toThrow(`HTTP ${status}`);
 		expect(api.getSessionPassword()).toBe(PASSWORD);
 		expect(response.bodyUsed).toBe(false);
 	});
@@ -89,7 +89,12 @@ it('reads entry JSON and propagates malformed successful JSON', async () => {
 it('sends the starred body and accepts an empty successful mutation response', async () => {
 	fetchMock.mockResolvedValueOnce(new Response(null, { status: HTTP.CREATED })).mockResolvedValueOnce(new Response(null, { status: HTTP.NO_CONTENT }));
 	await expect(api.toggleStar(ENTRY_ID, false)).resolves.toBeUndefined();
-	expect(fetchMock.mock.calls[0][1]).toEqual({ method: 'PATCH', headers: { Authorization: `Bearer ${PASSWORD}`, 'Content-Type': 'application/json' }, body: '{"starred":false}' });
+	expect(fetchMock.mock.calls[0][1]).toEqual({
+		method: 'PATCH',
+		headers: { Authorization: `Bearer ${PASSWORD}`, 'Content-Type': 'application/json' },
+		body: '{"starred":false}',
+		signal: expect.any(AbortSignal)
+	});
 	await expect(api.deleteEntry(ENTRY_ID)).resolves.toBeUndefined();
 });
 
@@ -97,7 +102,10 @@ it('omits authorization when there is no session password', async () => {
 	api.clearSession();
 	fetchMock.mockResolvedValue(Response.json({}));
 	await api.fetchEntries({ search: '', content_type: '', starred_only: false });
-	expect(fetchMock).toHaveBeenCalledWith('/api/entries?limit=50&offset=0', { headers: {} });
+	expect(fetchMock).toHaveBeenCalledWith('/api/entries?limit=50&offset=0', {
+		headers: {},
+		signal: expect.any(AbortSignal)
+	});
 });
 
 it('preserves blob bytes and MIME type when creating an object URL', async () => {
@@ -136,7 +144,7 @@ it('discovers a reverse-proxy prefix and keeps blob requests on its API', async 
 
 it('keeps health unauthorized errors distinct from data unauthorized errors', async () => {
 	fetchMock.mockResolvedValue(new Response(null, { status: HTTP.UNAUTHORIZED }));
-	await expect(api.fetchHealth()).rejects.toThrow(new Error('HTTP 401'));
+	await expect(api.fetchHealth()).rejects.toThrow('HTTP 401');
 	expect(api.getSessionPassword()).toBe(PASSWORD);
 });
 
@@ -147,20 +155,117 @@ it('clears the current session when an earlier request returns unauthorized', as
 	expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: `Bearer ${PASSWORD}` });
 	api.setSessionPassword('replacement password');
 	respond(new Response(null, { status: HTTP.UNAUTHORIZED }));
-	await expect(request).rejects.toThrow(new Error('Unauthorized'));
+	await expect(request).rejects.toThrow('Unauthorized');
 	expect(api.getSessionPassword()).toBeNull();
 });
 
 it('keeps unlock unauthorized errors distinct and retains the previous session', async () => {
 	fetchMock.mockResolvedValue(new Response(null, { status: HTTP.UNAUTHORIZED }));
-	await expect(api.unlockServer('wrong password')).rejects.toThrow(new Error('Incorrect password'));
+	await expect(api.unlockServer('wrong password')).rejects.toThrow('Incorrect password');
 	expect(api.getSessionPassword()).toBe(PASSWORD);
 });
 
-it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN])('clears the session after a lock response, including HTTP %i', async (status) => {
+it.each([HTTP.UNAUTHORIZED, HTTP.FORBIDDEN, HTTP.ERROR])('clears the session after a lock response, including HTTP %i', async (status) => {
 	fetchMock.mockResolvedValue(new Response(null, { status }));
 	const result = api.lockServer();
 	if (status === HTTP.UNAUTHORIZED) await expect(result).resolves.toBeUndefined();
-	else await expect(result).rejects.toThrow(new Error(`HTTP ${status}`));
+	else await expect(result).rejects.toThrow(`HTTP ${status}`);
 	expect(api.getSessionPassword()).toBeNull();
+});
+
+it('trims search input and keeps explicit zero pagination values', async () => {
+	fetchMock.mockResolvedValue(Response.json({ entries: [], total: 0, has_more: false }));
+	await expect(api.fetchEntries({ limit: 0, offset: 0, search: '   ' })).resolves.toEqual({ entries: [], total: 0, has_more: false });
+	let url = new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost');
+	expect(Object.fromEntries(url.searchParams)).toEqual({ limit: '0', offset: '0' });
+
+	fetchMock.mockResolvedValue(Response.json({ entries: [], total: 0, has_more: false }));
+	await api.fetchEntries({ search: '  boat  ', before_updated_at: '2026-01-01T00:00:00+00:00', before_id: '01J' });
+	url = new URL(String(fetchMock.mock.calls[1][0]), 'http://localhost');
+	expect(Object.fromEntries(url.searchParams)).toEqual({
+		limit: '50',
+		offset: '0',
+		search: 'boat',
+		before_updated_at: '2026-01-01T00:00:00+00:00',
+		before_id: '01J'
+	});
+});
+
+it('reports the server error message from a JSON error response', async () => {
+	const response = Response.json({ error: 'Entry is too large' }, { status: 400 });
+	fetchMock.mockResolvedValue(response);
+	const failure = await api.fetchEntry(ENTRY_ID).catch((error) => error);
+	expect(failure.name).toBe('ApiError');
+	expect(failure.status).toBe(400);
+	expect(failure.kind).toBe('http');
+	expect(failure.message).toBe('Entry is too large');
+	expect(api.getSessionPassword()).toBe(PASSWORD);
+});
+
+it('treats a missing entry on delete as success', async () => {
+	fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'Not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } }));
+	await expect(api.deleteEntry(ENTRY_ID)).resolves.toBeUndefined();
+	expect(api.getSessionPassword()).toBe(PASSWORD);
+});
+
+it('times out a stalled request with a readable error', async () => {
+	vi.useFakeTimers();
+	try {
+		fetchMock.mockImplementation((_input, init) => new Promise((_resolve, reject) => {
+			init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+		}));
+		const promise = api.fetchEntries({});
+		const settled = promise.catch((error) => error);
+		await vi.advanceTimersByTimeAsync(15_000);
+		const failure = await settled;
+		expect(failure.name).toBe('ApiError');
+		expect(failure.kind).toBe('timeout');
+		expect(failure.message).toContain('took too long');
+		expect(api.getSessionPassword()).toBe(PASSWORD);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('cancels a superseded list request without clearing the session', async () => {
+	const controller = new AbortController();
+	fetchMock.mockImplementation((_input, init) => new Promise((_resolve, reject) => {
+		init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+	}));
+	const promise = api.fetchEntries({ search: 'old' }, { signal: controller.signal });
+	controller.abort();
+	const failure = await promise.catch((error) => error);
+	expect(failure.name).toBe('AbortError');
+	expect(api.getSessionPassword()).toBe(PASSWORD);
+});
+
+it('skips a JSON-like 200 response that is not an auth status payload', async () => {
+	vi.stubGlobal('window', { location: { pathname: '/clipboard/index.html' } });
+	fetchMock
+		.mockResolvedValueOnce(new Response('<html>catch-all</html>', { status: HTTP.OK }))
+		.mockResolvedValueOnce(Response.json({ initialized: true, unlocked: false }));
+	await expect(api.fetchAuthStatus()).resolves.toEqual({ initialized: true, unlocked: false });
+	expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+		'/api/auth/status',
+		'/clipboard/api/auth/status'
+	]);
+});
+
+it('clears the session even when the lock request fails before reaching the server', async () => {
+	const failure = new TypeError('Network unavailable');
+	fetchMock.mockRejectedValue(failure);
+	await expect(api.lockServer()).rejects.toBe(failure);
+	expect(api.getSessionPassword()).toBeNull();
+	expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: `Bearer ${PASSWORD}` });
+});
+
+it('clears the session when changing a password with an expired session', async () => {
+	fetchMock.mockResolvedValue(new Response(null, { status: HTTP.UNAUTHORIZED }));
+	await expect(api.changePassword(PASSWORD, 'replacement password')).rejects.toThrow('Unauthorized');
+	expect(api.getSessionPassword()).toBeNull();
+});
+
+it('keeps the HTTP status when the auth status endpoint fails', async () => {
+	fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'Internal server error' }), { status: HTTP.ERROR }));
+	await expect(api.fetchAuthStatus()).rejects.toMatchObject({ status: HTTP.ERROR });
 });

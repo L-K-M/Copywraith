@@ -169,31 +169,58 @@ async fn auth_setup(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SetupRequest>,
 ) -> Result<StatusCode, AppError> {
-    if req.password.len() < 8 {
-        return Err(AppError::BadRequest(
-            "Password must be at least 8 characters".to_string(),
-        ));
-    }
-    if let Some(problem) = bearer_password_problem(&req.password) {
-        return Err(AppError::BadRequest(problem.to_string()));
-    }
+    validate_password(&req.password, "Password")?;
 
-    let mut crypto = state.crypto.lock().unwrap();
-    if crypto.is_initialized() {
-        return Err(AppError::BadRequest(
-            "Password already configured".to_string(),
-        ));
+    let _auth_op = state.auth_op.lock().await;
+
+    {
+        let crypto = state.crypto.lock().unwrap();
+        if crypto.is_initialized() {
+            return Err(AppError::BadRequest(
+                "Password already configured".to_string(),
+            ));
+        }
     }
 
-    crypto.setup_password(&req.password)?;
+    let password = req.password.clone();
+    let permit = state
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+    let material = tokio::task::spawn_blocking(move || {
+        let result = crypto::create_auth_material(&password);
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Password derivation task failed: {e}")))??;
+    let (config, dek) = material;
 
-    // Encrypt any existing unencrypted entries
-    let dek = crypto
-        .get_dek()
-        .ok_or_else(|| anyhow::anyhow!("DEK not available after setup"))?;
-    drop(crypto); // release crypto lock before touching storage
+    {
+        let mut crypto = state.crypto.lock().unwrap();
+        crypto.install_setup(&req.password, config, dek)?;
+    }
 
-    migrate_existing_data(&state, &dek)?;
+    // Setup waits for maintenance so a successful answer means existing rows
+    // and blobs have been processed (unless a failure was logged).
+    let _ = state.storage.claim_encryption_migration();
+    let state_for_migration = state.clone();
+    let migration = tokio::task::spawn_blocking(move || {
+        state_for_migration.storage.run_encryption_migration(&dek)
+    })
+    .await;
+    match migration {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry after the next start: {}",
+                error
+            )
+        }
+        Err(error) => tracing::warn!("Encryption migration task failed: {}", error),
+    }
 
     Ok(StatusCode::OK)
 }
@@ -214,17 +241,25 @@ async fn auth_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UnlockRequest>,
 ) -> Result<StatusCode, AppError> {
-    let mut crypto = state.crypto.lock().unwrap();
-    if !crypto.is_initialized() {
-        return Err(AppError::BadRequest("No password configured".to_string()));
+    // Refuse oversized bodies before hashing a password; an Authorization
+    // header cannot carry anything near this size anyway.
+    if req.password.len() > MAX_UNLOCK_PASSWORD_BYTES {
+        return Err(AppError::BadRequest("Password is too long".to_string()));
     }
+    // finish_derived_verify rejects a derivation started before a concurrent
+    // password change, so unlock does not need the password-change lock and
+    // wrong passwords cannot queue in front of a password change.
+    let dek = match check_password(&state, &req.password).await? {
+        AuthOutcome::Uninitialized => {
+            return Err(AppError::BadRequest("No password configured".to_string()))
+        }
+        AuthOutcome::WrongPassword => return Err(AppError::Unauthorized),
+        AuthOutcome::Authorized(dek) => dek,
+    };
 
-    let ok = crypto.verify_and_unlock(&req.password)?;
-    if ok {
-        Ok(StatusCode::OK)
-    } else {
-        Err(AppError::Unauthorized)
-    }
+    start_encryption_migration(&state, dek);
+
+    Ok(StatusCode::OK)
 }
 
 #[utoipa::path(
@@ -248,19 +283,53 @@ async fn auth_change_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let _auth_op = state.auth_op.lock().await;
 
-    if req.new_password.len() < 8 {
+    let bearer = extract_bearer(&headers)
+        .ok_or(AppError::Unauthorized)?
+        .to_string();
+    let dek = match check_password(&state, &bearer).await? {
+        AuthOutcome::Uninitialized => return Err(AppError::SetupRequired),
+        AuthOutcome::WrongPassword => return Err(AppError::Unauthorized),
+        AuthOutcome::Authorized(dek) => dek,
+    };
+
+    validate_password(&req.new_password, "New password")?;
+    if req.old_password != bearer {
         return Err(AppError::BadRequest(
-            "New password must be at least 8 characters".to_string(),
+            "Old password is incorrect".to_string(),
         ));
     }
-    if let Some(problem) = bearer_password_problem(&req.new_password) {
-        return Err(AppError::BadRequest(problem.to_string()));
-    }
 
-    let mut crypto = state.crypto.lock().unwrap();
-    crypto.change_password(&req.old_password, &req.new_password)?;
+    let config_snapshot = state
+        .crypto
+        .lock()
+        .unwrap()
+        .auth_config_snapshot()
+        .ok_or_else(|| anyhow::anyhow!("No password configured"))?;
+
+    let new_password = req.new_password.clone();
+    let permit = state
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+    let new_config = tokio::task::spawn_blocking(move || {
+        let result = crypto::rewrap_auth_config(&dek, &new_password);
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Password derivation task failed: {e}")))??;
+
+    {
+        let mut crypto = state.crypto.lock().unwrap();
+        if crypto.auth_config_snapshot().as_ref() != Some(&config_snapshot) {
+            return Err(AppError::Unauthorized);
+        }
+        crypto.install_changed_password(&req.new_password, new_config, dek)?;
+    }
     Ok(StatusCode::OK)
 }
 
@@ -282,7 +351,7 @@ async fn auth_lock(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    authenticate_request(&state, &headers).await?;
     let mut crypto = state.crypto.lock().unwrap();
     crypto.lock();
     Ok(StatusCode::OK)
@@ -301,8 +370,9 @@ async fn auth_lock(
     )
 )]
 async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<HealthResponse> {
-    // Only include entry count when the caller is authenticated
-    let entries_count = if is_authorized(state.as_ref(), &headers) {
+    // Only include entry count when the caller is authenticated. Password
+    // verification runs on a blocking worker, never under the crypto lock.
+    let entries_count = if is_authorized_async(&state, &headers).await {
         Some(state.storage.count_entries().unwrap_or(0))
     } else {
         None
@@ -336,7 +406,7 @@ async fn create_entry(
     headers: HeaderMap,
     Json(req): Json<CreateEntryRequest>,
 ) -> Result<(StatusCode, Json<CreateEntryResponse>), AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
 
     // Cap individual text fields. The global body limit
     // (COPYWRAITH_MAX_BODY_BYTES) bounds the whole request, but without a
@@ -349,12 +419,39 @@ async fn create_entry(
         check_text_field_len("text_rtf", flavors.text_rtf.as_deref())?;
     }
 
-    let dek = get_dek(&state);
+    if !copywraith_core::content::is_valid_hash(&req.content_hash) {
+        return Err(AppError::BadRequest(
+            "content_hash must be a 64-character SHA-256 hex digest".to_string(),
+        ));
+    }
+    let blob_bytes = match req.blob_base64.as_deref() {
+        Some(encoded) => Some(
+            copywraith_core::content::base64_to_bytes(encoded)
+                .map_err(|_| AppError::BadRequest("Invalid base64 blob".to_string()))?,
+        ),
+        None => None,
+    };
     let flavors = req
         .flavors
         .clone()
         .unwrap_or_else(ClipboardFlavors::default)
         .merge_legacy(req.content_type, req.text_content.as_deref());
+    let blob_hash = blob_bytes
+        .as_deref()
+        .map(copywraith_core::content::hash_bytes);
+    let expected_hash = flavors.payload_hash(req.content_type, blob_hash.as_deref());
+    if req.content_hash != expected_hash {
+        // A device that no longer has a picture or file can still push a star
+        // change for the entry already on the server. Text payloads always
+        // carry their content, so a mismatched text hash stays an error.
+        let missing_blob_on_blob_type = blob_bytes.is_none()
+            && matches!(req.content_type, ContentType::Image | ContentType::File);
+        if !(missing_blob_on_blob_type && state.storage.has_content_hash(&req.content_hash)?) {
+            return Err(AppError::BadRequest(
+                "content_hash does not match the uploaded payload".to_string(),
+            ));
+        }
+    }
 
     let (entry, created) = state.storage.create_entry(
         req.content_type,
@@ -363,7 +460,7 @@ async fn create_entry(
         req.source_app.as_deref(),
         req.starred,
         &req.content_hash,
-        dek.as_ref(),
+        Some(&dek),
     )?;
 
     let blob_url = entry
@@ -383,6 +480,7 @@ async fn create_entry(
             entry: EntryResponse {
                 blob_url,
                 entry: mask_sensitive_entry(entry),
+                unreadable: false,
             },
             created,
         }),
@@ -410,17 +508,30 @@ async fn list_entries(
     headers: HeaderMap,
     Query(params): Query<ListEntriesParams>,
 ) -> Result<Json<ListEntriesResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
 
     if params.before_id.is_some() && params.before_updated_at.is_none() {
         return Err(AppError::BadRequest(
             "before_id requires before_updated_at".to_string(),
         ));
     }
+    let normalized_cursor = params
+        .before_updated_at
+        .as_deref()
+        .map(normalize_cursor_timestamp)
+        .transpose()?;
+    if let Some(id) = params.before_id.as_deref() {
+        ulid::Ulid::from_string(id)
+            .map_err(|_| AppError::BadRequest("Invalid before_id".to_string()))?;
+    }
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|term| !term.is_empty());
 
-    let dek = get_dek(&state);
     let limit = copywraith_core::api_types::clamp_limit(params.limit);
-    let before_updated_at = params.before_updated_at.as_deref();
+    let before_updated_at = normalized_cursor.as_deref();
     let before_id = params.before_id.as_deref();
     let effective_offset = if before_updated_at.is_some() {
         0
@@ -428,28 +539,30 @@ async fn list_entries(
         params.offset
     };
 
-    let (entries, total) = state.storage.list_entries(
+    let (entries, total) = state.storage.list_entries_checked(
         limit,
         effective_offset,
         before_updated_at,
         before_id,
         params.content_type,
         params.starred_only,
-        params.search.as_deref(),
-        dek.as_ref(),
+        search,
+        Some(&dek),
     )?;
 
-    let has_more = (effective_offset + limit) < total as u32;
+    let has_more = (effective_offset as u64 + limit as u64) < total;
     let entries = entries
         .into_iter()
-        .map(|e| {
-            let blob_url = e
+        .map(|listed| {
+            let blob_url = listed
+                .entry
                 .blob_hash
                 .as_ref()
-                .map(|_| format!("/api/entries/{}/blob", e.id));
+                .map(|_| format!("/api/entries/{}/blob", listed.entry.id));
             EntryResponse {
                 blob_url,
-                entry: project_list_entry(e, params.include_sensitive),
+                entry: project_list_entry(listed.entry, params.include_sensitive),
+                unreadable: listed.unreadable,
             }
         })
         .collect();
@@ -484,23 +597,24 @@ async fn get_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<EntryResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
-    let dek = get_dek(&state);
-    let entry = state
+    let listed = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry_checked(&id, Some(&dek))?
         .ok_or(AppError::NotFound)?;
 
-    let blob_url = entry
+    let blob_url = listed
+        .entry
         .blob_hash
         .as_ref()
-        .map(|_| format!("/api/entries/{}/blob", entry.id));
+        .map(|_| format!("/api/entries/{}/blob", listed.entry.id));
 
     Ok(Json(EntryResponse {
         blob_url,
-        entry: mask_sensitive_entry(entry),
+        entry: mask_sensitive_entry(listed.entry),
+        unreadable: listed.unreadable,
     }))
 }
 
@@ -529,17 +643,16 @@ async fn update_entry(
     Path(id): Path<String>,
     Json(req): Json<UpdateEntryRequest>,
 ) -> Result<Json<EntryResponse>, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
     if let Some(starred) = req.starred {
         state.storage.update_entry_starred(&id, starred)?;
     }
 
-    let dek = get_dek(&state);
     let entry = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry(&id, Some(&dek))?
         .ok_or(AppError::NotFound)?;
 
     let blob_url = entry
@@ -550,6 +663,7 @@ async fn update_entry(
     Ok(Json(EntryResponse {
         blob_url,
         entry: mask_sensitive_entry(entry),
+        unreadable: false,
     }))
 }
 
@@ -576,7 +690,7 @@ async fn delete_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let _dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
     let deleted = state.storage.delete_entry(&id)?;
@@ -610,45 +724,57 @@ async fn get_blob(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    ensure_authorized(state.as_ref(), &headers)?;
+    let dek = authorize_data(&state, &headers).await?;
     validate_entry_id(&id)?;
 
-    let dek = get_dek(&state);
     let entry = state
         .storage
-        .get_entry(&id, dek.as_ref())?
+        .get_entry(&id, Some(&dek))?
         .ok_or(AppError::NotFound)?;
 
     let hash = entry.blob_hash.ok_or(AppError::NotFound)?;
     let raw_data = state.storage.get_blob(&hash)?.ok_or(AppError::NotFound)?;
 
-    // Decrypt blob if encryption is active
-    let data = if let Some(ref dek) = dek {
-        crypto::decrypt_blob(dek, &raw_data)?
-    } else {
-        raw_data
+    // Decrypt the blob. A plaintext blob written before the envelope-magic
+    // check existed can start with the same `ENCB` bytes; its stored content
+    // hash matches the raw bytes, while a corrupted or tampered ciphertext
+    // does not.
+    let data = match crypto::decrypt_blob(&dek, &raw_data) {
+        Ok(data) => data,
+        Err(_) if copywraith_core::content::hash_bytes(&raw_data) == hash => raw_data,
+        Err(error) => return Err(error.into()),
     };
 
-    let content_type = match entry.content_type {
+    let (content_type, inline_extension) = match entry.content_type {
         ContentType::Image => {
             let format = copywraith_core::content::detect_image_format(&data);
             match format {
-                Some("png") => "image/png",
-                Some("jpeg") => "image/jpeg",
-                Some("gif") => "image/gif",
-                Some("webp") => "image/webp",
-                _ => "application/octet-stream",
+                Some("png") => ("image/png", Some("png")),
+                Some("jpeg") => ("image/jpeg", Some("jpg")),
+                Some("gif") => ("image/gif", Some("gif")),
+                Some("webp") => ("image/webp", Some("webp")),
+                _ => ("application/octet-stream", None),
             }
         }
-        _ => "application/octet-stream",
+        _ => ("application/octet-stream", None),
+    };
+    let disposition = match inline_extension {
+        Some(extension) => format!("inline; filename=\"entry-{id}.{extension}\""),
+        None => format!("attachment; filename=\"entry-{id}.bin\""),
     };
 
-    Ok((
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, content_type)],
-        data,
-    )
-        .into_response())
+    let mut response = (StatusCode::OK, data).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_str(&disposition)
+            .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid Content-Disposition")))?,
+    );
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +826,28 @@ impl IntoResponse for AppError {
 /// Maximum size of a single text flavor on a created entry (10 MiB).
 const MAX_TEXT_FIELD_BYTES: usize = 10 * 1024 * 1024;
 
+const MIN_PASSWORD_BYTES: usize = 8;
+const MAX_PASSWORD_BYTES: usize = 1024;
+const MAX_UNLOCK_PASSWORD_BYTES: usize = 8 * 1024;
+
+/// Validate a new password before spending Argon2id memory on it.
+fn validate_password(password: &str, label: &str) -> Result<(), AppError> {
+    if password.len() < MIN_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "{label} must be at least {MIN_PASSWORD_BYTES} characters"
+        )));
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "{label} must be at most {MAX_PASSWORD_BYTES} bytes"
+        )));
+    }
+    if let Some(problem) = bearer_password_problem(password) {
+        return Err(AppError::BadRequest(problem.to_string()));
+    }
+    Ok(())
+}
+
 /// Reject an oversized text field before it is encrypted and indexed.
 fn check_text_field_len(field: &str, value: Option<&str>) -> Result<(), AppError> {
     if let Some(value) = value {
@@ -713,6 +861,14 @@ fn check_text_field_len(field: &str, value: Option<&str>) -> Result<(), AppError
     Ok(())
 }
 
+/// Accept any RFC 3339 cursor timestamp and normalize it to the format stored
+/// in SQLite (`+00:00`), so cursors taken from JSON (`Z`) compare correctly.
+fn normalize_cursor_timestamp(value: &str) -> Result<String, AppError> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&chrono::Utc).to_rfc3339())
+        .map_err(|_| AppError::BadRequest("Invalid before_updated_at timestamp".to_string()))
+}
+
 /// Reject path ids that are not well-formed ULIDs.
 fn validate_entry_id(id: &str) -> Result<(), AppError> {
     ulid::Ulid::from_string(id)
@@ -724,39 +880,125 @@ fn validate_entry_id(id: &str) -> Result<(), AppError> {
 // Auth helpers
 // ---------------------------------------------------------------------------
 
-/// Extract password from Bearer token and verify.
-/// Password must be configured; if not, returns 403 (setup required).
-fn ensure_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
-    let mut crypto = state.crypto.lock().unwrap();
-
-    if !crypto.is_initialized() {
-        return Err(AppError::SetupRequired);
-    }
-
-    let password = extract_bearer(headers).ok_or(AppError::Unauthorized)?;
-
-    let ok = crypto
-        .verify_and_unlock(password)
-        .map_err(AppError::Internal)?;
-    if !ok {
-        return Err(AppError::Unauthorized);
-    }
-
-    Ok(())
+enum AuthOutcome {
+    Uninitialized,
+    WrongPassword,
+    Authorized([u8; 32]),
 }
 
-/// Non-failing auth check: returns true only when password is configured,
-/// a valid Bearer token is present, and the password verifies.
-fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    let mut crypto = state.crypto.lock().unwrap();
-    if !crypto.is_initialized() {
-        return false;
+/// Start the one automatic encryption-maintenance run for this process on its
+/// own thread. Requests continue while rows are migrated in batches and blobs
+/// are scanned; only database lock contention can delay them.
+fn start_encryption_migration(state: &Arc<AppState>, dek: [u8; 32]) {
+    if !state.storage.claim_encryption_migration() {
+        return;
     }
-    let password = match extract_bearer(headers) {
-        Some(p) => p,
-        None => return false,
+    let state_for_thread = state.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = state_for_thread.storage.run_encryption_migration(&dek) {
+            tracing::warn!(
+                "Encryption migration hit an error; it will retry after the next start: {}",
+                error
+            );
+        }
+    });
+}
+
+/// Check a password against the current auth config. The expensive Argon2id
+/// derivation runs on a bounded blocking worker, never on an async worker and
+/// never while holding the crypto mutex.
+async fn check_password(state: &Arc<AppState>, password: &str) -> Result<AuthOutcome, AppError> {
+    let plan = { state.crypto.lock().unwrap().plan_verify(password) };
+    let crypto::VerifyPlan::Derive { .. } = plan else {
+        return Ok(match plan {
+            crypto::VerifyPlan::Uninitialized => AuthOutcome::Uninitialized,
+            crypto::VerifyPlan::Verified { dek } => AuthOutcome::Authorized(dek),
+            crypto::VerifyPlan::Derive { .. } => unreachable!(),
+        });
     };
-    crypto.verify_and_unlock(password).unwrap_or(false)
+
+    let permit = state
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Password limiter closed: {e}")))?;
+
+    // Another request may have filled the cache while this one waited for a
+    // permit. Check again before paying for Argon2id.
+    let plan = { state.crypto.lock().unwrap().plan_verify(password) };
+    match plan {
+        crypto::VerifyPlan::Uninitialized => Ok(AuthOutcome::Uninitialized),
+        crypto::VerifyPlan::Verified { dek } => Ok(AuthOutcome::Authorized(dek)),
+        crypto::VerifyPlan::Derive { config, generation } => {
+            let config_for_task = config.clone();
+            let password_owned = password.to_string();
+            let (derived, permit) = tokio::task::spawn_blocking(move || {
+                // Keep the permit inside the blocking task so cancelling the
+                // request future cannot free a slot while Argon2id is still
+                // running in the worker.
+                let derived = crypto::verify_password(&config_for_task, &password_owned);
+                (derived, permit)
+            })
+            .await
+            .map_err(|e| {
+                AppError::Internal(anyhow::anyhow!("Password verification task failed: {e}"))
+            })?;
+
+            match derived? {
+                None => Ok(AuthOutcome::WrongPassword),
+                Some(dek) => {
+                    let accepted = {
+                        state
+                            .crypto
+                            .lock()
+                            .unwrap()
+                            .finish_derived_verify(&config, generation, password, dek)
+                    };
+                    // Keep the permit until the cache is filled so the next
+                    // waiter re-checks plan_verify after seeing the new cache.
+                    drop(permit);
+                    if accepted {
+                        Ok(AuthOutcome::Authorized(dek))
+                    } else {
+                        Ok(AuthOutcome::WrongPassword)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Authenticate a bearer request and return the per-request key snapshot.
+async fn authenticate_request(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Result<[u8; 32], AppError> {
+    let password = extract_bearer(headers).ok_or(AppError::Unauthorized)?;
+    match check_password(state, password).await? {
+        AuthOutcome::Uninitialized => Err(AppError::SetupRequired),
+        AuthOutcome::WrongPassword => Err(AppError::Unauthorized),
+        AuthOutcome::Authorized(dek) => Ok(dek),
+    }
+}
+
+/// Authenticate a data request, kick off the once-per-process maintenance
+/// thread if needed, and return the key snapshot for this request.
+async fn authorize_data(state: &Arc<AppState>, headers: &HeaderMap) -> Result<[u8; 32], AppError> {
+    let dek = authenticate_request(state, headers).await?;
+    start_encryption_migration(state, dek);
+    Ok(dek)
+}
+
+/// Non-failing auth check for the health endpoint.
+async fn is_authorized_async(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    let Some(password) = extract_bearer(headers) else {
+        return false;
+    };
+    matches!(
+        check_password(state, password).await,
+        Ok(AuthOutcome::Authorized(_))
+    )
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -767,12 +1009,6 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
             h.strip_prefix("Bearer ")
                 .or_else(|| h.strip_prefix("bearer "))
         })
-}
-
-/// Get the DEK. Returns `Some` after `ensure_authorized` has succeeded.
-fn get_dek(state: &AppState) -> Option<[u8; 32]> {
-    let crypto = state.crypto.lock().unwrap();
-    crypto.get_dek()
 }
 
 /// Mask text payloads on sensitive entries so the server never sends
@@ -809,14 +1045,6 @@ fn project_list_entry(
     }
 }
 
-/// Encrypt all existing unencrypted entries and blobs in place.
-fn migrate_existing_data(state: &AppState, dek: &[u8; 32]) -> anyhow::Result<()> {
-    state.storage.encrypt_all_entries(dek)?;
-    state.storage.encrypt_all_blobs(dek)?;
-    tracing::info!("Migrated existing data to encrypted storage");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::project_list_entry;
@@ -835,11 +1063,36 @@ mod tests {
 
         fn app() -> (tempfile::TempDir, axum::Router) {
             let dir = tempfile::tempdir().unwrap();
-            let state = Arc::new(AppState {
-                storage: Storage::new(dir.path()).unwrap(),
-                crypto: Mutex::new(CryptoState::load(dir.path()).unwrap()),
-            });
+            let state = Arc::new(AppState::new(
+                Storage::new(dir.path()).unwrap(),
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
             (dir, super::super::router().with_state(state))
+        }
+
+        async fn send_json(
+            app: &axum::Router,
+            path: &str,
+            bearer: Option<&str>,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+            if let Some(password) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {password}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            )
         }
 
         async fn post(
@@ -885,6 +1138,421 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn setup_encrypts_existing_plaintext_rows_and_blobs() {
+            use copywraith_core::content::bytes_to_base64;
+            use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::new(dir.path()).unwrap();
+            let text = "plain legacy clipboard text";
+            let flavors = ClipboardFlavors {
+                text_plain: Some(text.to_string()),
+                ..Default::default()
+            };
+            let (entry, _) = storage
+                .create_entry(
+                    ContentType::Text,
+                    &flavors,
+                    None,
+                    None,
+                    None,
+                    "plain-text-hash",
+                    None,
+                )
+                .unwrap();
+            let blob_bytes = b"plain legacy blob";
+            storage
+                .create_entry(
+                    ContentType::Image,
+                    &ClipboardFlavors::default(),
+                    Some(&bytes_to_base64(blob_bytes)),
+                    None,
+                    None,
+                    "plain-blob-hash",
+                    None,
+                )
+                .unwrap();
+            let blob_hash = storage
+                .get_entry(
+                    &storage
+                        .list_entries(
+                            10,
+                            0,
+                            None,
+                            None,
+                            Some(ContentType::Image),
+                            false,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                        .0[0]
+                        .id,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+                .blob_hash
+                .unwrap();
+            let state = Arc::new(AppState::new(
+                storage,
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
+            let app = super::super::router().with_state(state.clone());
+
+            let status = post(
+                &app,
+                "/auth/setup",
+                None,
+                serde_json::json!({ "password": "correct horse" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(state.storage.encryption_migration_complete());
+
+            let conn = rusqlite::Connection::open(dir.path().join("copywraith.db")).unwrap();
+            let stored_text: String = conn
+                .query_row(
+                    "SELECT text_content FROM entries WHERE id = ?1",
+                    rusqlite::params![entry.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(stored_text.starts_with("ENC:1:"));
+            assert_ne!(stored_text, text);
+            let stored_blob = std::fs::read(dir.path().join("blobs").join(&blob_hash)).unwrap();
+            assert!(stored_blob.starts_with(b"ENCB"));
+
+            let dek = state.crypto.lock().unwrap().get_dek().unwrap();
+            assert_eq!(
+                crate::crypto::decrypt_text(&dek, &stored_text).unwrap(),
+                text
+            );
+            assert_eq!(
+                crate::crypto::decrypt_blob(&dek, &stored_blob).unwrap(),
+                blob_bytes
+            );
+        }
+
+        fn app_with_state() -> (tempfile::TempDir, axum::Router, Arc<AppState>) {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new(
+                Storage::new(dir.path()).unwrap(),
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
+            let app = super::super::router().with_state(state.clone());
+            (dir, app, state)
+        }
+
+        #[tokio::test]
+        async fn wrong_old_password_is_a_bad_request_and_new_password_takes_effect() {
+            let (_dir, app, _state) = app_with_state();
+            let current = "correct horse";
+            let next = "battery staple";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            let wrong_old = post(
+                &app,
+                "/auth/change-password",
+                Some(current),
+                serde_json::json!({ "old_password": "not the old password", "new_password": next }),
+            )
+            .await;
+            assert_eq!(wrong_old, StatusCode::BAD_REQUEST);
+
+            let changed = post(
+                &app,
+                "/auth/change-password",
+                Some(current),
+                serde_json::json!({ "old_password": current, "new_password": next }),
+            )
+            .await;
+            assert_eq!(changed, StatusCode::OK);
+
+            let with_old = app
+                .clone()
+                .oneshot(
+                    Request::get("/entries")
+                        .header(header::AUTHORIZATION, format!("Bearer {current}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(with_old, StatusCode::UNAUTHORIZED);
+
+            let with_new = app
+                .oneshot(
+                    Request::get("/entries")
+                        .header(header::AUTHORIZATION, format!("Bearer {next}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(with_new, StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn passwords_have_a_maximum_length() {
+            let (_dir, app, _state) = app_with_state();
+            let huge = "a".repeat(super::super::MAX_PASSWORD_BYTES + 1);
+            let status = post(
+                &app,
+                "/auth/setup",
+                None,
+                serde_json::json!({ "password": huge }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        #[tokio::test]
+        async fn lock_after_authorization_does_not_make_the_request_write_plaintext() {
+            use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+            let (dir, app, state) = app_with_state();
+            let current = "correct horse";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {current}").parse().unwrap(),
+            );
+            let dek = super::super::authorize_data(&state, &headers)
+                .await
+                .unwrap();
+
+            // Simulate /auth/lock winning the race after authorization.
+            {
+                let mut crypto = state.crypto.lock().unwrap();
+                crypto.lock();
+                assert!(crypto.get_dek().is_none());
+            }
+
+            let flavors = ClipboardFlavors {
+                text_plain: Some("written after lock".to_string()),
+                ..Default::default()
+            };
+            let (entry, _) = state
+                .storage
+                .create_entry(
+                    ContentType::Text,
+                    &flavors,
+                    None,
+                    None,
+                    None,
+                    "lock-race-hash",
+                    Some(&dek),
+                )
+                .unwrap();
+            let raw: String = rusqlite::Connection::open(dir.path().join("copywraith.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT text_content FROM entries WHERE id = ?1",
+                    rusqlite::params![entry.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(raw.starts_with("ENC:1:"));
+            assert_eq!(
+                crate::crypto::decrypt_text(&dek, &raw).unwrap(),
+                "written after lock"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_wrong_password_check_does_not_block_status_requests() {
+            let (_dir, app, state) = app_with_state();
+            let current = "correct horse";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            // Hold both derivation permits so the unlock request parks on the
+            // limiter before it can touch any key or cache state.
+            let permit_one = state.password_checks.clone().acquire_owned().await.unwrap();
+            let permit_two = state.password_checks.clone().acquire_owned().await.unwrap();
+
+            let wrong_app = app.clone();
+            let wrong = tokio::spawn(async move {
+                wrong_app
+                    .oneshot(
+                        Request::post("/auth/unlock")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({ "password": "wrong password" }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            });
+            tokio::task::yield_now().await;
+
+            // No clock: status must finish while both permits are still held
+            // and the unlock request is waiting.
+            let status = app
+                .oneshot(Request::get("/auth/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::OK);
+
+            drop(permit_one);
+            drop(permit_two);
+            assert_eq!(wrong.await.unwrap(), StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn requests_waiting_for_a_permit_recheck_the_password_cache() {
+            let unique_password = "permit recheck unique 4830";
+            let (_dir, app, state) = app_with_state();
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": unique_password }),
+                )
+                .await,
+                StatusCode::OK
+            );
+            // Drop the unlocked cache so the first request must derive.
+            state.crypto.lock().unwrap().lock();
+
+            let permit_one = state.password_checks.clone().acquire_owned().await.unwrap();
+            let permit_two = state.password_checks.clone().acquire_owned().await.unwrap();
+
+            let mut tasks = Vec::new();
+            for _ in 0..5 {
+                let app = app.clone();
+                let bearer = unique_password.to_string();
+                tasks.push(tokio::spawn(async move {
+                    app.oneshot(
+                        Request::get("/entries")
+                            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+                }));
+            }
+            tokio::task::yield_now().await;
+
+            // Release one permit. The requests then take turns on that permit;
+            // only the first should derive, the rest should find the cache.
+            drop(permit_one);
+            for task in tasks {
+                assert_eq!(task.await.unwrap(), StatusCode::OK);
+            }
+            let derivations = crate::crypto::verify_password_stats(unique_password).calls;
+            assert_eq!(derivations, 1, "only one derivation should fill the cache");
+            drop(permit_two);
+        }
+
+        #[tokio::test]
+        async fn cancelled_password_checks_keep_their_permits_until_the_derivation_finishes() {
+            let (_dir, app, _state) = app_with_state();
+            let current = "correct horse";
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": current }),
+                )
+                .await,
+                StatusCode::OK
+            );
+            let wrong = "wrong concurrent password 9191";
+            for _ in 0..10 {
+                let request = app.clone().oneshot(
+                    Request::post("/auth/unlock")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "password": wrong }).to_string(),
+                        ))
+                        .unwrap(),
+                );
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(1), request).await;
+                tokio::task::yield_now().await;
+            }
+            let stats = crate::crypto::verify_password_stats(wrong);
+            assert!(stats.calls >= 1, "no derivation started");
+            assert!(
+                stats.max_active <= 2,
+                "at most two derivations may run at once, saw {}",
+                stats.max_active
+            );
+            // Let the bounded derivations finish before the test ends. A busy
+            // machine needs many seconds for each of them.
+            for _ in 0..6000 {
+                if crate::crypto::verify_password_stats(wrong).active == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(crate::crypto::verify_password_stats(wrong).active, 0);
+        }
+
+        #[tokio::test]
+        async fn unlock_refuses_an_oversized_password_before_hashing() {
+            let (_dir, app, _state) = app_with_state();
+            assert_eq!(
+                post(
+                    &app,
+                    "/auth/setup",
+                    None,
+                    serde_json::json!({ "password": "correct horse" }),
+                )
+                .await,
+                StatusCode::OK
+            );
+            let huge = "a".repeat(super::super::MAX_UNLOCK_PASSWORD_BYTES + 1);
+            let (status, _) = send_json(
+                &app,
+                "/auth/unlock",
+                None,
+                serde_json::json!({ "password": huge }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(crate::crypto::verify_password_stats(&huge).calls, 0);
+        }
+
+        #[tokio::test]
         async fn change_password_rejects_a_new_password_that_cannot_travel_in_a_header() {
             let (_dir, app) = app();
             let current = "correct horse";
@@ -908,6 +1576,406 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn blob_responses_only_inline_detected_images() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfixture image pixels".to_vec();
+        let (image, _) = storage
+            .create_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(&copywraith_core::content::bytes_to_base64(&png_bytes)),
+                None,
+                None,
+                "blob-disposition-image",
+                None,
+            )
+            .unwrap();
+        let html_bytes = b"<html><script>alert(1)</script></html>".to_vec();
+        let (file, _) = storage
+            .create_entry(
+                ContentType::File,
+                &ClipboardFlavors::default(),
+                Some(&copywraith_core::content::bytes_to_base64(&html_bytes)),
+                None,
+                None,
+                "blob-disposition-file",
+                None,
+            )
+            .unwrap();
+
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state);
+
+        let get = |id: &str| {
+            Request::get(format!("/entries/{id}/blob"))
+                .header(header::AUTHORIZATION, "Bearer fixture-password")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(get(&image.id)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let disposition = response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(disposition.starts_with("inline;"), "{disposition}");
+        assert!(disposition.contains(&image.id));
+
+        let response = app.oneshot(get(&file.id)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let disposition = response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(disposition.starts_with("attachment;"), "{disposition}");
+        assert!(disposition.contains(&file.id));
+    }
+
+    #[tokio::test]
+    async fn file_clip_names_are_decrypted_in_list_and_detail_responses() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let paths = vec![
+            "/tmp/My Report.pdf".to_string(),
+            "/tmp/Prüfung.docx".to_string(),
+        ];
+        let flavors = ClipboardFlavors {
+            file_list: Some(paths.clone()),
+            ..Default::default()
+        };
+        let content_hash = flavors.payload_hash(ContentType::File, None);
+        let (entry, _) = storage
+            .create_entry(
+                ContentType::File,
+                &flavors,
+                None,
+                None,
+                None,
+                &content_hash,
+                Some(&dek),
+            )
+            .unwrap();
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !text.contains("ENC:"),
+            "list response leaked ciphertext: {text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let listed = &json["entries"][0];
+        assert_eq!(
+            listed["text_content"],
+            "/tmp/My Report.pdf\n/tmp/Prüfung.docx"
+        );
+        assert_eq!(listed["flavors"]["file_list"], serde_json::json!(paths));
+
+        let response = app
+            .oneshot(
+                Request::get(format!("/entries/{}", entry.id))
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !text.contains("ENC:"),
+            "detail response leaked ciphertext: {text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json["text_content"],
+            "/tmp/My Report.pdf\n/tmp/Prüfung.docx"
+        );
+        assert_eq!(json["flavors"]["file_list"], serde_json::json!(paths));
+    }
+
+    #[tokio::test]
+    async fn an_existing_encrypted_server_cleans_plaintext_after_the_first_authorized_request() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::content::hash_bytes;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let marker = "old-server-cleartext-marker-ABCDEFGHIJKLMNOPQRSTUV";
+        let flavors = ClipboardFlavors {
+            text_plain: Some(marker.to_string()),
+            ..Default::default()
+        };
+        let (entry, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                &hash_bytes(marker.as_bytes()),
+                None,
+            )
+            .unwrap();
+        // Old server migration encrypted rows in place without VACUUM and
+        // without the new version markers.
+        storage.encrypt_all_entries(&dek).unwrap();
+        let contains_marker = |dir: &std::path::Path| {
+            ["copywraith.db", "copywraith.db-wal", "copywraith.db-shm"]
+                .into_iter()
+                .any(|name| {
+                    std::fs::read(dir.join(name)).is_ok_and(|bytes| {
+                        bytes
+                            .windows(marker.len())
+                            .any(|window| window == marker.as_bytes())
+                    })
+                })
+        };
+        assert!(contains_marker(dir.path()));
+        assert!(storage.encryption_migration_needed());
+
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for _ in 0..200 {
+            if state.storage.encryption_migration_complete() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(state.storage.encryption_migration_complete());
+        assert!(!contains_marker(dir.path()));
+        let stored = state
+            .storage
+            .get_entry(&entry.id, Some(&dek))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.text_content.as_deref(), Some(marker));
+    }
+
+    #[tokio::test]
+    async fn legacy_plaintext_blob_with_envelope_magic_is_served_instead_of_failing() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let blob_bytes = b"ENCB literal legacy blob bytes".to_vec();
+        let (image_entry, _) = storage
+            .create_entry(
+                ContentType::Image,
+                &ClipboardFlavors::default(),
+                Some(&copywraith_core::content::bytes_to_base64(&blob_bytes)),
+                None,
+                None,
+                "legacy-envelope-image",
+                None,
+            )
+            .unwrap();
+
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/entries/{}/blob", image_entry.id))
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), blob_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn list_marks_an_unreadable_entry_and_omits_the_field_otherwise() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let mut crypto = crate::crypto::CryptoState::load(dir.path()).unwrap();
+        let (config, dek) = crate::crypto::create_auth_material("fixture-password").unwrap();
+        crypto
+            .install_setup("fixture-password", config, dek)
+            .unwrap();
+        let flavors = ClipboardFlavors {
+            text_plain: Some("readable text".into()),
+            ..Default::default()
+        };
+        let (good, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                "good-hash",
+                Some(&dek),
+            )
+            .unwrap();
+        let (bad, _) = storage
+            .create_entry(
+                ContentType::Text,
+                &flavors,
+                None,
+                None,
+                None,
+                "bad-hash",
+                Some(&dek),
+            )
+            .unwrap();
+        let bad_ciphertext = format!(
+            "ENC:1:{}",
+            copywraith_core::content::bytes_to_base64(&[0u8; 64])
+        );
+        rusqlite::Connection::open(dir.path().join("copywraith.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entries SET text_content = ?1, text_plain = ?1 WHERE id = ?2",
+                rusqlite::params![bad_ciphertext, bad.id],
+            )
+            .unwrap();
+
+        let state = Arc::new(crate::AppState::new(storage, std::sync::Mutex::new(crypto)));
+        let app = super::router().with_state(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/entries")
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        let bad_json = entries.iter().find(|entry| entry["id"] == bad.id).unwrap();
+        assert_eq!(bad_json["unreadable"], true);
+        assert!(bad_json.get("text_content").is_none());
+        let good_json = entries.iter().find(|entry| entry["id"] == good.id).unwrap();
+        assert!(good_json.get("unreadable").is_none());
+
+        let response = app
+            .oneshot(
+                Request::get(format!("/entries/{}", bad.id))
+                    .header(header::AUTHORIZATION, "Bearer fixture-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["unreadable"], true);
+        assert!(json.get("text_content").is_none());
+    }
+
     #[test]
     fn list_projection_masks_sensitive_entries_unless_explicitly_requested() {
         let secret = "sk-example-sensitive-value".to_string();
@@ -928,5 +1996,358 @@ mod tests {
         let full = project_list_entry(entry, true);
         assert_eq!(full.text_content.as_deref(), Some(secret.as_str()));
         assert_eq!(full.flavors.text_plain.as_deref(), Some(secret.as_str()));
+    }
+
+    mod api_contract_tests {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use copywraith_core::content::{bytes_to_base64, hash_bytes, hash_text};
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+        use crate::crypto::CryptoState;
+        use crate::storage::Storage;
+        use crate::AppState;
+
+        fn app() -> (tempfile::TempDir, axum::Router) {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new(
+                Storage::new(dir.path()).unwrap(),
+                Mutex::new(CryptoState::load(dir.path()).unwrap()),
+            ));
+            (dir, super::super::router().with_state(state))
+        }
+
+        async fn send(
+            app: &axum::Router,
+            method: &str,
+            path: &str,
+            bearer: Option<&str>,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut builder = Request::builder().method(method).uri(path);
+            if let Some(password) = bearer {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {password}"));
+            }
+            let request = match body {
+                Some(body) => builder
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+                None => builder.body(Body::empty()).unwrap(),
+            };
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+
+        async fn setup(app: &axum::Router) -> &'static str {
+            let status = send(
+                app,
+                "POST",
+                "/auth/setup",
+                None,
+                Some(serde_json::json!({ "password": "correct horse" })),
+            )
+            .await
+            .0;
+            assert_eq!(status, StatusCode::OK);
+            "correct horse"
+        }
+
+        #[tokio::test]
+        async fn create_validates_hashes_blobs_and_image_payloads() {
+            let (_dir, app) = app();
+            let bearer = Some(setup(&app).await);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("different text")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": "not-a-sha256-hash"
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": "!!!not-base64!!!",
+                    "content_hash": hash_text("x")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "content_hash": hash_text("x")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let blob = b"invented image bytes";
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": bytes_to_base64(blob),
+                    "content_hash": hash_bytes(blob)
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+
+        #[tokio::test]
+        async fn create_accepts_a_known_missing_blob_and_rejects_unknown_ones() {
+            let (_dir, app) = app();
+            let bearer = Some(setup(&app).await);
+
+            let image = b"known image bytes";
+            let image_hash = hash_bytes(image);
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "blob_base64": bytes_to_base64(image),
+                    "content_hash": image_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            // The picture is gone on the device; a star change still arrives.
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "image",
+                    "starred": true,
+                    "content_hash": image_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["entry"]["starred"], true);
+            assert_eq!(body["created"], false);
+
+            let file = b"known file bytes";
+            let file_blob_hash = hash_bytes(file);
+            let file_flavors = ClipboardFlavors {
+                file_list: Some(vec!["report.pdf".to_string()]),
+                ..Default::default()
+            };
+            let file_hash = file_flavors.payload_hash(ContentType::File, Some(&file_blob_hash));
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "file",
+                    "flavors": {"file_list": ["report.pdf"]},
+                    "blob_base64": bytes_to_base64(file),
+                    "content_hash": file_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "file",
+                    "flavors": {"file_list": ["report.pdf"]},
+                    "starred": true,
+                    "content_hash": file_hash
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["entry"]["starred"], true);
+
+            let unknown_hash = hash_text("nothing on the server with this hash");
+            for content_type in ["image", "file"] {
+                let (status, _) = send(
+                    &app,
+                    "POST",
+                    "/entries",
+                    bearer,
+                    Some(serde_json::json!({
+                        "content_type": content_type,
+                        "content_hash": unknown_hash
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}");
+            }
+
+            // A text row with a known hash but different content is still bad.
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "hello",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/entries",
+                bearer,
+                Some(serde_json::json!({
+                    "content_type": "text",
+                    "text_content": "different text",
+                    "content_hash": hash_text("hello")
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        #[tokio::test]
+        async fn list_normalizes_cursors_trims_search_and_handles_large_offsets() {
+            let (_dir, app) = app();
+            let bearer_string = setup(&app).await;
+            let bearer = Some(bearer_string);
+
+            // Use the API and a short pause so the second is newer.
+            for (text, hash) in [
+                ("first entry", hash_text("first entry")),
+                ("second entry", hash_text("second entry")),
+            ] {
+                let (status, _) = send(
+                    &app,
+                    "POST",
+                    "/entries",
+                    bearer,
+                    Some(serde_json::json!({
+                        "content_type": "text",
+                        "text_content": text,
+                        "content_hash": hash
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            let (status, first_page) = send(&app, "GET", "/entries?limit=1", bearer, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let first = &first_page["entries"][0];
+            let first_id = first["id"].as_str().unwrap().to_string();
+            assert_eq!(first["text_content"], "second entry");
+            let cursor_ts = first["updated_at"].as_str().unwrap().replace(':', "%3A");
+
+            let path =
+                format!("/entries?limit=1&before_updated_at={cursor_ts}&before_id={first_id}");
+            let (status, second_page) = send(&app, "GET", &path, bearer, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let second_entries = second_page["entries"].as_array().unwrap();
+            assert_eq!(second_entries.len(), 1);
+            assert_ne!(second_entries[0]["id"].as_str().unwrap(), first_id);
+            assert_eq!(second_entries[0]["text_content"], "first entry");
+
+            let (status, _) = send(
+                &app,
+                "GET",
+                "/entries?before_updated_at=not-a-timestamp",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (status, trimmed) = send(
+                &app,
+                "GET",
+                "/entries?search=%20%20first%20%20",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(trimmed["total"], 1);
+            assert_eq!(trimmed["entries"][0]["text_content"], "first entry");
+
+            let (status, overflow) = send(
+                &app,
+                "GET",
+                "/entries?limit=200&offset=4294967295",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(overflow["entries"].as_array().unwrap().len(), 0);
+        }
     }
 }

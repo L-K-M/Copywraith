@@ -10,6 +10,7 @@
 		TextFileIcon,
 		TrashIcon
 	} from '@lkmc/system7-ui';
+	import { canDownloadEntry } from './download';
 	import { createEntryImage } from './entryImage.svelte';
 	import { htmlToPlainText, rtfToPlainText } from './text';
 	import type { EntryResponse } from './types';
@@ -24,12 +25,42 @@
 		entry: EntryResponse;
 		onstar: (id: string, starred: boolean) => void;
 		onview: (id: string) => void;
-		ondownload: (id: string) => void;
+		ondownload: (entry: EntryResponse) => void;
 		ondelete: (id: string) => void;
 	} = $props();
 
-	const image = createEntryImage(() =>
-		entry.content_type === 'image' ? (entry.blob_url ?? null) : null
+	let rowElement: HTMLTableRowElement | null = $state(null);
+	let imageVisible = $state(false);
+
+	$effect(() => {
+		if (!rowElement || imageVisible || entry.content_type !== 'image') return;
+		if (typeof IntersectionObserver === 'undefined') {
+			imageVisible = true;
+			return;
+		}
+		const observer = new IntersectionObserver(
+			(observed) => {
+				if (observed.some((item) => item.isIntersecting)) {
+					imageVisible = true;
+					observer.disconnect();
+				}
+			},
+			{ rootMargin: '200px' }
+		);
+		observer.observe(rowElement);
+		return () => observer.disconnect();
+	});
+
+	const image = createEntryImage(
+		() => (entry.content_type === 'image' ? (entry.blob_url ?? null) : null),
+		() => imageVisible
+	);
+
+	let downloadable = $derived(canDownloadEntry(entry));
+	let downloadLabel = $derived(
+		downloadable
+			? `Download ${entry.content_type} entry from ${formatDate(entry.updated_at)}`
+			: 'Sensitive text is masked and cannot be downloaded'
 	);
 
 	function formatDate(iso: string | null): string {
@@ -65,18 +96,23 @@
 		return '[Empty]';
 	}
 
+	let preview = $derived(getPreview(entry));
+	let entrySummary = $derived(preview.replace(/\s+/g, ' ').trim().slice(0, 48) || '[Empty]');
+
 	function handleStarClick(e: MouseEvent) {
 		e.stopPropagation();
 		onstar(entry.id, entry.starred);
 	}
 </script>
 
-<tr>
+<tr class="entry-row" bind:this={rowElement}>
 	<td class="col-star">
 		<button
-			class="star-btn"
-			class:starred={entry.starred}
+			type="button"
+			class={entry.starred ? 'star-btn starred' : 'star-btn'}
 			title={entry.starred ? 'Unstar' : 'Star'}
+			aria-label={`Star entry: ${entrySummary}`}
+			aria-pressed={entry.starred}
 			onclick={handleStarClick}
 		>
 			{entry.starred ? '\u2605' : '\u2606'}
@@ -98,50 +134,61 @@
 		</div>
 	</td>
 	<td class="col-content">
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div class="preview" onclick={() => onview(entry.id)}>
-			{#if entry.content_type === 'image' && image.objectUrl}
-				<img class="img-preview" src={image.objectUrl} alt="Clipboard preview" />
-			{:else if entry.content_type === 'image'}
-				<span>{image.failed ? '[Image unavailable]' : '[Image]'}</span>
-			{:else}
-				<span class:sensitive-content={entry.sensitive}>{getPreview(entry)}</span>
-			{/if}
-		</div>
+		{#if entry.unreadable}
+			<span class="unreadable-content">This entry can't be decrypted.</span>
+		{:else}
+			<button
+				type="button"
+				class="preview"
+				title="View entry"
+				aria-label={`View entry: ${entrySummary}`}
+				onclick={() => onview(entry.id)}
+			>
+				{#if entry.content_type === 'image' && image.objectUrl}
+					<img class="img-preview" src={image.objectUrl} alt="Clipboard preview" />
+				{:else if entry.content_type === 'image'}
+					<span>{image.failed ? '[Image unavailable]' : '[Image]'}</span>
+				{:else}
+					<span class={entry.sensitive ? 'sensitive-content' : undefined}>{preview}</span>
+				{/if}
+			</button>
+		{/if}
 	</td>
-	<td class="col-date">{formatDate(entry.created_at)}</td>
+	<td class="col-date" title={formatDate(entry.updated_at)}>{formatDate(entry.updated_at)}</td>
 	<td class="col-actions">
 		<div class="action-group">
-			<BalloonHelp message="View entry" delay={350} position="bottom">
-				<button
-					type="button"
-					class="action-btn"
-					onclick={() => onview(entry.id)}
-					title="View"
-					aria-label="View"
-				>
-					<EditIcon size={16} alt="" />
-				</button>
-			</BalloonHelp>
-			<BalloonHelp message="Download entry" delay={350} position="bottom">
-				<button
-					type="button"
-					class="action-btn"
-					onclick={() => ondownload(entry.id)}
-					title="Download"
-					aria-label="Download"
-				>
-					<DownloadIcon size={16} alt="" />
-				</button>
-			</BalloonHelp>
+			{#if !entry.unreadable}
+				<BalloonHelp message="View entry" delay={350} position="bottom">
+					<button
+						type="button"
+						class="action-btn"
+						onclick={() => onview(entry.id)}
+						title="View"
+						aria-label={`View entry: ${entrySummary}`}
+					>
+						<EditIcon size={16} alt="" />
+					</button>
+				</BalloonHelp>
+				<BalloonHelp message={downloadLabel} delay={350} position="bottom">
+					<button
+						type="button"
+						class="action-btn"
+						disabled={!downloadable}
+						onclick={() => ondownload(entry)}
+						title={downloadable ? 'Download' : 'Sensitive text is masked'}
+						aria-label={downloadLabel}
+					>
+						<DownloadIcon size={16} alt="" />
+					</button>
+				</BalloonHelp>
+			{/if}
 			<BalloonHelp message="Delete entry" delay={350} position="bottom">
 				<button
 					type="button"
 					class="action-btn"
 					onclick={() => ondelete(entry.id)}
 					title="Delete"
-					aria-label="Delete"
+					aria-label={`Delete entry: ${entrySummary}`}
 				>
 					<TrashIcon size={16} alt="" />
 				</button>
@@ -175,10 +222,18 @@
 		cursor: pointer;
 		padding: 2px 3px;
 		color: inherit;
+		line-height: 1;
+	}
+
+	.star-btn:focus-visible,
+	.preview:focus-visible,
+	.action-btn:focus-visible {
+		outline: 1px dotted currentColor;
+		outline-offset: 2px;
 	}
 
 	.star-btn.starred {
-		color: #f5a623;
+		color: #b7791f;
 	}
 
 	.col-type {
@@ -204,6 +259,8 @@
 	}
 
 	.preview {
+		display: block;
+		width: 100%;
 		max-width: 680px;
 		max-height: 3.2em;
 		overflow: hidden;
@@ -212,6 +269,11 @@
 		font-family: inherit;
 		font-size: inherit;
 		line-height: 1.4;
+		text-align: left;
+		color: inherit;
+		background: transparent;
+		border: 0;
+		padding: 0;
 		cursor: pointer;
 	}
 
@@ -222,9 +284,10 @@
 		image-rendering: auto;
 	}
 
-	.sensitive-content {
+	.sensitive-content,
+	.unreadable-content {
 		font-style: italic;
-		color: #888;
+		color: #555;
 	}
 
 	.col-date {
@@ -276,5 +339,14 @@
 
 	.action-btn:active {
 		background: rgba(0, 0, 0, 0.16);
+	}
+
+	.action-btn:disabled {
+		opacity: 0.3;
+		cursor: default;
+	}
+
+	.action-btn:disabled:hover {
+		background: transparent;
 	}
 </style>

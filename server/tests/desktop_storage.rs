@@ -21,6 +21,10 @@ fn legacy_desktop_database_preserves_ids_and_sync_state() {
     drop(conn);
     let legacy: ClipboardEntry = serde_json::from_str(include_str!("fixtures/entry.json")).unwrap();
     let db = LocalStorage::new(dir.path()).unwrap();
+    let settings = db.get_settings();
+    assert_eq!(settings.retention_max_age_days, 0);
+    assert_eq!(settings.retention_max_entries, 0);
+    assert_eq!(settings.retention_max_bytes, 0);
     let old = db.get_entry(&legacy.id).unwrap().unwrap();
     assert_eq!(old.flavors.text_plain.as_deref(), Some("legacy row"));
     assert!(!old.sensitive);
@@ -46,6 +50,36 @@ fn legacy_desktop_database_preserves_ids_and_sync_state() {
     assert_eq!(db.get_entry(&new.id).unwrap().unwrap().id, new.id);
     assert_eq!(db.get_unsynced_entries().unwrap().len(), 1);
     assert_eq!(db.get_unsynced_entries().unwrap()[0].id, new.id);
+}
+
+#[test]
+fn v0_4_1_desktop_database_gains_a_nullable_sensitive_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copywraith.db");
+    std::fs::write(&path, include_bytes!("fixtures/desktop-v0.4.1.db")).unwrap();
+    let id = "01M1RKPBQ7JNSQ9DWFTYZT8QZA";
+
+    let db = LocalStorage::new(dir.path()).unwrap();
+    let before = db.get_entry(id).unwrap().unwrap();
+    assert!(before.sensitive, "the v0.4.1 row starts out detected");
+
+    // The migration adds the answer column without answering for the user.
+    let answer: Option<i32> = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT sensitive_override FROM entries WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(answer, None);
+
+    assert!(db.set_sensitive_override(id, false).unwrap());
+    assert!(!db.get_entry(id).unwrap().unwrap().sensitive);
+    drop(db);
+
+    let reopened = LocalStorage::new(dir.path()).unwrap();
+    assert!(!reopened.get_entry(id).unwrap().unwrap().sensitive);
 }
 
 #[test]
@@ -227,7 +261,7 @@ fn local_insertion_preserves_image_and_shared_file_blobs() {
 }
 
 #[test]
-fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
+fn duplicate_local_insertion_preserves_metadata_and_requires_a_usable_blob() {
     let dir = tempfile::tempdir().unwrap();
     let db = LocalStorage::new(dir.path()).unwrap();
     let flavors = ClipboardFlavors {
@@ -262,11 +296,26 @@ fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
         .mark_synced_if_unchanged(&entry.id, before.updated_at)
         .unwrap());
 
-    // A duplicate must bypass blob I/O, even when its directory is unusable.
+    // Do not acknowledge a recopy if the blob is inaccessible and cannot be repaired.
     let blob_dir = dir.path().join("blobs");
     let saved_blobs = dir.path().join("saved-blobs");
     std::fs::rename(&blob_dir, &saved_blobs).unwrap();
     std::fs::write(&blob_dir, b"not a directory").unwrap();
+    assert!(db
+        .insert_entry(
+            ContentType::File,
+            &flavors,
+            Some(bytes),
+            &hash,
+            Some("Other app")
+        )
+        .is_err());
+    assert_eq!(
+        db.get_entry(&entry.id).unwrap().unwrap().updated_at,
+        before.updated_at
+    );
+    std::fs::remove_file(&blob_dir).unwrap();
+    std::fs::rename(&saved_blobs, &blob_dir).unwrap();
     let duplicate = db
         .insert_entry(
             ContentType::File,
@@ -289,9 +338,31 @@ fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
     assert_eq!(db.get_entries(10, 0, false, None).unwrap().len(), 1);
     assert!(db.get_unsynced_entries().unwrap().is_empty());
 
-    std::fs::remove_file(&blob_dir).unwrap();
-    std::fs::rename(&saved_blobs, &blob_dir).unwrap();
     assert_eq!(db.get_blob(&blob_hash).unwrap().unwrap(), bytes);
+}
+
+#[test]
+fn legacy_database_gains_graveyard_and_restores_starred_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copywraith.db");
+    std::fs::write(&path, include_bytes!("fixtures/legacy.db")).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE entries ADD COLUMN synced INTEGER DEFAULT 0;")
+        .unwrap();
+    drop(conn);
+
+    let legacy: ClipboardEntry = serde_json::from_str(include_str!("fixtures/entry.json")).unwrap();
+    let db = LocalStorage::new(dir.path()).unwrap();
+    db.set_starred(&legacy.id, true).unwrap();
+    assert!(db.delete_entry(&legacy.id).unwrap());
+    assert!(db.get_entry(&legacy.id).unwrap().is_none());
+    assert_eq!(db.get_deleted_entries(10).unwrap().len(), 1);
+    assert!(db.restore_entry(&legacy.id).unwrap());
+    let restored = db.get_entry(&legacy.id).unwrap().unwrap();
+    assert_eq!(restored.id, legacy.id);
+    assert_eq!(restored.flavors.text_plain.as_deref(), Some("legacy row"));
+    assert!(restored.starred);
+    assert!(db.get_deleted_entries(10).unwrap().is_empty());
 }
 
 #[test]
@@ -314,4 +385,57 @@ fn all_entry_generators_preserve_identifier_json_format() {
             serde_json::Value::String(entry.id)
         );
     }
+}
+
+#[test]
+fn local_only_captures_are_never_pushed_and_clear_when_recopied_normally() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = LocalStorage::new(dir.path()).unwrap();
+    let flavors = ClipboardFlavors {
+        text_plain: Some("invented local-only note".into()),
+        ..Default::default()
+    };
+    let hash = flavors.payload_hash(ContentType::Text, None);
+    let entry = db
+        .insert_entry_with_local_only(
+            ContentType::Text,
+            &flavors,
+            None,
+            &hash,
+            Some("Windows app"),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(db.get_unsynced_entries().unwrap().is_empty());
+
+    // Recopying the same content without the marker makes it syncable again.
+    assert!(db
+        .insert_entry_with_local_only(
+            ContentType::Text,
+            &flavors,
+            None,
+            &hash,
+            Some("Another app"),
+            false,
+        )
+        .unwrap()
+        .is_none());
+    let unsynced = db.get_unsynced_entries().unwrap();
+    assert_eq!(unsynced.len(), 1);
+    assert_eq!(unsynced[0].id, entry.id);
+
+    // And a later local-only copy hides it from the push queue again.
+    assert!(db
+        .insert_entry_with_local_only(
+            ContentType::Text,
+            &flavors,
+            None,
+            &hash,
+            Some("Windows app"),
+            true,
+        )
+        .unwrap()
+        .is_none());
+    assert!(db.get_unsynced_entries().unwrap().is_empty());
 }

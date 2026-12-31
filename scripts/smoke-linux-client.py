@@ -26,8 +26,32 @@ SESSION_SECONDS = 300
 SMOKE_REPETITIONS = 3
 DOCUMENT_PORTAL_DIRECTORY = "doc"
 APP_ID = "ch.lkmc.copywraith"
+# The autostart entry as versions before the background argument wrote it.
+LEGACY_AUTOSTART_ENTRY = """[Desktop Entry]
+Type=Application
+Name=Copywraith
+Comment=Local-first clipboard manager
+Exec={binary}
+Icon=copywraith
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true
+"""
 FIRST_TEXT = "Copywraith Ubuntu smoke first entry"
 SECOND_TEXT = "Copywraith Ubuntu smoke second entry"
+
+
+def autostart_entry_path():
+    return Path(os.environ["XDG_CONFIG_HOME"]) / "autostart" / "copywraith.desktop"
+
+
+def autostart_entry_starts_in_background():
+    try:
+        content = autostart_entry_path().read_text()
+    except FileNotFoundError:
+        return False
+    return any(line.startswith("Exec=") and line.endswith(" --background")
+               for line in content.splitlines())
 
 
 def run(*args, **kwargs):
@@ -139,6 +163,10 @@ def exercise(binary, client, log_path):
     wait_for("clipboard monitor starts",
              lambda: "Clipboard monitor started" in log_path.read_text(), client)
     assert not popup_visible(client), "Tray app should start hidden"
+    # Started without arguments while an old autostart entry exists: that is the
+    # login start, which must not open the popup, and it brings the entry up to date.
+    wait_for("an old autostart entry is brought up to date",
+             autostart_entry_starts_in_background, client)
 
     # Capture real clipboard changes; no seeded database or mock clipboard.
     for text in (FIRST_TEXT, SECOND_TEXT):
@@ -164,6 +192,13 @@ def exercise(binary, client, log_path):
     wait_for("forwarded starred command opens popup",
              lambda: popup_visible(client), client)
     wait_for("close starred popup", escape_hides_popup, client)
+
+    # The application menu, an AppImage and the Flatpak run Copywraith without
+    # arguments: that start opens the popup.
+    run(binary)
+    wait_for("a start without arguments opens the popup",
+             lambda: popup_visible(client), client)
+    wait_for("close the plainly started popup", escape_hides_popup, client)
 
     # Search and paste an older entry through the UI, not a backend test hook.
     run(binary, "--toggle")
@@ -199,6 +234,9 @@ def diagnose(*args):
 
 def session(binary):
     log_path = Path(os.environ["HOME"]) / "client.log"
+    entry = autostart_entry_path()
+    entry.parent.mkdir(parents=True)
+    entry.write_text(LEGACY_AUTOSTART_ENTRY.format(binary=binary))
     with log_path.open("w") as log:
         with process("openbox", log=log), process(binary, log=log) as client:
             try:
