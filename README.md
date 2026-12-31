@@ -5,7 +5,7 @@
 
 Copywraith is a local-first clipboard manager with an optional sync server for durable, searchable clipboard history across devices.
 
-**Latest release:** v<!-- version -->0.4.1<!-- /version --> · [Download](https://github.com/L-K-M/Copywraith/releases/latest)
+**Latest release:** v<!-- version -->0.5.0<!-- /version --> · [Download](https://github.com/L-K-M/Copywraith/releases/latest)
 
 It has three main pieces:
 
