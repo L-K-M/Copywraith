@@ -25,13 +25,13 @@
 		if (!confirmAction) return '';
 		if (confirmAction.kind === 'empty') {
 			const count = entries.length;
-			return `Delete all ${count} clip${count === 1 ? '' : 's'} in the graveyard permanently? This cannot be undone.`;
+			return `Permanently delete the ${count} clip${count === 1 ? '' : 's'} shown here? This cannot be undone.`;
 		}
 		return 'Delete this clip permanently? This cannot be undone.';
 	});
 	let confirmOkText = $derived.by(() => {
 		const action = confirmAction;
-		return action && action.kind === 'empty' ? 'Empty Graveyard' : 'Delete Now';
+		return action && action.kind === 'empty' ? 'Delete Shown' : 'Delete Now';
 	});
 
 	onMount(() => {
@@ -61,7 +61,7 @@
 				await loadGraveyard();
 				return;
 			}
-			entries = entries.filter((item) => item.entry.id !== id);
+			await loadGraveyard();
 			await loadEntries();
 			selectEntryIfLoaded(id);
 			notify('success', 'Clip restored');
@@ -93,7 +93,7 @@
 				await loadGraveyard();
 				return;
 			}
-			entries = entries.filter((item) => item.entry.id !== id);
+			await loadGraveyard();
 			notify('success', 'Clip deleted permanently');
 		} catch (e) {
 			console.error('Failed to delete entry permanently:', e);
@@ -106,12 +106,12 @@
 	async function deleteAll() {
 		emptying = true;
 		try {
-			const count = await TauriService.emptyGraveyard();
-			entries = [];
+			const count = await TauriService.emptyGraveyard(entries);
+			await loadGraveyard();
 			notify(
 				'success',
 				count === 0
-					? 'Graveyard emptied'
+					? 'These clips are no longer in the graveyard'
 					: `Deleted ${count} clip${count === 1 ? '' : 's'} permanently`
 			);
 		} catch (e) {
@@ -157,6 +157,7 @@
 		<p class="graveyard-note">
 			Deleted clips stay on this device for 24 hours. Restore one to put it back, or delete it
 			now to remove it for good.
+			{#if entries.length === 100}Only the 100 most recent clips are shown.{/if}
 		</p>
 
 		{#if loading}
@@ -204,7 +205,7 @@
 				onclick={() => (confirmAction = { kind: 'empty' })}
 				disabled={busy || entries.length === 0}
 			>
-				{emptying ? 'Emptying...' : 'Empty Graveyard'}
+				{emptying ? 'Deleting...' : 'Delete Shown'}
 			</Button>
 			<Button onclick={onclose} disabled={busy}>Close</Button>
 		</div>

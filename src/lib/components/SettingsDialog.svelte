@@ -34,6 +34,8 @@
 	let primaryUrlError = $state('');
 	let fallbackUrlError = $state('');
 	let apiKey = $state('');
+	let savedPrimary = '';
+	let savedFallback = '';
 	let hasSavedApiKey = $state(false);
 	let removeApiKey = $state(false);
 	let apiKeyError = $state('');
@@ -68,7 +70,7 @@
 	let retentionError = $state('');
 	let retentionBusy = $state(false);
 	let retentionSummaryEl = $state<HTMLDivElement | undefined>();
-	type PendingRetention = { kind: 'save' | 'cleanup'; limits: RetentionLimits; count: number };
+	type PendingRetention = { kind: 'save' | 'cleanup'; limits: RetentionLimits; previewId: string; count: number };
 	let pendingRetention = $state<PendingRetention | null>(null);
 	let pendingRetentionMessage = $derived.by(() => {
 		const pending = pendingRetention;
@@ -93,6 +95,8 @@
 		loadError = '';
 		try {
 			const settings = await TauriService.getSettings();
+			savedPrimary = normalizeServerUrl(settings.server_url_primary);
+			savedFallback = normalizeServerUrl(settings.server_url_fallback);
 			primaryServerUrl = settings.server_url_primary;
 			fallbackServerUrl = settings.server_url_fallback;
 			apiKey = '';
@@ -131,13 +135,16 @@
 		const limits = currentRetentionLimits();
 		const limitsDisabled =
 			limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0;
+		let previewId: string | undefined;
 		if (!limitsDisabled) {
 			isSaving = true;
 			try {
 				const preview = await TauriService.previewRetention(limits, serverConfiguredFromFields());
+				previewId = preview.preview_id;
 				if (preview.removed_entries > 0) {
 					pendingRetention = {
 						kind: 'save',
+						previewId,
 						limits,
 						count: preview.removed_entries
 					};
@@ -151,7 +158,7 @@
 				isSaving = false;
 			}
 		}
-		await performSave(limits, false);
+		await performSave(limits, previewId);
 	}
 
 	function validateSettingsFields(): boolean {
@@ -167,6 +174,11 @@
 					? 'Server passwords have at least 8 characters.'
 					: (bearerPasswordProblem(apiKey) ?? '')
 				: '';
+		if (hasSavedApiKey && !removeApiKey && !apiKey &&
+			(savedPrimary !== normalizeServerUrl(primaryServerUrl) ||
+			 savedFallback !== normalizeServerUrl(fallbackServerUrl))) {
+			apiKeyError = 'Enter the password for the new server or remove the saved password.';
+		}
 		if (primaryUrlError || fallbackUrlError || apiKeyError || hasShortcutProblem) {
 			notify('error', 'Please fix the highlighted fields before saving.');
 			return false;
@@ -200,25 +212,20 @@
 		return update;
 	}
 
-	async function performSave(limits: RetentionLimits, applyLimits: boolean) {
+	async function performSave(limits: RetentionLimits, previewId?: string) {
 		isSaving = true;
 		try {
-			const saved = await TauriService.updateSettings(buildSettings(limits));
-			if (applyLimits) {
-				try {
-					await TauriService.applyRetention(limits);
-				} catch (e) {
-					console.error('Failed to apply retention after saving:', e);
-					notify('error', `Settings saved, but cleanup failed: ${e}`);
-					await loadEntries();
-					onclose();
-					return;
-				}
-			}
+			const update = buildSettings(limits);
+			const saved = await TauriService.updateSettings(update, previewId);
+			savedPrimary = update.server_url_primary;
+			savedFallback = update.server_url_fallback;
+			if (update.api_key !== undefined) hasSavedApiKey = !!update.api_key;
+			apiKey = '';
+			removeApiKey = false;
 			// Saved. A new server address must take effect now, whatever the
 			// shortcuts below do: this dialog may stay open on their account,
 			// and after failures the next round is up to two minutes away.
-			void TauriService.syncNow().catch((e) => {
+			void TauriService.refreshSync().catch((e) => {
 				console.error('Failed to refresh sync status after saving settings:', e);
 			});
 			void loadEntries();
@@ -263,9 +270,9 @@
 		pendingRetention = null;
 		if (!pending) return;
 		if (pending.kind === 'save') {
-			await performSave(pending.limits, true);
+			await performSave(pending.limits, pending.previewId);
 		} else {
-			await performCleanup(pending.limits);
+			await performCleanup(pending.limits, pending.previewId);
 		}
 	}
 
@@ -332,8 +339,8 @@
 
 	function sentenceForKeptShortcut(refused: string, kept: string): string {
 		const taken = formatAccelerator(refused, $platform);
-		if (kept === '') return `${taken} is already in use by another app, so this shortcut is off.`;
-		return `${taken} is already in use by another app. ${formatAccelerator(kept, $platform)} is kept.`;
+		if (kept === '') return `${taken} is unavailable, so this shortcut is off.`;
+		return `${taken} is unavailable. ${formatAccelerator(kept, $platform)} is kept.`;
 	}
 
 	/** The sentence under one field: what is wrong with its keys now, or what the last save said. */
@@ -499,7 +506,7 @@
 			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${formatPicturesAndFiles(result.blobs)} verified).`;
 			// An import is never pushed, so say where the clips are now.
 			if (result.imported > 0 && (primaryServerUrl.trim() || fallbackServerUrl.trim())) {
-				backupMessage += ' They stay on this device; a clip you star is sent to the server.';
+				backupMessage += ' They stay on this device until you change a star. Clips marked local only stay here even then.';
 			}
 		} catch (e) {
 			console.error('Failed to import history:', e);
@@ -576,10 +583,7 @@
 		retentionError = '';
 		retentionApplied = '';
 		try {
-			retentionPreview = await TauriService.previewRetention(
-				currentRetentionLimits(),
-				serverConfiguredFromFields()
-			);
+			retentionPreview = await TauriService.previewRetention(currentRetentionLimits());
 			await tick();
 			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
 		} catch (e) {
@@ -596,22 +600,23 @@
 		if (retentionPreview.removed_entries > 0) {
 			pendingRetention = {
 				kind: 'cleanup',
+				previewId: retentionPreview.preview_id,
 				limits,
 				count: retentionPreview.removed_entries
 			};
 			return;
 		}
-		await performCleanup(limits);
+		await performCleanup(limits, retentionPreview.preview_id);
 	}
 
-	async function performCleanup(limits: RetentionLimits) {
+	async function performCleanup(limits: RetentionLimits, previewId: string) {
 		if (retentionBusy) return;
 		retentionBusy = true;
 		retentionError = '';
 		retentionApplied = '';
 		try {
-			const summary = await TauriService.applyRetention(limits);
-			retentionPreview = summary;
+			const summary = await TauriService.applyRetention(limits, previewId);
+			retentionPreview = await TauriService.previewRetention(limits);
 			retentionApplied =
 				summary.removed_entries === 0
 					? 'Nothing was removed.'
@@ -819,8 +824,9 @@
 		<div class="section-label">History Limits</div>
 		<div class="field-hint">
 			Copywraith removes old clips by itself when they pass a limit. 0 means no limit. Starred clips
-			always stay, and so do clips that haven't synced yet. Removed clips are gone from this device
-			for good; other devices keep theirs.
+			always stay. With a saved server, pending uploads stay too. Imported and restored clips
+			get 24 hours before cleanup. Cleanup removes clips permanently from this device.
+			Preview Cleanup and Clean Up Now use your saved server settings.
 		</div>
 		<div class="retention-grid">
 			<div class="s7-form-group">
@@ -883,7 +889,7 @@
 		{#if storageUsage}
 			<div class="storage-usage" role="status">
 				<div>
-					{formatCount(storageUsage.total_entries)} clip{storageUsage.total_entries === 1 ? '' : 's'} use
+					{formatCount(storageUsage.total_entries)} active clip{storageUsage.total_entries === 1 ? '' : 's'}. Storage including the graveyard uses
 					{formatBytes(storageUsage.db_bytes +
 						storageUsage.wal_bytes +
 						storageUsage.shm_bytes +
@@ -916,8 +922,8 @@
 			<div class="section-divider"></div>
 			<div class="section-label">Backup</div>
 			<div class="field-hint backup-hint">
-				The file is readable by anyone who can open it. Clips that look like passwords or
-				tokens are left out unless you tick the box.
+				Anyone with the file can read it. Clips marked sensitive on this device are left out
+				unless you include them. Local-only clips are included. Imports do not refill the server.
 			</div>
 			<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
 				Include sensitive clips

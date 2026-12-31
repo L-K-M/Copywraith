@@ -150,10 +150,20 @@ pub struct SettingsUpdate {
 
 impl SettingsUpdate {
     pub fn apply_to(self, existing: &Settings) -> Settings {
+        let unchanged = self.server_url_primary.trim_end_matches('/')
+            == existing.server_url_primary.trim_end_matches('/')
+            && self.server_url_fallback.trim_end_matches('/')
+                == existing.server_url_fallback.trim_end_matches('/');
         Settings {
             server_url_primary: self.server_url_primary,
             server_url_fallback: self.server_url_fallback,
-            api_key: self.api_key.unwrap_or_else(|| existing.api_key.clone()),
+            api_key: self.api_key.unwrap_or_else(|| {
+                if unchanged {
+                    existing.api_key.clone()
+                } else {
+                    String::new()
+                }
+            }),
             shortcut_toggle_popup: self.shortcut_toggle_popup,
             shortcut_starred_popup: self.shortcut_starred_popup,
             shortcut_paste_plaintext: self.shortcut_paste_plaintext,
@@ -236,6 +246,8 @@ impl Settings {
 /// a limit, so they are always kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionSummary {
+    /// Identifies exactly which revisions a cleanup preview would remove.
+    pub preview_id: String,
     pub removed_entries: u32,
     pub removed_bytes: u64,
     pub kept_unstarred_entries: u32,
@@ -469,6 +481,11 @@ mod settings_projection_tests {
             retention_max_entries: None,
             retention_max_bytes: None,
         };
+        let changed = SettingsUpdate {
+            server_url_fallback: "https://new.example".into(),
+            ..base.clone()
+        };
+        assert!(changed.apply_to(&existing).api_key.is_empty());
         let kept = base.clone().apply_to(&existing);
         assert_eq!(kept.api_key, existing.api_key);
 

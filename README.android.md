@@ -112,7 +112,7 @@ The unsigned APK is written under `src-tauri/gen/android/app/build/outputs/apk/`
 
 Shizuku lets Copywraith bind a `UserService` that runs as ADB shell or root/Sui instead of the normal app UID. That helper registers a privileged clipboard listener through Android's system clipboard Binder API.
 
-When clipboard text changes, the helper stages the text for local import when the app is alive and also tries to upload it directly to the configured Copywraith server using the same server password from Settings.
+While the app is running, the helper sends clipboard text to Copywraith for local import. The app handles uploads, retries and server credentials. If Android stops the app, the helper cannot save or upload new clips until the app reconnects.
 
 To use it:
 
@@ -128,7 +128,7 @@ Notes:
 - OEM Android builds can differ; shell/root clipboard access is best-effort.
 - The helper only handles text clipboard payloads. Use the share sheet for images and files.
 - Disabling the setting stops and removes the Shizuku user service.
-- Keep the server on a trusted LAN or VPN because the helper sends the configured password as `Authorization: Bearer <password>` for direct uploads.
+- Keep the server on a trusted LAN or VPN or use HTTPS to protect credentials in transit.
 
 ## Android App Icon
 

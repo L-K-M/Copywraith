@@ -99,6 +99,7 @@
 	let unlistenPasteFailed: UnlistenFn;
 	let unlistenShizukuClipboardStaged: { unregister: () => Promise<void> } | undefined;
 	let mobileRefreshInFlight = false;
+	let pendingShizukuRefresh = false;
 	let lastMobileRefreshFinishedAt: number | null = null;
 	let shareProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
 	let mobileSyncProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -322,7 +323,11 @@
 			lastFinishedAt: lastMobileRefreshFinishedAt,
 			now: Date.now()
 		});
-		if (refreshPlan === 'skip') return;
+		if (refreshPlan === 'skip') {
+			// The staged batch may have arrived after this pass checked for shares.
+			if (source === 'shizuku') pendingShizukuRefresh = true;
+			return;
+		}
 		mobileRefreshInFlight = true;
 		const syncWithServer = refreshPlan === 'full';
 		let hadWarning = false;
@@ -434,11 +439,7 @@
 		if (syncWithServer) {
 			try {
 				updateMobileSyncProgress('Syncing with server...', 65, 'Uploading local entries and pulling server changes.');
-				const result = await withTimeout(
-					TauriService.syncNow(),
-					45000,
-					'Sync did not finish within 45 seconds. Check the server URL and network.'
-				);
+				const result = await TauriService.refreshSync();
 				syncEndpointState = result.endpoint_status.state;
 				setSyncEndpointStatus(result.endpoint_status);
 				// The backend reports failures as a status, not an exception.
@@ -493,6 +494,10 @@
 			}
 		} finally {
 			mobileRefreshInFlight = false;
+			if (pendingShizukuRefresh && !destroyed) {
+				pendingShizukuRefresh = false;
+				queueMicrotask(() => void refreshMobileEntries('Importing staged clips.', 'shizuku'));
+			}
 			lastMobileRefreshFinishedAt = nextMobileRefreshFinishedAt(
 				lastMobileRefreshFinishedAt,
 				refreshPlan,

@@ -874,6 +874,7 @@ impl LocalStorage {
         // version does not know about `deleted_at` and will show these rows
         // again until it is updated.
         ensure_entries_column(&conn, "deleted_at", "TEXT")?;
+        ensure_entries_column(&conn, "restored_at", "INTEGER")?;
 
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_entries_deleted_at
@@ -951,6 +952,7 @@ impl LocalStorage {
             .optional()?;
 
         if let Some((id, existing_local_only)) = existing {
+            self.write_blob(blob_data)?;
             let now = Utc::now();
             // Recopying a deleted clip revives it at the top instead of being
             // blocked by the content-hash uniqueness constraint.
@@ -1060,15 +1062,22 @@ impl LocalStorage {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
 
-        let existing_id: Option<String> = tx
+        let existing: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT id FROM entries WHERE content_hash = ?1 OR id = ?2 LIMIT 1",
+                "SELECT content_hash, blob_hash FROM entries WHERE content_hash = ?1 OR id = ?2 ORDER BY content_hash = ?1 DESC LIMIT 1",
                 params![content_hash, remote.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        if existing_id.is_some() {
+        if let Some((known_hash, known_blob)) = existing {
+            if let Some(bytes) = blob_data {
+                if known_hash == content_hash
+                    && known_blob == Some(copywraith_core::content::hash_bytes(bytes))
+                {
+                    self.write_blob(Some(bytes))?;
+                }
+            }
             // Already present locally, either by payload or because this exact
             // server row was pulled before. The caller applies remote starred
             // state separately so unpushed local changes are not clobbered.
@@ -1314,6 +1323,21 @@ impl LocalStorage {
         Ok(new_value == 1)
     }
 
+    pub fn can_push(&self, entry: &ClipboardEntry) -> anyhow::Result<bool> {
+        let db = self.db.lock().unwrap();
+        let revision: Option<String> = db
+            .query_row(
+                "SELECT updated_at FROM entries WHERE id = ?1 AND synced = 0 AND local_only = 0
+             AND push_error IS NULL AND deleted_at IS NULL",
+                [&entry.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(revision.is_some_and(|value| {
+            chrono::DateTime::parse_from_rfc3339(&value).is_ok_and(|v| v == entry.updated_at)
+        }))
+    }
+
     /// The star to send along with an entry: `None` unless it was set or removed
     /// here since the last push. The server keeps its own star then, which
     /// another device may have set.
@@ -1375,13 +1399,13 @@ impl LocalStorage {
         let mut db = self.db.lock().unwrap();
         let row: Option<(i32, i32, Option<String>, String)> = db
             .query_row(
-                "SELECT starred, synced, deleted_at, id FROM entries WHERE content_hash = ?1",
+                "SELECT starred, star_changed, deleted_at, id FROM entries WHERE content_hash = ?1",
                 params![content_hash],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
-        let Some((current_starred, synced, deleted_at, id)) = row else {
+        let Some((current_starred, star_changed, deleted_at, id)) = row else {
             return Ok(RemoteReconcile::NotFound);
         };
 
@@ -1400,7 +1424,7 @@ impl LocalStorage {
             let tx = db.transaction()?;
             tx.execute(
                 "UPDATE entries
-                 SET deleted_at = NULL, updated_at = ?1, starred = ?2, synced = 1
+                 SET deleted_at = NULL, updated_at = ?1, starred = ?2, synced = 1, star_changed = 0, push_error = NULL
                  WHERE id = ?3 AND deleted_at IS NOT NULL",
                 params![remote_updated_at.to_rfc3339(), remote_starred as i32, id],
             )?;
@@ -1408,16 +1432,16 @@ impl LocalStorage {
             return Ok(RemoteReconcile::Revived);
         }
 
-        // Active row: keep local pending changes if they have not been pushed
-        // yet, otherwise apply the server's star.
+        // A fresh copy has no star intent. Its pull can beat the push reply,
+        // so reconcile before advancing the cursor without changing its revision.
         let target = if remote_starred { 1 } else { 0 };
-        if synced == 0 || current_starred == target {
+        if star_changed != 0 || current_starred == target {
             return Ok(RemoteReconcile::Existing);
         }
         let now = Utc::now();
         db.execute(
-            "UPDATE entries SET starred = ?1, updated_at = ?2
-             WHERE content_hash = ?3 AND synced = 1 AND deleted_at IS NULL",
+            "UPDATE entries SET starred = ?1, updated_at = CASE WHEN synced = 1 THEN ?2 ELSE updated_at END
+             WHERE content_hash = ?3 AND star_changed = 0 AND deleted_at IS NULL",
             params![target, now.to_rfc3339(), content_hash],
         )?;
         Ok(RemoteReconcile::Existing)
@@ -1479,7 +1503,7 @@ impl LocalStorage {
             "0".to_string()
         };
         let sql = format!(
-            "SELECT id, updated_at, blob_hash, synced, {}
+            "SELECT id, updated_at, blob_hash, synced, {}, restored_at
              FROM entries WHERE starred = 0{}
              ORDER BY updated_at DESC, id DESC",
             bytes_expr, active_filter
@@ -1492,9 +1516,12 @@ impl LocalStorage {
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, i32>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
             ))
         })?;
 
+        let mut revisions = Sha256::new();
+        revisions.update(serde_json::to_vec(&(limits, server_configured))?);
         let mut removed = Vec::new();
         let mut removed_bytes = 0u64;
         let mut kept_entries = 0u32;
@@ -1506,7 +1533,13 @@ impl LocalStorage {
         let mut newest_pending = true;
 
         for row in rows {
-            let (id, updated_text, blob_hash, synced, raw_bytes) = row?;
+            let (id, updated_text, blob_hash, synced, raw_bytes, restored_at) = row?;
+            // Preserve original dates and give restored history a day before any sweep.
+            if restored_at.is_some_and(|at| at > (now - chrono::Duration::days(1)).timestamp()) {
+                kept_entries += 1;
+                kept_bytes = kept_bytes.saturating_add(raw_bytes.max(0) as u64);
+                continue;
+            }
             if server_configured && synced == 0 {
                 // A clip that has not reached the server may exist only here.
                 kept_unsynced += 1;
@@ -1529,6 +1562,7 @@ impl LocalStorage {
 
             if too_old || (!is_newest && (exceeds_count || exceeds_bytes)) {
                 removed_bytes = removed_bytes.saturating_add(bytes);
+                revisions.update(serde_json::to_vec(&(&id, &updated_text))?);
                 removed.push(RetentionCandidate { id, blob_hash });
                 continue;
             }
@@ -1540,6 +1574,7 @@ impl LocalStorage {
             }
         }
 
+        summary.preview_id = hex_digest(&revisions.finalize());
         summary.removed_entries = removed.len() as u32;
         summary.removed_bytes = removed_bytes;
         summary.kept_unstarred_entries = kept_entries;
@@ -1575,7 +1610,16 @@ impl LocalStorage {
         now: chrono::DateTime<Utc>,
         limits: &RetentionLimits,
     ) -> anyhow::Result<RetentionSummary> {
-        self.apply_retention_inner(now, limits, true)
+        self.apply_retention_inner(now, limits, true, None, None)
+    }
+
+    pub fn apply_preview(
+        &self,
+        limits: &RetentionLimits,
+        preview_id: &str,
+        settings: Option<&Settings>,
+    ) -> anyhow::Result<RetentionSummary> {
+        self.apply_retention_inner(Utc::now(), limits, true, Some(preview_id), settings)
     }
 
     fn apply_retention_inner(
@@ -1583,20 +1627,21 @@ impl LocalStorage {
         now: chrono::DateTime<Utc>,
         limits: &RetentionLimits,
         compute_bytes: bool,
+        preview_id: Option<&str>,
+        settings: Option<&Settings>,
     ) -> anyhow::Result<RetentionSummary> {
         let mut db = self.db.lock().unwrap();
-        let (removed, summary) = self.plan_retention(&db, now, limits, compute_bytes, None)?;
-        if removed.is_empty() {
-            return Ok(summary);
-        }
-
-        // Keep graveyard rows out of a limit's delete on merged databases.
-        let delete_sql = if has_entries_column(&db, "deleted_at") {
-            "DELETE FROM entries WHERE id = ?1 AND starred = 0 AND deleted_at IS NULL"
-        } else {
-            "DELETE FROM entries WHERE id = ?1 AND starred = 0"
-        };
         let tx = db.transaction()?;
+        // Save and cleanup must succeed together. A changed candidate set rolls
+        // back both, so a later automatic pass cannot apply unconfirmed limits.
+        if let Some(settings) = settings {
+            Self::write_settings(&tx, settings)?;
+        }
+        let (removed, summary) = self.plan_retention(&tx, now, limits, compute_bytes, None)?;
+        if preview_id.is_some_and(|expected| expected != summary.preview_id) {
+            anyhow::bail!("History or settings changed. Preview cleanup again.");
+        }
+        let delete_sql = "DELETE FROM entries WHERE id = ?1 AND starred = 0 AND deleted_at IS NULL";
         for item in &removed {
             tx.execute(delete_sql, params![item.id])?;
         }
@@ -1621,7 +1666,7 @@ impl LocalStorage {
             return Ok(None);
         }
         // Automatic sweeps without a size limit do not need payload sizes.
-        self.apply_retention_inner(now, &limits, limits.max_bytes > 0)
+        self.apply_retention_inner(now, &limits, limits.max_bytes > 0, None, None)
             .map(Some)
     }
 
@@ -1646,7 +1691,7 @@ impl LocalStorage {
             "UPDATE entries SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![now.to_rfc3339(), id],
         )?;
-        if let Err(error) = self.purge_deleted_locked(&mut db, Some(graveyard_cutoff(now))) {
+        if let Err(error) = self.purge_deleted_locked(&mut db, graveyard_cutoff(now)) {
             log::warn!("Failed to purge expired graveyard entries: {}", error);
         }
         Ok(rows > 0)
@@ -1660,13 +1705,13 @@ impl LocalStorage {
     pub fn restore_entry_at(&self, id: &str, now: chrono::DateTime<Utc>) -> anyhow::Result<bool> {
         let mut db = self.db.lock().unwrap();
         let cutoff = graveyard_cutoff(now);
-        if let Err(error) = self.purge_deleted_locked(&mut db, Some(cutoff)) {
+        if let Err(error) = self.purge_deleted_locked(&mut db, cutoff) {
             log::warn!("Failed to purge expired graveyard entries: {}", error);
         }
         let rows = db.execute(
-            "UPDATE entries SET deleted_at = NULL
+            "UPDATE entries SET deleted_at = NULL, restored_at = ?3
              WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at >= ?2",
-            params![id, cutoff.to_rfc3339()],
+            params![id, cutoff.to_rfc3339(), now.timestamp()],
         )?;
         Ok(rows > 0)
     }
@@ -1683,7 +1728,7 @@ impl LocalStorage {
     ) -> anyhow::Result<Vec<DeletedEntry>> {
         let mut db = self.db.lock().unwrap();
         let cutoff = graveyard_cutoff(now);
-        if let Err(error) = self.purge_deleted_locked(&mut db, Some(cutoff)) {
+        if let Err(error) = self.purge_deleted_locked(&mut db, cutoff) {
             log::warn!("Failed to purge expired graveyard entries: {}", error);
         }
         let mut stmt = db.prepare(&format!(
@@ -1706,12 +1751,12 @@ impl LocalStorage {
     /// files that no remaining row references.
     pub fn purge_graveyard_before(&self, cutoff: chrono::DateTime<Utc>) -> anyhow::Result<usize> {
         let mut db = self.db.lock().unwrap();
-        self.purge_deleted_locked(&mut db, Some(cutoff))
+        self.purge_deleted_locked(&mut db, cutoff)
     }
 
     pub fn purge_expired_graveyard_at(&self, now: chrono::DateTime<Utc>) -> anyhow::Result<usize> {
         let mut db = self.db.lock().unwrap();
-        self.purge_deleted_locked(&mut db, Some(graveyard_cutoff(now)))
+        self.purge_deleted_locked(&mut db, graveyard_cutoff(now))
     }
 
     /// Delete one graveyard row for good and remove its blob if unreferenced.
@@ -1737,54 +1782,50 @@ impl LocalStorage {
         Ok(rows > 0)
     }
 
-    /// Permanently remove every row currently in the graveyard.
-    pub fn empty_graveyard(&self) -> anyhow::Result<usize> {
+    /// Limit permanent deletion to the confirmed versions on the visible page.
+    pub fn empty_graveyard(&self, confirmed: &[(String, String)]) -> anyhow::Result<usize> {
         let mut db = self.db.lock().unwrap();
-        self.purge_deleted_locked(&mut db, None)
+        let tx = db.transaction()?;
+        let mut hashes = Vec::new();
+        let mut removed = 0;
+        for (id, deleted_at) in confirmed {
+            let deleted: Option<Option<String>> = tx
+                .query_row(
+                    "DELETE FROM entries WHERE id = ?1 AND deleted_at = ?2 RETURNING blob_hash",
+                    params![id, deleted_at],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(hash) = deleted {
+                removed += 1;
+                hashes.extend(hash);
+            }
+        }
+        tx.commit()?;
+        for hash in hashes {
+            self.remove_blob_if_unreferenced(&db, &hash);
+        }
+        Ok(removed)
     }
 
     fn purge_deleted_locked(
         &self,
         db: &mut Connection,
-        cutoff: Option<chrono::DateTime<Utc>>,
+        cutoff: chrono::DateTime<Utc>,
     ) -> anyhow::Result<usize> {
         let tx = db.transaction()?;
-        let mut removed_hashes: Vec<String> = Vec::new();
-        let removed = if let Some(cutoff) = cutoff {
-            let cutoff_text = cutoff.to_rfc3339();
-            {
-                let mut stmt = tx.prepare(
-                    "SELECT blob_hash FROM entries
-                     WHERE deleted_at IS NOT NULL AND deleted_at < ?1 AND blob_hash IS NOT NULL",
-                )?;
-                let hashes = stmt.query_map(params![cutoff_text], |row| row.get::<_, String>(0))?;
-                for hash in hashes {
-                    removed_hashes.push(hash?);
-                }
-            }
-            tx.execute(
-                "DELETE FROM entries WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
-                params![cutoff_text],
-            )?
-        } else {
-            {
-                let mut stmt = tx.prepare(
-                    "SELECT blob_hash FROM entries
-                     WHERE deleted_at IS NOT NULL AND blob_hash IS NOT NULL",
-                )?;
-                let hashes = stmt.query_map([], |row| row.get::<_, String>(0))?;
-                for hash in hashes {
-                    removed_hashes.push(hash?);
-                }
-            }
-            tx.execute("DELETE FROM entries WHERE deleted_at IS NOT NULL", [])?
+        let deleted = {
+            let mut stmt =
+                tx.prepare("DELETE FROM entries WHERE deleted_at < ?1 RETURNING blob_hash")?;
+            let rows =
+                stmt.query_map([cutoff.to_rfc3339()], |row| row.get::<_, Option<String>>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
         };
         tx.commit()?;
-
-        for hash in removed_hashes {
+        let removed = deleted.len();
+        for hash in deleted.into_iter().flatten() {
             self.remove_blob_if_unreferenced(db, &hash);
         }
-
         Ok(removed)
     }
 
@@ -2256,9 +2297,9 @@ impl LocalStorage {
                 // so a backup brings it back.
                 let revived = has_deleted_at
                     && tx.execute(
-                        "UPDATE entries SET deleted_at = NULL
-                         WHERE id = ?1 AND deleted_at IS NOT NULL",
-                        params![id],
+                        "UPDATE entries SET deleted_at = NULL, restored_at = unixepoch()
+                         WHERE id = ?1 AND deleted_at IS NOT NULL AND content_hash = ?2",
+                        params![id, content_hash],
                     )? > 0;
                 if revived {
                     *imported += 1;
@@ -2336,6 +2377,10 @@ impl LocalStorage {
                     ],
                 )?;
             }
+            tx.execute(
+                "UPDATE entries SET restored_at = unixepoch() WHERE id = ?1",
+                [&record.id],
+            )?;
             *imported += 1;
         }
         tx.commit()?;
@@ -2601,7 +2646,7 @@ impl LocalStorage {
             "SELECT
                 COALESCE(SUM(CASE WHEN push_error = 'HTTP 413' THEN 1 ELSE 0 END), 0),
                 COUNT(*)
-             FROM entries WHERE push_error IS NOT NULL",
+             FROM entries WHERE push_error IS NOT NULL AND deleted_at IS NULL AND local_only = 0",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -2702,65 +2747,63 @@ impl LocalStorage {
     }
 
     pub fn save_settings(&self, settings: &Settings) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> anyhow::Result<()> {
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('server_url_primary', ?1)",
-                params![settings.server_url_primary],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('server_url_fallback', ?1)",
-                params![settings.server_url_fallback],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('server_url', ?1)",
-                params![settings.server_url_primary],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', ?1)",
-                params![settings.api_key],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('shortcut_toggle_popup', ?1)",
-                params![settings.shortcut_toggle_popup],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('shortcut_starred_popup', ?1)",
-                params![settings.shortcut_starred_popup],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('shortcut_paste_plaintext', ?1)",
-                params![settings.shortcut_paste_plaintext],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('shizuku_clipboard_enabled', ?1)",
-                params![if settings.shizuku_clipboard_enabled { "1" } else { "0" }],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention_max_age_days', ?1)",
-                params![settings.retention_max_age_days.to_string()],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention_max_entries', ?1)",
-                params![settings.retention_max_entries.to_string()],
-            )?;
-            db.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention_max_bytes', ?1)",
-                params![settings.retention_max_bytes.to_string()],
-            )?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                db.execute_batch("COMMIT")?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = db.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        Self::write_settings(&tx, settings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_settings(db: &Connection, settings: &Settings) -> anyhow::Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('server_url_primary', ?1)",
+            params![settings.server_url_primary],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('server_url_fallback', ?1)",
+            params![settings.server_url_fallback],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('server_url', ?1)",
+            params![settings.server_url_primary],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('api_key', ?1)",
+            params![settings.api_key],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('shortcut_toggle_popup', ?1)",
+            params![settings.shortcut_toggle_popup],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('shortcut_starred_popup', ?1)",
+            params![settings.shortcut_starred_popup],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('shortcut_paste_plaintext', ?1)",
+            params![settings.shortcut_paste_plaintext],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('shizuku_clipboard_enabled', ?1)",
+            params![if settings.shizuku_clipboard_enabled {
+                "1"
+            } else {
+                "0"
+            }],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention_max_age_days', ?1)",
+            params![settings.retention_max_age_days.to_string()],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention_max_entries', ?1)",
+            params![settings.retention_max_entries.to_string()],
+        )?;
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention_max_bytes', ?1)",
+            params![settings.retention_max_bytes.to_string()],
+        )?;
+        Ok(())
     }
 
     /// Returns the persisted pull watermark as `(updated_at, id)`.
@@ -5172,7 +5215,12 @@ mod tests {
         assert!(dir.path().join("blobs").join(&hash_b).exists());
         assert_eq!(storage.get_deleted_entries_at(10, now).unwrap().len(), 1);
 
-        assert_eq!(storage.empty_graveyard().unwrap(), 1);
+        assert_eq!(
+            storage
+                .empty_graveyard(&[(entry_b.id.clone(), deleted_at.to_rfc3339())])
+                .unwrap(),
+            1
+        );
         assert!(storage.get_deleted_entries_at(10, now).unwrap().is_empty());
         assert!(!dir.path().join("blobs").join(&hash_b).exists());
         assert!(storage.get_entry(&active.id).unwrap().is_some());
@@ -5236,6 +5284,158 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(storage.get_unsynced_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn graveyard_confirmation_excludes_unseen_and_redeleted_clips() {
+        let (_dir, storage) = temp_storage();
+        for i in 0..101 {
+            let e = insert_text(&storage, &format!("deleted {i}"));
+            storage.delete_entry(&e.id).unwrap();
+        }
+        let confirmed: Vec<_> = storage
+            .get_deleted_entries(100)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.entry.id, d.deleted_at.to_rfc3339()))
+            .collect();
+        let id = &confirmed[0].0;
+        storage.restore_entry(id).unwrap();
+        storage.delete_entry(id).unwrap();
+        assert_eq!(storage.empty_graveyard(&confirmed).unwrap(), 99);
+        assert_eq!(storage.get_deleted_entries(100).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn changed_cleanup_scope_rolls_back_both_settings_and_deletes() {
+        let (_dir, storage) = temp_storage();
+        let first = insert_text(&storage, "first");
+        let second = insert_text(&storage, "second");
+        let settings = Settings {
+            retention_max_entries: 1,
+            ..Default::default()
+        };
+        let limits = settings.retention_limits();
+        let unsaved = storage
+            .preview_retention_with_server_state_at(Utc::now(), &limits, Some(true))
+            .unwrap();
+        assert_eq!(unsaved.removed_entries, 0);
+        assert!(storage
+            .apply_preview(&limits, &unsaved.preview_id, None)
+            .is_err());
+        let preview = storage.preview_retention_at(Utc::now(), &limits).unwrap();
+        assert_eq!(preview.removed_entries, 1);
+        storage.toggle_star(&first.id).unwrap();
+        insert_text(&storage, "third");
+        assert!(storage
+            .apply_preview(&limits, &preview.preview_id, Some(&settings))
+            .is_err());
+        assert_eq!(storage.get_settings().retention_max_entries, 0);
+        assert!(storage.get_entry(&second.id).unwrap().is_some());
+        let new = storage.preview_retention_at(Utc::now(), &limits).unwrap();
+        assert_eq!(
+            storage
+                .apply_preview(&limits, &new.preview_id, Some(&settings))
+                .unwrap()
+                .removed_entries,
+            1
+        );
+        assert_eq!(storage.get_settings().retention_max_entries, 1);
+    }
+
+    #[test]
+    fn queued_copy_cannot_bypass_a_later_local_only_marker() {
+        let (_dir, storage) = temp_storage();
+        let e = insert_text(&storage, "private later");
+        assert!(storage.can_push(&e).unwrap());
+        let hash = e.resolved_flavors().payload_hash(ContentType::Text, None);
+        storage
+            .insert_entry_with_local_only(ContentType::Text, &e.flavors, None, &hash, None, true)
+            .unwrap();
+        assert!(!storage.can_push(&e).unwrap());
+    }
+
+    #[test]
+    fn duplicate_capture_repairs_missing_or_damaged_blob() {
+        let (dir, storage) = temp_storage();
+        let bytes = b"picture";
+        let hash = copywraith_core::content::hash_bytes(bytes);
+        let capture = || {
+            storage
+                .insert_entry(
+                    ContentType::Image,
+                    &ClipboardFlavors::default(),
+                    Some(bytes),
+                    &hash,
+                    None,
+                )
+                .unwrap()
+        };
+        assert!(capture().is_some());
+        let path = dir.path().join("blobs").join(&hash);
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"broken!").unwrap();
+            }
+            assert!(capture().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn pull_before_push_ack_keeps_the_remote_star_for_a_fresh_copy() {
+        let (_dir, storage) = temp_storage();
+        let entry = insert_text(&storage, "fresh copy");
+        let hash = entry
+            .resolved_flavors()
+            .payload_hash(ContentType::Text, None);
+        storage
+            .reconcile_remote_entry_by_content_hash(&hash, Utc::now(), true)
+            .unwrap();
+        assert!(storage.get_entry(&entry.id).unwrap().unwrap().starred);
+        assert!(storage
+            .mark_synced_if_unchanged(&entry.id, entry.updated_at)
+            .unwrap());
+        assert!(storage.get_entry(&entry.id).unwrap().unwrap().starred);
+    }
+
+    #[test]
+    fn restored_clips_have_time_before_automatic_retention() {
+        let (_dir, storage) = temp_storage();
+        let entry = insert_text(&storage, "restore");
+        let now = Utc::now();
+        storage
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET updated_at = ?1",
+                [(now - chrono::Duration::days(5)).to_rfc3339()],
+            )
+            .unwrap();
+        storage.delete_entry_at(&entry.id, now).unwrap();
+        storage.restore_entry_at(&entry.id, now).unwrap();
+        let limits = RetentionLimits {
+            max_age_days: 1,
+            max_entries: 0,
+            max_bytes: 0,
+        };
+        assert_eq!(
+            storage
+                .preview_retention_at(now, &limits)
+                .unwrap()
+                .removed_entries,
+            0
+        );
+        assert_eq!(
+            storage
+                .preview_retention_at(now + chrono::Duration::days(2), &limits)
+                .unwrap()
+                .removed_entries,
+            1
+        );
     }
 
     #[test]

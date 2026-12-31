@@ -58,6 +58,7 @@ export interface RetentionLimits {
 }
 
 export interface RetentionSummary {
+	preview_id: string;
 	removed_entries: number;
 	removed_bytes: number;
 	kept_unstarred_entries: number;

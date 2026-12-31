@@ -355,7 +355,13 @@ export async function setEntrySensitive(id: string, sensitive: boolean): Promise
 	try {
 		const updated = await TauriService.setEntrySensitive(id, sensitive);
 		entries.update((list) =>
-			list.map((entry) => (entry.id === id ? updated : entry))
+			list.map((entry) => {
+				if (entry.id !== id) return entry;
+				// The sensitive-update projection does not carry the search
+				// result's approximate-search flag; carry the row's own value
+				// over so the "approximate match" indicator survives.
+				return { ...updated, approximate_search: entry.approximate_search };
+			})
 		);
 		return true;
 	} catch (e) {

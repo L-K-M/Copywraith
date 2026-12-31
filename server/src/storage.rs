@@ -641,6 +641,18 @@ impl Storage {
             .optional()?;
 
         if let Some(mut entry) = existing {
+            // A failed duplicate must leave both the star and the cursor untouched.
+            if let Some(dek) = dek {
+                decrypt_entry_text_fields(&mut entry, dek)?;
+            }
+            if let (Some(encoded), Some(hash)) = (blob_base64, &entry.blob_hash) {
+                let bytes = base64_to_bytes(encoded)?;
+                anyhow::ensure!(
+                    hash_bytes(&bytes) == *hash,
+                    "Duplicate blob does not match the stored entry"
+                );
+                self.store_blob(&bytes, hash, dek)?;
+            }
             // Update timestamp to bring to top
             let now = Utc::now();
             let next_starred = starred.unwrap_or(entry.starred);
@@ -650,10 +662,6 @@ impl Storage {
                 "UPDATE entries SET updated_at = ?1, starred = ?2 WHERE id = ?3",
                 params![now.to_rfc3339(), next_starred as i32, entry.id],
             )?;
-            // Decrypt text flavors for the response
-            if let Some(dek) = dek {
-                decrypt_entry_text_fields(&mut entry, dek)?;
-            }
             return Ok((entry, false));
         }
 
@@ -1601,6 +1609,52 @@ mod crash_safety_tests {
             .unwrap()
             .0
             .id
+    }
+
+    #[test]
+    fn duplicate_upload_repairs_missing_or_damaged_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let bytes = b"replacement";
+        let hash = hash_bytes(bytes);
+        let dek = test_dek();
+        let id = blob_entry(&storage, bytes, &hash, Some(&dek));
+        let path = dir.path().join("blobs").join(&hash);
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"bad").unwrap();
+            }
+            assert_eq!(blob_entry(&storage, bytes, &hash, Some(&dek)), id);
+            let stored = std::fs::read(&path).unwrap();
+            assert_eq!(crypto::decrypt_blob(&dek, &stored).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn failed_duplicate_preserves_star_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let dek = test_dek();
+        let id = text_entry(&storage, "protected", "same", Some(&dek));
+        let before = storage.get_entry(&id, Some(&dek)).unwrap().unwrap();
+        assert!(storage
+            .create_entry(
+                ContentType::Text,
+                &ClipboardFlavors::default(),
+                None,
+                None,
+                Some(true),
+                "same",
+                Some(&[7; 32])
+            )
+            .is_err());
+        let after = storage.get_entry(&id, Some(&dek)).unwrap().unwrap();
+        assert_eq!(
+            (after.starred, after.updated_at),
+            (before.starred, before.updated_at)
+        );
     }
 
     #[test]

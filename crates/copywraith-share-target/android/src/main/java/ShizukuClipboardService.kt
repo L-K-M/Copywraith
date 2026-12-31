@@ -9,35 +9,22 @@ import android.os.Parcel
 import android.os.RemoteException
 import android.system.Os
 import android.util.Log
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 
 class ShizukuClipboardService : IShizukuClipboardService.Stub() {
   private var callback: IShizukuClipboardCallback? = null
   private var listener: IBinder? = null
   private var clipboard: IBinder? = null
   private var callingPackage: String = "ch.lkmc.copywraith"
-  private var primaryServerUrl: String = ""
-  private var fallbackServerUrl: String = ""
-  private var apiKey: String = ""
   private var lastText: String? = null
-  private var lastUploadedHash: String? = null
   private var statusText: String = "idle"
 
   override fun start(
     callback: IShizukuClipboardCallback?,
-    callingPackage: String?,
-    primaryServerUrl: String?,
-    fallbackServerUrl: String?,
-    apiKey: String?
+    callingPackage: String?
   ) {
+    lastText = null
     this.callback = callback
     this.callingPackage = resolveCallingPackage(callingPackage)
-    this.primaryServerUrl = normalizeBaseUrl(primaryServerUrl)
-    this.fallbackServerUrl = normalizeBaseUrl(fallbackServerUrl)
-    this.apiKey = apiKey.orEmpty()
     try {
       val service = getSystemServiceBinder("clipboard")
       clipboard = service
@@ -108,66 +95,11 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
   private fun publishCurrentClipboard() {
     val text = readClipboardText()?.takeIf { it.isNotBlank() } ?: return
     if (text == lastText) return
-    lastText = text
     try {
-      callback?.onClipboardText(text)
+      callback?.onClipboardText(text) ?: return
+      lastText = text
     } catch (e: RemoteException) {
       Log.d(TAG, "Clipboard callback failed", e)
-    }
-    uploadClipboardText(text)
-  }
-
-  private fun uploadClipboardText(text: String) {
-    val contentHash = sha256Hex(text.toByteArray(Charsets.UTF_8))
-    if (contentHash == lastUploadedHash) return
-    val endpoints = listOf(primaryServerUrl, fallbackServerUrl).filter { it.isNotBlank() }
-    if (endpoints.isEmpty()) {
-      setStatus("listening", "Shizuku listener captured clipboard; no server URL configured for direct upload.")
-      return
-    }
-
-    Thread {
-      val uploaded = endpoints.any { endpoint -> postClipboardText(endpoint, text, contentHash) }
-      if (uploaded) {
-        lastUploadedHash = contentHash
-        setStatus("listening", "Shizuku listener uploaded clipboard text to the server.")
-      } else {
-        setStatus("sync_failed", "Shizuku listener captured clipboard, but direct server upload failed.")
-      }
-    }.start()
-  }
-
-  private fun postClipboardText(endpoint: String, text: String, contentHash: String): Boolean {
-    return try {
-      val body = JSONObject()
-        .put("content_type", "text")
-        .put("text_content", text)
-        .put("flavors", JSONObject().put("text_plain", text))
-        .put("source_app", "Android Shizuku clipboard")
-        .put("starred", false)
-        .put("content_hash", contentHash)
-        .toString()
-        .toByteArray(Charsets.UTF_8)
-
-      val connection = (URL("$endpoint/api/entries").openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        connectTimeout = 10000
-        readTimeout = 30000
-        doOutput = true
-        setRequestProperty("Content-Type", "application/json")
-        if (apiKey.isNotBlank()) {
-          setRequestProperty("Authorization", "Bearer $apiKey")
-        }
-      }
-      connection.outputStream.use { it.write(body) }
-      val code = connection.responseCode
-      val responseStream = if (code >= 400) connection.errorStream else connection.inputStream
-      responseStream?.close()
-      connection.disconnect()
-      code in 200..299
-    } catch (e: Throwable) {
-      Log.d(TAG, "Failed direct Shizuku upload to $endpoint", e)
-      false
     }
   }
 
@@ -296,15 +228,6 @@ class ShizukuClipboardService : IShizukuClipboardService.Stub() {
       Log.d(TAG, "Failed to get system service $name", e)
       null
     }
-  }
-
-  private fun normalizeBaseUrl(url: String?): String {
-    return url.orEmpty().trim().trimEnd('/')
-  }
-
-  private fun sha256Hex(bytes: ByteArray): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-    return digest.joinToString("") { byte -> "%02x".format(byte) }
   }
 
   private fun setStatus(state: String, message: String) {

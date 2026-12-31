@@ -155,6 +155,10 @@ the next start. New and migrated blob files get mode `0600` on Unix, so backup
 jobs running as another user may no longer read them. A blob that cannot be
 read is logged once per start and does not block serving.
 
+The upgrade only affects the live data directory. Earlier backups and snapshots
+can still contain plaintext clips and files. Restrict access to them and keep
+a verified, protected backup during the upgrade.
+
 ## Docker Notes
 
 The server Docker builder image must use Rust 1.98 or newer. If a build fails with ``feature `edition2024` is required``, rebuild with the current Dockerfile:

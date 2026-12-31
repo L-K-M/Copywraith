@@ -165,10 +165,13 @@ impl NativeClipboard {
         #[cfg(target_os = "macos")]
         return read_consistent(macos::change_count, || self.read_payload(&context));
         #[cfg(not(target_os = "macos"))]
-        unless_replaced_by_private(
-            || self.read_payload(&context),
-            || is_marked_private(&context),
-        )
+        {
+            let (payload, local_only) = unless_replaced_by_private(
+                || self.read_payload(&context),
+                || is_marked_private(&context),
+            )?;
+            Ok((payload, local_only || cloud_upload_denied(&context)))
+        }
     }
 
     fn read_payload(&self, context: &ClipboardContext) -> Result<(ClipboardPayload, bool)> {
@@ -601,7 +604,8 @@ fn cloud_upload_denied(context: &ClipboardContext) -> bool {
     context.has(ContentFormat::Other(CLOUD_UPLOAD_OPT_OUT.to_string()))
         && context
             .get_buffer(CLOUD_UPLOAD_OPT_OUT)
-            .is_ok_and(|value| cloud_upload_opt_out_denies(&value))
+            .ok()
+            .is_none_or(|value| cloud_upload_opt_out_denies(&value))
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -189,7 +189,8 @@ pub(crate) fn register(app: &tauri::AppHandle, settings: &Settings) -> Vec<Short
 /// Register the shortcuts of freshly saved Settings. The system may refuse
 /// one that another application uses: Settings then goes back to the
 /// accelerator that worked before, which is registered in its place, so
-/// changing one shortcut cannot switch an action off.
+/// changing one shortcut cannot switch an action off. An action that took
+/// another's old keys in the same save goes back to its own earlier one too.
 pub(crate) fn register_saved(
     app: &tauri::AppHandle,
     storage: &LocalStorage,
@@ -208,31 +209,61 @@ pub(crate) fn register_saved(
 }
 
 /// Settings with every refused accelerator replaced by the earlier one, and
-/// the list of what was replaced.
+/// the list of what was replaced. A restored accelerator may displace the
+/// action that took it meanwhile, which goes back to its own earlier one in
+/// turn, so the kept settings hold no conflict between Copywraith's own
+/// actions and no action is quietly switched off.
 fn fall_back(
     bindings: Vec<ShortcutBinding>,
     settings: &Settings,
     previous: &Settings,
 ) -> (UpdateSettingsResult, Settings) {
     let mut kept_settings = settings.clone();
-    let kept_shortcuts = bindings
-        .into_iter()
-        .filter_map(|binding| {
-            (binding.problem == Some(ShortcutProblem::Refused)).then_some(binding)
-        })
+    let mut kept_shortcuts: Vec<KeptShortcut> = Vec::new();
+
+    // The actions going back to their earlier accelerator, with the one each
+    // gives up: the refused ones start, and each restore below may displace
+    // another action that took those keys in this round.
+    let mut giving_up: Vec<(ShortcutAction, String)> = bindings
+        .iter()
+        .filter(|binding| binding.problem == Some(ShortcutProblem::Refused))
         .filter_map(|binding| {
             // An accelerator that was refused before this save has nothing to fall back to.
             let before = previous.shortcut(binding.action).trim();
-            (before != binding.accelerator).then(|| {
-                kept_settings.set_shortcut(binding.action, before);
-                KeptShortcut {
-                    action: binding.action,
-                    refused: binding.accelerator,
-                    kept: before.to_string(),
-                }
-            })
+            (before != binding.accelerator).then(|| (binding.action, binding.accelerator.clone()))
         })
         .collect();
+
+    let mut next = 0;
+    while next < giving_up.len() {
+        let (action, given_up) = giving_up[next].clone();
+        next += 1;
+        let before = previous.shortcut(action).trim();
+        kept_settings.set_shortcut(action, before);
+        kept_shortcuts.push(KeptShortcut {
+            action,
+            refused: given_up,
+            kept: before.to_string(),
+        });
+        let Ok(restored) = before.parse::<Shortcut>() else {
+            continue;
+        };
+        // Whoever registered the restored keys in this round loses them and
+        // goes back in turn. Only a problem-free binding holds a key: skipped
+        // and refused ones were never given to the system and stay put.
+        for binding in &bindings {
+            if binding.problem.is_some()
+                || binding.accelerator.parse::<Shortcut>().ok() != Some(restored)
+                || giving_up
+                    .iter()
+                    .any(|(pending, _)| *pending == binding.action)
+            {
+                continue;
+            }
+            giving_up.push((binding.action, binding.accelerator.clone()));
+        }
+    }
+
     (UpdateSettingsResult { kept_shortcuts }, kept_settings)
 }
 
@@ -503,6 +534,14 @@ mod tests {
         }
     }
 
+    fn accepted(action: ShortcutAction, accelerator: &str) -> ShortcutBinding {
+        ShortcutBinding {
+            action,
+            accelerator: accelerator.into(),
+            problem: None,
+        }
+    }
+
     #[test]
     fn a_refused_accelerator_goes_back_to_the_one_that_worked() {
         let previous = settings("Super+V", "CmdOrCtrl+Shift+B", "Super+T");
@@ -578,6 +617,192 @@ mod tests {
         assert_eq!(
             kept_settings.shortcut(ShortcutAction::PastePlaintext),
             "Super+T"
+        );
+    }
+
+    #[test]
+    fn a_restored_accelerator_takes_back_the_action_that_took_it() {
+        // Toggle was Super+X and Starred was Super+Y. The save gives Toggle
+        // Super+Z, which the system refuses, and Starred takes Super+X: both
+        // go back, for Starred would otherwise lose Super+X to the restore.
+        let previous = settings("Super+X", "Super+Y", "");
+        let saved = settings("Super+Z", "Super+X", "");
+        let bindings = vec![
+            refused(ShortcutAction::TogglePopup, "Super+Z"),
+            accepted(ShortcutAction::StarredPopup, "Super+X"),
+        ];
+        let (result, kept_settings) = fall_back(bindings, &saved, &previous);
+
+        assert_eq!(
+            result.kept_shortcuts,
+            [
+                KeptShortcut {
+                    action: ShortcutAction::TogglePopup,
+                    refused: "Super+Z".into(),
+                    kept: "Super+X".into(),
+                },
+                KeptShortcut {
+                    action: ShortcutAction::StarredPopup,
+                    refused: "Super+X".into(),
+                    kept: "Super+Y".into(),
+                },
+            ]
+        );
+        assert_eq!(kept_settings.shortcut_toggle_popup, "Super+X");
+        assert_eq!(kept_settings.shortcut_starred_popup, "Super+Y");
+        // The assignment the save falls back to must itself register without
+        // a conflict between Copywraith's own actions.
+        assert_eq!(
+            registered(&kept_settings),
+            [ShortcutAction::TogglePopup, ShortcutAction::StarredPopup]
+        );
+    }
+
+    #[test]
+    fn a_restore_displaces_actions_down_a_whole_chain() {
+        // Toggle gives up Super+X for a refused Super+Z, Starred takes
+        // Super+X, Paste takes Super+Y: every displaced action goes back in
+        // turn, down to Paste's own earlier accelerator.
+        let previous = settings("Super+X", "Super+Y", "Super+W");
+        let saved = settings("Super+Z", "Super+X", "Super+Y");
+        let bindings = vec![
+            refused(ShortcutAction::TogglePopup, "Super+Z"),
+            accepted(ShortcutAction::StarredPopup, "Super+X"),
+            accepted(ShortcutAction::PastePlaintext, "Super+Y"),
+        ];
+        let (result, kept_settings) = fall_back(bindings, &saved, &previous);
+
+        assert_eq!(
+            result.kept_shortcuts,
+            [
+                KeptShortcut {
+                    action: ShortcutAction::TogglePopup,
+                    refused: "Super+Z".into(),
+                    kept: "Super+X".into(),
+                },
+                KeptShortcut {
+                    action: ShortcutAction::StarredPopup,
+                    refused: "Super+X".into(),
+                    kept: "Super+Y".into(),
+                },
+                KeptShortcut {
+                    action: ShortcutAction::PastePlaintext,
+                    refused: "Super+Y".into(),
+                    kept: "Super+W".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            registered(&kept_settings),
+            [
+                ShortcutAction::TogglePopup,
+                ShortcutAction::StarredPopup,
+                ShortcutAction::PastePlaintext
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unrelated_new_accelerator_survives_a_fall_back() {
+        // Paste's new Super+U touches nothing the fallback restores, so it
+        // stays and is not reported.
+        let previous = settings("Super+V", "Super+B", "Super+T");
+        let saved = settings("Super+Z", "Super+V", "Super+U");
+        let bindings = vec![
+            refused(ShortcutAction::TogglePopup, "Super+Z"),
+            accepted(ShortcutAction::StarredPopup, "Super+V"),
+            accepted(ShortcutAction::PastePlaintext, "Super+U"),
+        ];
+        let (result, kept_settings) = fall_back(bindings, &saved, &previous);
+
+        assert_eq!(
+            result.kept_shortcuts,
+            [
+                KeptShortcut {
+                    action: ShortcutAction::TogglePopup,
+                    refused: "Super+Z".into(),
+                    kept: "Super+V".into(),
+                },
+                KeptShortcut {
+                    action: ShortcutAction::StarredPopup,
+                    refused: "Super+V".into(),
+                    kept: "Super+B".into(),
+                },
+            ]
+        );
+        assert_eq!(kept_settings.shortcut_paste_plaintext, "Super+U");
+        assert_eq!(
+            registered(&kept_settings),
+            [
+                ShortcutAction::TogglePopup,
+                ShortcutAction::StarredPopup,
+                ShortcutAction::PastePlaintext
+            ]
+        );
+    }
+
+    #[test]
+    fn a_displaced_action_that_was_off_before_goes_back_to_off() {
+        let previous = settings("Super+V", "", "");
+        let saved = settings("Super+Z", "Super+V", "");
+        let bindings = vec![
+            refused(ShortcutAction::TogglePopup, "Super+Z"),
+            accepted(ShortcutAction::StarredPopup, "Super+V"),
+        ];
+        let (result, kept_settings) = fall_back(bindings, &saved, &previous);
+
+        assert_eq!(
+            result.kept_shortcuts,
+            [
+                KeptShortcut {
+                    action: ShortcutAction::TogglePopup,
+                    refused: "Super+Z".into(),
+                    kept: "Super+V".into(),
+                },
+                KeptShortcut {
+                    action: ShortcutAction::StarredPopup,
+                    refused: "Super+V".into(),
+                    kept: String::new(),
+                },
+            ]
+        );
+        assert_eq!(kept_settings.shortcut_starred_popup, "");
+        assert_eq!(registered(&kept_settings), [ShortcutAction::TogglePopup]);
+    }
+
+    #[test]
+    fn an_action_that_never_registered_is_not_displaced() {
+        // Paste shares Starred's new key but is skipped as a duplicate, so it
+        // holds no key for the restore to take: only Starred goes back.
+        let previous = settings("Super+V", "Super+B", "Super+W");
+        let saved = settings("Super+Z", "Super+V", "Super+V");
+        let plan = plan(&saved);
+        assert_eq!(
+            plan[2].intention,
+            Intention::Skip(ShortcutProblem::DuplicateOf(ShortcutAction::StarredPopup))
+        );
+        let outcomes = refused_by_os(&saved, &["Super+Z"]);
+        let (result, kept_settings) = fall_back(bindings(&plan, &outcomes), &saved, &previous);
+
+        assert_eq!(
+            result.kept_shortcuts,
+            [
+                KeptShortcut {
+                    action: ShortcutAction::TogglePopup,
+                    refused: "Super+Z".into(),
+                    kept: "Super+V".into(),
+                },
+                KeptShortcut {
+                    action: ShortcutAction::StarredPopup,
+                    refused: "Super+V".into(),
+                    kept: "Super+B".into(),
+                },
+            ]
+        );
+        assert_eq!(kept_settings.shortcut_paste_plaintext, "Super+V");
+        assert_eq!(
+            registered(&kept_settings),
+            [ShortcutAction::TogglePopup, ShortcutAction::StarredPopup]
         );
     }
 

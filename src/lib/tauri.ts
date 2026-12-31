@@ -105,8 +105,9 @@ export class TauriService {
 		return await invoke('delete_entry_permanently', { id });
 	}
 
-	static async emptyGraveyard(): Promise<number> {
-		return await invoke('empty_graveyard');
+	static async emptyGraveyard(entries: DeletedEntry[]): Promise<number> {
+		const confirmed = entries.map(({ entry, deleted_at }) => [entry.id, deleted_at]);
+		return await invoke('empty_graveyard', { confirmed });
 	}
 
 	static async getEntryImage(id: string): Promise<string | null> {
@@ -159,8 +160,8 @@ export class TauriService {
 	 * Save the settings. On the desktop this also registers the shortcuts; the
 	 * answer names the ones the system refused, whose earlier keys are kept.
 	 */
-	static async updateSettings(settings: SettingsUpdate): Promise<UpdateSettingsResult> {
-		const result: UpdateSettingsResult | null = await invoke('update_settings', { settings });
+	static async updateSettings(settings: SettingsUpdate, previewId?: string): Promise<UpdateSettingsResult> {
+		const result: UpdateSettingsResult | null = await invoke('update_settings', { settings, previewId });
 		return result ?? { kept_shortcuts: [] };
 	}
 
@@ -174,8 +175,8 @@ export class TauriService {
 		});
 	}
 
-	static async applyRetention(limits: RetentionLimits): Promise<RetentionSummary> {
-		return await invoke('apply_retention', { limits });
+	static async applyRetention(limits: RetentionLimits, previewId: string): Promise<RetentionSummary> {
+		return await invoke('apply_retention', { limits, previewId });
 	}
 
 	static async exportHistory(includeSensitive = false): Promise<HistoryExportResult> {
@@ -226,7 +227,11 @@ export class TauriService {
 
 	/** Push local changes and pull the latest entries from the server now. */
 	static async syncNow(): Promise<SyncNowResult> {
-		return await invoke('sync_now');
+		return await invoke('sync_now', { mode: 'manual' });
+	}
+
+	static async refreshSync(): Promise<SyncNowResult> {
+		return await invoke('sync_now', { mode: 'automatic' });
 	}
 
 	/** Clips the server refused, split into too-large (413) and other refusals. */

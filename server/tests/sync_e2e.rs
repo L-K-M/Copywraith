@@ -228,6 +228,26 @@ async fn text_and_image_entries_arrive_once_on_another_device() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn copying_a_starred_clip_during_pull_preserves_the_star() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let server = ServerProcess::start(server_dir.path()).await;
+    let a = Device::new(&server);
+    let b = Device::new(&server);
+    let entry = a.capture_text("A reminder copied twice");
+    assert!(a.storage.toggle_star(&entry.id).unwrap());
+    a.sync().await;
+    b.capture_text("A reminder copied twice");
+    let (_, pull) = tokio::join!(
+        b.client.sync_unsynced_entries(&b.storage),
+        b.client.pull_new_entries(&b.storage)
+    );
+    pull.unwrap();
+    assert!(b.entries()[0].starred);
+    a.sync().await;
+    assert!(a.entries()[0].starred);
+}
+
+#[tokio::test]
 async fn a_star_set_on_one_device_reaches_the_other() {
     let server_dir = tempfile::tempdir().unwrap();
     let server = ServerProcess::start(server_dir.path()).await;

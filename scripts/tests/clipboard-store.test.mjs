@@ -24,7 +24,7 @@ function makeStore(initial) {
 	};
 }
 
-function loadStore({ getEntries, isMobile = false } = {}) {
+function loadStore({ getEntries, setEntrySensitive, isMobile = false } = {}) {
 	const requests = [];
 	const notifications = [];
 	const modules = {
@@ -44,7 +44,10 @@ function loadStore({ getEntries, isMobile = false } = {}) {
 				getEntries: async (options) => {
 					requests.push(options);
 					return getEntries ? getEntries(options) : [];
-				}
+				},
+				...(setEntrySensitive && {
+					setEntrySensitive: async (id, sensitive) => setEntrySensitive(id, sensitive)
+				})
 			}
 		},
 		'#lib/util/platform.ts': { isMobile: makeStore(isMobile) },
@@ -180,6 +183,31 @@ test('a failed load for a new query clears stale rows and shows the error state'
 	await store.loadEntries();
 	assert.equal(read(store, 'loadError'), false);
 	assert.equal(read(store, 'entries').length, 5);
+});
+
+test('marking sensitivity keeps the approximate-search flag of the row', async () => {
+	const all = entries(3).map((entry, index) =>
+		index === 1 ? { ...entry, approximate_search: true } : entry
+	);
+	const store = loadStore({
+		getEntries: () => all,
+		// The backend's sensitive-update projection hard-codes the flag to false;
+		// the store must keep the flag the list query had set on the row.
+		setEntrySensitive: async (id, sensitive) => {
+			const row = all.find((entry) => entry.id === id);
+			return { ...row, sensitive, approximate_search: false };
+		}
+	});
+	await store.loadEntries();
+
+	const ok = await store.setEntrySensitive('entry-1', true);
+	assert.equal(ok, true);
+
+	const list = read(store, 'entries');
+	assert.equal(list[1].sensitive, true);
+	assert.equal(list[1].approximate_search, true);
+	assert.equal(list[0].approximate_search, undefined);
+	assert.equal(list[2].sensitive, false);
 });
 
 test('clearing filters reloads immediately with the expected options', async () => {

@@ -325,8 +325,14 @@ pub async fn delete_entry_permanently(
 }
 
 #[tauri::command]
-pub async fn empty_graveyard(state: State<'_, AppState>) -> Result<usize, String> {
-    state.storage.empty_graveyard().map_err(|e| e.to_string())
+pub async fn empty_graveyard(
+    state: State<'_, AppState>,
+    confirmed: Vec<(String, String)>,
+) -> Result<usize, String> {
+    state
+        .storage
+        .empty_graveyard(&confirmed)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1254,8 +1260,16 @@ fn is_bidi_override(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Automatic,
+    Manual,
+}
+
 #[tauri::command]
 pub async fn sync_now(
+    mode: SyncMode,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<sync::PullSyncResult, String> {
@@ -1265,8 +1279,8 @@ pub async fn sync_now(
 
     // Sync Now retries clips the server refused earlier, so a fixed server
     // limit or a corrected clip is picked up without waiting for a change.
-    if let Err(error) = storage.clear_push_errors() {
-        log::warn!("Failed to clear refused push errors: {error}");
+    if matches!(mode, SyncMode::Manual) {
+        storage.clear_push_errors().map_err(|e| e.to_string())?;
     }
 
     let _ = app.emit(
@@ -1306,10 +1320,12 @@ pub async fn sync_now(
     // progress page by page. Cancelling it at a fixed time made a large
     // history impossible to finish. Waiting for a pull already running in the
     // background loop also no longer turns into a timeout.
-    let (push_note, pull_result) = tokio::join!(
-        push_future,
-        sync_client.pull_new_entries_retrying_all(&storage)
-    );
+    let (push_note, pull_result) = tokio::join!(push_future, async {
+        match mode {
+            SyncMode::Manual => sync_client.pull_new_entries_retrying_all(&storage).await,
+            SyncMode::Automatic => sync_client.pull_new_entries(&storage).await,
+        }
+    });
 
     match pull_result {
         Ok(mut result) => {
@@ -1419,15 +1435,9 @@ pub async fn set_shizuku_clipboard_enabled(
     #[cfg(target_os = "android")]
     {
         use copywraith_share_target::ShareTargetExt;
-        let settings = state.storage.get_settings();
-        let config = copywraith_share_target::ShizukuClipboardConfig {
-            server_url_primary: settings.server_url_primary,
-            server_url_fallback: settings.server_url_fallback,
-            api_key: settings.api_key,
-        };
 
         let status = if enabled {
-            app.share_target().start_shizuku_clipboard_listener(config)
+            app.share_target().start_shizuku_clipboard_listener()
         } else {
             app.share_target().stop_shizuku_clipboard_listener()
         }
@@ -1469,7 +1479,11 @@ pub async fn get_platform() -> String {
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsForFrontend, String> {
-    Ok(SettingsForFrontend::from(&state.storage.get_settings()))
+    let mut settings = SettingsForFrontend::from(&state.storage.get_settings());
+    settings.server_url_primary = crate::sync::strip_url_credentials(&settings.server_url_primary);
+    settings.server_url_fallback =
+        crate::sync::strip_url_credentials(&settings.server_url_fallback);
+    Ok(settings)
 }
 
 const HISTORY_IMPORT_TEMP_PREFIX: &str = "history-import-";
@@ -1663,12 +1677,13 @@ pub async fn preview_retention(
 
 #[tauri::command]
 pub async fn apply_retention(
+    preview_id: String,
     state: State<'_, AppState>,
     limits: RetentionLimits,
 ) -> Result<RetentionSummary, String> {
     state
         .storage
-        .apply_retention_at(chrono::Utc::now(), &limits)
+        .apply_preview(&limits, &preview_id, None)
         .map_err(|e| e.to_string())
 }
 
@@ -1677,14 +1692,26 @@ pub async fn update_settings(
     #[allow(unused_variables)] app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: SettingsUpdate,
+    preview_id: Option<String>,
 ) -> Result<crate::models::UpdateSettingsResult, String> {
     let previous = state.storage.get_settings();
     let settings = settings.apply_to(&previous);
     sync::validate_settings_urls(&settings)?;
-    state
-        .storage
-        .save_settings(&settings)
-        .map_err(|e| e.to_string())?;
+    let limits = settings.retention_limits();
+    if limits.is_disabled() {
+        state
+            .storage
+            .save_settings(&settings)
+            .map_err(|e| e.to_string())?;
+    } else {
+        let preview = preview_id
+            .as_deref()
+            .ok_or("Preview cleanup before saving history limits.")?;
+        state
+            .storage
+            .apply_preview(&limits, preview, Some(&settings))
+            .map_err(|e| e.to_string())?;
+    }
 
     // Against a different server the old watermark would hide every entry
     // older than it. Re-walking is safe because ingestion is idempotent.

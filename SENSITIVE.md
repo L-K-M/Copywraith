@@ -45,8 +45,9 @@ When an entry is created (client or server), its representations are run
 through `contains_sensitive_data` (or `contains_sensitive_file_path` for file
 paths). If it matches, the entry's `sensitive` flag is set, and from then on:
 
-- **Previews and full text are masked** before leaving Rust: the UI never
-  receives the full secret. Masking reveals the first and last four characters
+- **Previews and full text are masked** before leaving Rust: apart from the
+  explicit timed reveal below, the UI never receives the full secret. Masking
+  reveals the first and last four characters
   with one mask character per hidden character, so the value's shape and length
   stay recognizable (`mask_sensitive`). A value too short to hide at least eight
   characters is replaced by mask characters alone, because revealing its
@@ -58,13 +59,20 @@ paths). If it matches, the entry's `sensitive` flag is set, and from then on:
 - The entry is still stored and still syncs; only its *display* is masked. (It
   is encrypted at rest on the server like any other entry.)
 
-Detection only runs when an entry is created. Rows stored before a detection
-change keep their stored `sensitive` flag (reads combine the stored flag with a
-fresh check, never clearing it), and recopying identical content matches the
-existing row without clearing the mark. There is no in-app toggle to unmark an
-entry; deleting that history entry and copying it again creates a new capture
-judged by the current rules (old copies on other devices or on the server are
-not rewritten).
+Reading an entry combines the saved flag with a fresh check. Copying the
+same content again keeps the existing entry.
+
+## Showing a clip and correcting its sensitivity
+
+Choose **Show** in the preview to reveal masked text or an image for up to
+15 seconds. Closing the preview or leaving the window hides it immediately.
+Only the open preview holds the revealed content.
+
+Choose **Mark as Sensitive on This Device** to mask an ordinary clip. To
+clear a false alarm, reveal the clip first and choose **Not Sensitive on
+This Device**. This choice overrides detection on this device, including
+when deciding which clips to leave out of a backup. It does not change
+how the server or other devices classify the clip.
 
 ## Pasting entries from history
 
@@ -170,5 +178,3 @@ some high-entropy non-secrets (long IDs, hashes) may be masked.
   matched either; labelled phrases in any language only check word count and
   word shape.
 - Entropy thresholds are heuristic; tuning them changes the false-positive rate.
-- There is no per-entry override yet (e.g. "treat this as not sensitive").
-</content>

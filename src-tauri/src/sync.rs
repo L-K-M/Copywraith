@@ -629,6 +629,16 @@ impl SyncClient {
             content_hash,
         };
 
+        // A queued clip can have been deleted, edited or copied again with a
+        // Windows local-only marker while a previous upload was in progress.
+        match storage.can_push(entry) {
+            Ok(true) => {}
+            Ok(false) => return PushOutcome::Failed,
+            Err(error) => {
+                log::warn!("Cannot verify upload eligibility: {error}");
+                return PushOutcome::Failed;
+            }
+        }
         let (outcome, clip_refusal) = self
             .push_entry_with_fallback(server_urls, api_key, &req, &entry.id)
             .await;
@@ -1527,14 +1537,30 @@ impl SyncClient {
             remote_flavors.payload_hash(remote.entry.content_type, None)
         };
 
-        match storage.reconcile_remote_entry_by_content_hash(
+        let reconciled = storage.reconcile_remote_entry_by_content_hash(
             &content_hash,
             remote.entry.updated_at,
             remote.entry.starred,
-        )? {
-            RemoteReconcile::Revived => return Ok(IngestOutcome::Inserted),
-            RemoteReconcile::Existing => return Ok(IngestOutcome::AlreadyPresent),
-            RemoteReconcile::NotFound => {}
+        )?;
+        if !matches!(reconciled, RemoteReconcile::NotFound) {
+            let expected = remote
+                .entry
+                .blob_hash
+                .clone()
+                .or_else(|| blob_data.as_deref().map(hash_bytes));
+            let intact = match expected {
+                Some(hash) => storage
+                    .get_blob(&hash)?
+                    .is_some_and(|data| hash_bytes(&data) == hash),
+                None => true,
+            };
+            if intact {
+                return Ok(if matches!(reconciled, RemoteReconcile::Revived) {
+                    IngestOutcome::Inserted
+                } else {
+                    IngestOutcome::AlreadyPresent
+                });
+            }
         }
 
         if remote.entry.blob_hash.is_some() && blob_data.is_none() {
@@ -1586,11 +1612,13 @@ impl SyncClient {
             remote.entry.source_app.as_deref(),
             remote.entry.starred,
         )?;
-        Ok(if inserted {
-            IngestOutcome::Inserted
-        } else {
-            IngestOutcome::AlreadyPresent
-        })
+        Ok(
+            if inserted || matches!(reconciled, RemoteReconcile::Revived) {
+                IngestOutcome::Inserted
+            } else {
+                IngestOutcome::AlreadyPresent
+            },
+        )
     }
 
     /// Download a remote entry's blob.
@@ -1772,7 +1800,7 @@ pub fn server_endpoints_changed(before: &Settings, after: &Settings) -> bool {
 /// into a Basic Authorization header while Copywraith appends its own Bearer
 /// header, and the server reads the first one and answers 401. Removing the
 /// credentials here means no status, log line or error message can expose them.
-fn strip_url_credentials(raw: &str) -> String {
+pub(crate) fn strip_url_credentials(raw: &str) -> String {
     if let Ok(mut parsed) = reqwest::Url::parse(raw) {
         if parsed.username().is_empty() && parsed.password().is_none() {
             return raw.to_string();

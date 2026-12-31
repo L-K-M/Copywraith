@@ -261,7 +261,7 @@ fn local_insertion_preserves_image_and_shared_file_blobs() {
 }
 
 #[test]
-fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
+fn duplicate_local_insertion_preserves_metadata_and_requires_a_usable_blob() {
     let dir = tempfile::tempdir().unwrap();
     let db = LocalStorage::new(dir.path()).unwrap();
     let flavors = ClipboardFlavors {
@@ -296,11 +296,26 @@ fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
         .mark_synced_if_unchanged(&entry.id, before.updated_at)
         .unwrap());
 
-    // A duplicate must bypass blob I/O, even when its directory is unusable.
+    // Do not acknowledge a recopy if the blob is inaccessible and cannot be repaired.
     let blob_dir = dir.path().join("blobs");
     let saved_blobs = dir.path().join("saved-blobs");
     std::fs::rename(&blob_dir, &saved_blobs).unwrap();
     std::fs::write(&blob_dir, b"not a directory").unwrap();
+    assert!(db
+        .insert_entry(
+            ContentType::File,
+            &flavors,
+            Some(bytes),
+            &hash,
+            Some("Other app")
+        )
+        .is_err());
+    assert_eq!(
+        db.get_entry(&entry.id).unwrap().unwrap().updated_at,
+        before.updated_at
+    );
+    std::fs::remove_file(&blob_dir).unwrap();
+    std::fs::rename(&saved_blobs, &blob_dir).unwrap();
     let duplicate = db
         .insert_entry(
             ContentType::File,
@@ -323,8 +338,6 @@ fn duplicate_local_insertion_preserves_metadata_and_bypasses_blob_writes() {
     assert_eq!(db.get_entries(10, 0, false, None).unwrap().len(), 1);
     assert!(db.get_unsynced_entries().unwrap().is_empty());
 
-    std::fs::remove_file(&blob_dir).unwrap();
-    std::fs::rename(&saved_blobs, &blob_dir).unwrap();
     assert_eq!(db.get_blob(&blob_hash).unwrap().unwrap(), bytes);
 }
 
