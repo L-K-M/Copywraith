@@ -420,6 +420,10 @@ const BACKGROUND_RETRY_LIMIT: usize = 20;
 const MAX_FAILED_ENTRY_ATTEMPTS: u32 = 10;
 
 pub struct SyncClient {
+    #[cfg(test)]
+    protocol_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pending_protocol_changes: Mutex<usize>,
     http: reqwest::Client,
     /// Wakes the periodic sync loop early, e.g. after a local change that
     /// should reach the server without waiting for the next interval.
@@ -475,6 +479,10 @@ impl SyncClient {
             }),
             pull_lock: tokio::sync::Mutex::new(()),
             push_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            protocol_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            pending_protocol_changes: Mutex::new(0),
             last_responding_endpoint: Mutex::new(None),
         }
     }
@@ -4320,3 +4328,9 @@ mod remote_content_tests {
         assert!(remote_entry_has_content(&empty, &files));
     }
 }
+
+// Keep the generation-aware client isolated until device recovery is verified.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "sync/protocol.rs"]
+mod protocol;

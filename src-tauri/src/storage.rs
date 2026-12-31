@@ -21,6 +21,38 @@ use crate::models::{
     HistoryImportResult, RetentionLimits, RetentionSummary, Settings, StorageUsage,
 };
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "storage/replication.rs"]
+mod replication;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "storage/ingress.rs"]
+pub(crate) mod ingress;
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum CaptureAuthority<'a> {
+    Current,
+    Registration(&'a str),
+}
+
+#[cfg(test)]
+fn record_capture_in(
+    db: &Connection,
+    id: &str,
+    hash: &str,
+    authority: CaptureAuthority<'_>,
+) -> anyhow::Result<()> {
+    match authority {
+        CaptureAuthority::Current => replication::record_capture(db, id, hash),
+        CaptureAuthority::Registration(registration) => {
+            ingress::associate_capture(db, id, hash, registration)
+        }
+    }
+}
+
 const ENTRY_SELECT_COLUMNS: &str =
     "id, content_type, text_content, text_plain, text_html, text_rtf, blob_hash, blob_size, source_app, starred, sensitive, created_at, updated_at, sensitive_override";
 
@@ -918,6 +950,13 @@ impl LocalStorage {
 
         backfill_flavor_columns(&conn)?;
         upgrade_rich_hashes(&conn)?;
+        #[cfg(test)]
+        let conn = {
+            let mut conn = conn;
+            replication::initialize(&mut conn)?;
+            ingress::initialize(&mut conn)?;
+            conn
+        };
         cleanup_paste_files(&paste_files_dir, &blob_dir, std::time::SystemTime::now());
 
         let storage = Self {
@@ -972,8 +1011,37 @@ impl LocalStorage {
         source_app: Option<&str>,
         local_only: bool,
     ) -> anyhow::Result<Option<ClipboardEntry>> {
-        let db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let result = self.insert_entry_in(
+            &tx,
+            content_type,
+            flavors,
+            blob_data,
+            content_hash,
+            source_app,
+            local_only,
+            #[cfg(test)]
+            CaptureAuthority::Current,
+        )?;
+        tx.commit()?;
+        drop(db);
+        self.maybe_apply_configured_retention();
+        Ok(result)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn insert_entry_in(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        content_type: ContentType,
+        flavors: &ClipboardFlavors,
+        blob_data: Option<&[u8]>,
+        content_hash: &str,
+        source_app: Option<&str>,
+        local_only: bool,
+        #[cfg(test)] authority: CaptureAuthority<'_>,
+    ) -> anyhow::Result<Option<ClipboardEntry>> {
         let resolved_flavors = flavors.clone().merge_legacy(content_type, None);
         let legacy_text_content = resolved_flavors.to_legacy_text_content(content_type);
         let search_text = resolved_flavors.best_plain_text();
@@ -1010,8 +1078,19 @@ impl LocalStorage {
                     params![now.to_rfc3339(), id],
                 )?;
             }
-            drop(db);
-            self.maybe_apply_configured_retention();
+            #[cfg(test)]
+            if !local_only {
+                let recovered = replication::recover_blocked_capture(db, &id)?
+                    || match authority {
+                        CaptureAuthority::Current => false,
+                        CaptureAuthority::Registration(registration) => {
+                            ingress::renew_unprepared_capture(db, &id, content_hash, registration)?
+                        }
+                    };
+                if recovered {
+                    record_capture_in(db, &id, content_hash, authority)?;
+                }
+            }
             return Ok(None); // Duplicate, moved to top
         }
 
@@ -1061,8 +1140,10 @@ impl LocalStorage {
             created_at: now,
             updated_at: now,
         };
-        drop(db);
-        self.maybe_apply_configured_retention();
+        #[cfg(test)]
+        if !local_only {
+            record_capture_in(db, &entry.id, content_hash, authority)?;
+        }
         Ok(Some(entry))
     }
 
@@ -1089,14 +1170,39 @@ impl LocalStorage {
         source_app: Option<&str>,
         starred: bool,
     ) -> anyhow::Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let inserted = self.insert_remote_entry_in(
+            &tx,
+            remote,
+            content_type,
+            flavors,
+            blob_data,
+            content_hash,
+            source_app,
+            starred,
+        )?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_remote_entry_in(
+        &self,
+        tx: &Connection,
+        remote: RemoteEntryIdentity<'_>,
+        content_type: ContentType,
+        flavors: &ClipboardFlavors,
+        blob_data: Option<&[u8]>,
+        content_hash: &str,
+        source_app: Option<&str>,
+        starred: bool,
+    ) -> anyhow::Result<bool> {
         let resolved_flavors = flavors.clone().merge_legacy(content_type, None);
         let legacy_text_content = resolved_flavors.to_legacy_text_content(content_type);
         let search_text = resolved_flavors.best_plain_text();
         let sensitive =
             effective_sensitive(false, None, resolved_flavors.contains_sensitive_data());
-
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
 
         let existing: Option<(String, Option<String>)> = tx
             .query_row(
@@ -1117,7 +1223,6 @@ impl LocalStorage {
             // Already present locally, either by payload or because this exact
             // server row was pulled before. The caller applies remote starred
             // state separately so unpushed local changes are not clobbered.
-            tx.commit()?;
             return Ok(false);
         }
 
@@ -1147,7 +1252,6 @@ impl LocalStorage {
             ],
         )?;
 
-        tx.commit()?;
         Ok(true)
     }
 
@@ -1352,8 +1456,12 @@ impl LocalStorage {
         )?;
         let new_value = if current == 0 { 1 } else { 0 };
         let now = Utc::now();
+        #[cfg(test)]
+        let revision = ", sync_revision = sync_revision + 1";
+        #[cfg(not(test))]
+        let revision = "";
         db.execute(
-            "UPDATE entries SET starred = ?1, star_changed = 1, synced = 0, push_error = NULL, updated_at = ?2 WHERE id = ?3",
+            &format!("UPDATE entries SET starred = ?1, star_changed = 1, synced = 0, push_error = NULL, updated_at = ?2{revision} WHERE id = ?3"),
             params![new_value, now.to_rfc3339(), id],
         )?;
         Ok(new_value == 1)
@@ -1481,6 +1589,35 @@ impl LocalStorage {
             params![target, now.to_rfc3339(), content_hash],
         )?;
         Ok(RemoteReconcile::Existing)
+    }
+
+    /// Protocol harness only. Local graveyard and retention actions stay local.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn delete_everywhere(&self, id: &str) -> anyhow::Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1 AND local_only = 0 AND deleted_at IS NULL)",[id],|row| row.get::<_,bool>(0))? {
+            return Ok(false);
+        }
+        replication::queue_deletion(&tx, id)?;
+
+        // Capture the file reference before committing the deletion and its outbox.
+        let blob_hash: Option<String> = tx
+            .query_row(
+                "SELECT blob_hash FROM entries WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let rows = tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        if let Some(hash) = blob_hash {
+            self.remove_blob_if_unreferenced(&db, &hash);
+        }
+        Ok(rows > 0)
     }
 
     /// Move an entry to the local graveyard. It stays restorable for 24 hours

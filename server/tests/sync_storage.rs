@@ -101,6 +101,34 @@ fn assert_protocol_error(error: &anyhow::Error, expected: &SyncProtocolError) {
 }
 
 #[test]
+fn upgrade_rekeys_encrypted_markup_without_losing_its_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::new(dir.path()).unwrap();
+    let text = "<i>stored before typed hashes</i>";
+    let kind = ContentType::Html;
+    let rich = ClipboardFlavors::from_legacy(kind, Some(text));
+    let legacy = copywraith_core::content::hash_text(text);
+    let typed = rich.payload_hash(kind, None);
+    let (row, _) = db
+        .create_entry(kind, &rich, None, None, Some(true), &legacy, Some(&DEK))
+        .unwrap();
+    drop(db);
+    let upgraded = Storage::new(dir.path()).unwrap();
+    let server = upgraded.sync_info().unwrap().server_id;
+    upgraded.prepare_sync_identities(&DEK).unwrap();
+    upgraded.prepare_sync_identities(&DEK).unwrap();
+    assert!(upgraded.sync_head(&legacy).unwrap().generation.is_none());
+    assert_eq!(
+        upgraded.sync_head(&typed).unwrap().generation.unwrap().id,
+        row.id
+    );
+    let feed = upgraded.sync_changes(&server, 0, 100, &DEK).unwrap();
+    assert_eq!(feed.changes.len(), 1);
+    assert_eq!(feed.changes[0].content_hash, typed);
+    assert!(feed.changes[0].entry.as_ref().unwrap().entry.starred);
+}
+
+#[test]
 fn legacy_database_upgrade_adopts_generations_and_feed() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy("tests/fixtures/legacy.db", dir.path().join("copywraith.db")).unwrap();
