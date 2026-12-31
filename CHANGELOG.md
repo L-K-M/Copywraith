@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-12-28
 
-Earlier history lives in the commit log and any GitHub releases.
+### Fixed
+
+- The Android app builds again with version 9 of the Android build tools and
+  keeps its list of open-source licenses. Because of these errors 0.4.0 was
+  tagged but never published, so this release contains all of its changes.
+
+## 0.4.0 - 2026-12-28
 
 ### Added
 
+- A Flatpak for Linux, next to the `.deb`, the `.rpm` and the AppImage. The
+  README lists what it cannot do. Every release now installs the `.rpm` on
+  Fedora and openSUSE before it goes out.
 - Pause clipboard capture for 5 minutes, 1 hour or until resumed from the
   status bar. A restart always resumes capture. (#161)
 - Popup keyboard shortcuts: Mod+1 to Mod+9 paste a row, Mod+S stars,
@@ -15,6 +24,9 @@ Earlier history lives in the commit log and any GitHub releases.
 
 ### Changed
 
+- The desktop popup moves to SvelteKit 3 and adapter-static 4, with the
+  SvelteKit config in `vite.config.js` and `#lib` subpath imports. The desktop
+  Node minimum is now 22.17.
 - The Android app is laid out for a phone. It has a System 7 title bar,
   copied text uses the same 24px font as the desktop popup, and the type,
   age and action columns are only as wide as their contents, so the text
@@ -26,6 +38,11 @@ Earlier history lives in the commit log and any GitHub releases.
   at readable sizes. Preview's buttons are a 2x2 grid labelled Copy and
   Copy as Text, and Settings keeps Cancel and Save pinned below its
   scrolling form.
+- Pasting sensitive history marks the clipboard confidential, limits macOS
+  copies to this device, and clears the copy after 60 seconds if it still
+  belongs to that write. macOS capture discards reads spanning clipboard
+  changes. Desktop capture ignores its own writes without suppressing new
+  copies from other apps.
 - Content that a password manager marks as concealed, transient or
   auto-generated is no longer captured or synced. (#147)
 - The sync status reports a rejected password or a server error instead of
@@ -47,9 +64,17 @@ Earlier history lives in the commit log and any GitHub releases.
   images and files no longer fail after 30 seconds. (#157)
 - Pasting as plain text keeps the copied indentation and trailing newlines.
   (#159)
+- Sensitive entries show a mask that reveals the first and last four
+  characters and one mask character per hidden character, so the value's
+  length stays recognizable. Values too short to hide at least eight
+  characters show mask characters alone.
 
 ### Fixed
 
+- The AppImage starts on distributions with a recent Mesa, such as Fedora 45.
+  An old Wayland library inside it left the window empty there.
+- "Start at login" works in the AppImage. The saved entry pointed to a
+  temporary folder that is gone after a restart.
 - On an Android phone in dark mode the status bar clock and battery, and
   the navigation buttons, were drawn white on Copywraith's white window
   and could not be seen. They are now dark (the navigation buttons from
@@ -67,6 +92,10 @@ Earlier history lives in the commit log and any GitHub releases.
   it automatically. Missing Android Rust targets are added with rustup, and
   `scripts/android-dev-bootstrap.sh` installs all four instead of only
   aarch64.
+- `scripts/build.sh --install` for Android names the attached devices when it
+  cannot choose one: several ready devices or an unknown `ANDROID_SERIAL` are
+  listed with their models, and the command to rerun with `ANDROID_SERIAL` is
+  printed.
 - Server setup and password change reject passwords that cannot be sent in
   an HTTP header (non-ASCII, or a leading or trailing space), which
   previously locked every client out. (#152)
@@ -88,3 +117,5 @@ Earlier history lives in the commit log and any GitHub releases.
   than the window, and the shaded popup is 39px tall so the title bar is not
   clipped. Dialogs keep their 12px margin and Android toasts their position
   through the library's new safe-area and toast offset tokens.
+
+Earlier history lives in the commit log and any GitHub releases.

@@ -184,26 +184,68 @@ jobs:
           XDG_CONFIG_HOME="$config" COPYWRAITH_TEST_GSETTINGS=1 \
             dbus-run-session -- cargo test -p copywraith-tauri gnome_keybinding_round_trip
 
-  # Exercise release-only setup actions before a tag can depend on them.
-  android-tooling:
-    name: Android SDK tooling
+  # The release builds the APK for four processors. One is enough to catch what
+  # a new Android Gradle plugin or Tauri version breaks before a tag does.
+  android-apk:
+    name: Android APK (arm64)
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v6.2.0
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: 17
 
       - uses: android-actions/setup-android@v4
 
+      # scripts/android_notices.py needs Python 3.11+ (tomllib); ubuntu-22.04 has 3.10.
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Install release NDK
         run: bash scripts/install-android-ndk.sh
 
-      - name: Verify release NDK installation
-        run: '"$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version'
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-apk
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project
+        run: npm run tauri -- android init --ci --skip-targets-install
+
+      - name: Add the Android notices plugin
+        run: bash scripts/add-android-notices.sh
+
+      - name: Build Android APK
+        run: npm run tauri -- android build --ci --apk --target aarch64
+
+      # The same checks as in the release workflow.
+      - name: Check third-party notices in the APK
+        run: |
+          apks=(src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)
+          python3 -I scripts/android_notices.py check "${apks[0]}" --config licenses/android/android-notices.toml \
+            --text-entry assets/licenses/Third-Party-Notices.txt
+          python3 -I scripts/android_notices.py scan "${apks[0]}" --config licenses/android/android-notices.toml \
+            --fetch-from https://dl.google.com/dl/android/maven2 \
+            --fetch-from https://repo.maven.apache.org/maven2
 
   # The Ubuntu/Linux desktop bundle is what the release workflow ships, so build
   # it here too — packaging breakage (a renamed binary, a missing icon, an
@@ -273,6 +315,7 @@ jobs:
           name: linux-bundles
           path: |
             target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 7
@@ -311,10 +354,10 @@ jobs:
             test -s /ui/dist/Third-Party-Notices.txt
           '
 
-  # Repack the same .deb as a Flatpak bundle — identical files under /app,
-  # so this exercises the packaging path without a second toolchain build.
+  # Install the .rpm in clean containers and repack the .deb as a Flatpak
+  # bundle: identical files under /app, without a second toolchain build.
   linux-flatpak:
-    name: Linux Flatpak bundle
+    name: Linux rpm check and Flatpak
     needs: linux-bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -327,10 +370,14 @@ jobs:
           name: linux-bundles
           path: dist/flatpak-deb/
 
+      - name: Install the .rpm on Fedora and openSUSE
+        run: scripts/test-rpm.sh dist/flatpak-deb/rpm/*.rpm
+
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder elfutils
+          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder elfutils \
+            xvfb xauth xdotool dbus
           # Ubuntu 24.04 denies the unprivileged user namespaces bubblewrap
           # (flatpak's sandbox helper) builds in.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true   # absent on kernels without the knob
@@ -343,6 +390,11 @@ jobs:
           [ "${#DEBS[@]}" -eq 1 ] || { echo "::error::expected exactly one .deb in linux-bundles artifact, got ${#DEBS[@]}:" >&2; printf '%s\n' "${DEBS[@]}" >&2; exit 1; }
           DEB="${DEBS[0]}"
           ./scripts/build-flatpak.sh "$DEB"
+
+      # A start without arguments opens the popup, so the script needs no
+      # second start with a command.
+      - name: Start the Flatpak
+        run: scripts/test-flatpak.sh dist/*.flatpak ch.lkmc.copywraith
 
       - name: Checksum and upload Flatpak bundle
         run: |

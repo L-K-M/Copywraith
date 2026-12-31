@@ -128,7 +128,7 @@ Base path: `/api`
 - `DELETE /entries/{id}`
 - `GET /entries/{id}/blob`
 
-Interactive docs are served at `/swagger-ui/`, and OpenAPI JSON is served at `/api-docs/openapi.json`.
+The `/swagger-ui/` page links to the OpenAPI JSON at `/api-docs/openapi.json`.
 
 `GET /entries` supports `limit`, `offset`, `content_type`, `starred_only`, and `search` query parameters.
 
@@ -141,6 +141,35 @@ Server data is stored under `COPYWRAITH_DATA_DIR`:
 - `auth.json` for password verifier and encrypted data key.
 
 Entries are deduplicated by SHA-256 `content_hash`.
+
+### Upgrading an existing password-protected server
+
+On the first authorized request after upgrading (or first unlock), the server
+checks stored data once in the background: rows are encrypted where needed,
+the search index is rebuilt, SQLite `VACUUM` and a WAL truncation remove old
+plaintext remnants, and blobs are encrypted where needed. Expect one longer
+moment for that first request, and make sure the data directory has free disk
+space roughly equal to the size of `copywraith.db` for `VACUUM`. If that space
+is not available, the server logs a warning, keeps serving, and retries after
+the next start. New and migrated blob files get mode `0600` on Unix, so backup
+jobs running as another user may no longer read them. A blob that cannot be
+read is logged once per start and does not block serving.
+
+The upgrade only affects the live data directory. Earlier backups and snapshots
+can still contain plaintext clips and files. Restrict access to them and keep
+a verified, protected backup during the upgrade.
+
+### Upgrading clients with text, markup and file lists
+
+Upgrade the server first. It accepts the old and new identities for HTML, RTF
+and file lists. The client upgrades local identities once on startup. The server
+updates older encrypted rows when a matching clip arrives. IDs, stars and
+timestamps stay attached to the existing clip during migration.
+
+An older client or server can still treat markup or a file list as its literal
+text. An upgraded client keeps a mismatched upload pending. Upgrade both peers
+to keep both versions of a clip. An upgrade cannot recover a clip that an
+older version already discarded as a duplicate.
 
 ## Docker Notes
 

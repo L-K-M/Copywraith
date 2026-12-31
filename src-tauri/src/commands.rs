@@ -1,10 +1,10 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
-#[cfg(target_os = "android")]
-use tauri::Manager;
-
-use crate::models::{EntryForFrontend, Settings};
+use crate::models::{
+    DeletedEntryForFrontend, EntryForFrontend, HistoryExportResult, HistoryImportResult,
+    RetentionLimits, RetentionSummary, SettingsForFrontend, SettingsUpdate, StorageUsage,
+};
 use crate::sync;
 use crate::AppState;
 use copywraith_core::models::ContentType;
@@ -102,6 +102,7 @@ fn project_entry(entry: copywraith_core::models::ClipboardEntry) -> EntryForFron
         created_at: entry.created_at.to_rfc3339(),
         updated_at: entry.updated_at.to_rfc3339(),
         source_app: entry.source_app,
+        approximate_search: false,
     }
 }
 
@@ -113,17 +114,26 @@ pub async fn get_entries(
     starred_only: Option<bool>,
     search: Option<String>,
 ) -> Result<Vec<EntryForFrontend>, String> {
-    let entries = state
+    let result = state
         .storage
-        .get_entries(
+        .get_entries_with_search(
             limit.unwrap_or(50),
             offset.unwrap_or(0),
             starred_only.unwrap_or(false),
             search.as_deref(),
         )
         .map_err(|e| e.to_string())?;
+    let approximate = result.approximate_search;
 
-    Ok(entries.into_iter().map(project_entry).collect())
+    Ok(result
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let mut projected = project_entry(entry);
+            projected.approximate_search = approximate;
+            projected
+        })
+        .collect())
 }
 
 /// Return one entry's complete plain text.
@@ -155,6 +165,37 @@ pub async fn get_entry_text(
     })
 }
 
+fn revealable_plain_text(
+    entry: &copywraith_core::models::ClipboardEntry,
+) -> Result<Option<String>, &'static str> {
+    if !entry.sensitive {
+        return Err("Entry is not marked sensitive on this device");
+    }
+
+    Ok(entry
+        .best_plain_text()
+        .map(|plain| truncate_chars(&plain, ENTRY_TEXT_CHARS).unwrap_or(plain)))
+}
+
+/// Return one sensitive entry's plain text for the open preview only.
+///
+/// This command exists separately from `get_entry_text` so the normal list and
+/// preview path has no accidental way around masking. It is still only a
+/// presentation boundary: pasting always reads the stored plaintext locally.
+#[tauri::command]
+pub async fn reveal_entry_text(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let entry = state
+        .storage
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Entry not found")?;
+
+    revealable_plain_text(&entry).map_err(str::to_string)
+}
+
 #[tauri::command]
 pub async fn get_entry_image(
     state: State<'_, AppState>,
@@ -166,7 +207,7 @@ pub async fn get_entry_image(
         .map_err(|e| e.to_string())?
         .ok_or("Entry not found")?;
 
-    if entry.content_type != ContentType::Image {
+    if entry.sensitive || entry.content_type != ContentType::Image {
         return Ok(None);
     }
 
@@ -177,6 +218,58 @@ pub async fn get_entry_image(
         .map(|data| BASE64.encode(&data));
 
     Ok(image_base64)
+}
+
+/// Return a sensitive image for the open preview only.
+#[tauri::command]
+pub async fn reveal_entry_image(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let entry = state
+        .storage
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Entry not found")?;
+
+    if !entry.sensitive {
+        return Err("Entry is not marked sensitive on this device".to_string());
+    }
+    if entry.content_type != ContentType::Image {
+        return Ok(None);
+    }
+
+    Ok(entry
+        .blob_hash
+        .as_ref()
+        .and_then(|hash| state.storage.get_blob(hash).ok().flatten())
+        .map(|data| BASE64.encode(&data)))
+}
+
+/// Set the device-local sensitivity decision and return the updated projection.
+///
+/// The answer is not synchronized: the server and every other device keep their
+/// own judgement, as do older versions of Copywraith reading the same server.
+#[tauri::command]
+pub async fn set_entry_sensitive(
+    state: State<'_, AppState>,
+    id: String,
+    sensitive: bool,
+) -> Result<EntryForFrontend, String> {
+    if !state
+        .storage
+        .set_sensitive_override(&id, sensitive)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Entry not found".to_string());
+    }
+
+    let entry = state
+        .storage
+        .get_entry(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Entry not found")?;
+    Ok(project_entry(entry))
 }
 
 #[tauri::command]
@@ -198,6 +291,51 @@ pub async fn delete_entry(state: State<'_, AppState>, id: String) -> Result<bool
 }
 
 #[tauri::command]
+pub async fn restore_entry(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.storage.restore_entry(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_deleted_entries(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<DeletedEntryForFrontend>, String> {
+    let entries = state
+        .storage
+        .get_deleted_entries(limit.unwrap_or(100))
+        .map_err(|e| e.to_string())?;
+    Ok(entries
+        .into_iter()
+        .map(|deleted| DeletedEntryForFrontend {
+            entry: project_entry(deleted.entry),
+            deleted_at: deleted.deleted_at.to_rfc3339(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn delete_entry_permanently(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .storage
+        .delete_entry_permanently(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn empty_graveyard(
+    state: State<'_, AppState>,
+    confirmed: Vec<(String, String)>,
+) -> Result<usize, String> {
+    state
+        .storage
+        .empty_graveyard(&confirmed)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn paste_entry(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -215,18 +353,24 @@ pub async fn paste_entry(
             ContentType::Image => {
                 if let Some(hash) = &entry.blob_hash {
                     if let Some(data) = state.storage.get_blob(hash).map_err(|e| e.to_string())? {
-                        paste::write_and_paste_image(&app, &data);
+                        paste::write_and_paste_image(&app, &data, entry.sensitive.into())?;
                     }
                 }
             }
             ContentType::File => {
                 let flavors = entry.resolved_flavors();
-                if let Some(files) = flavors.file_list.as_deref() {
-                    paste::write_and_paste_files(&app, files);
-                }
+                let Some(files) = flavors.file_list.as_deref() else {
+                    return Err("This entry has no files to paste".to_string());
+                };
+                let files = desktop_paste_file_paths(&state.storage, &entry, files)?;
+                paste::write_and_paste_files(&app, &files, entry.sensitive.into())?;
             }
             _ => {
-                paste::write_and_paste_flavors(&app, &entry.resolved_flavors());
+                paste::write_and_paste_flavors(
+                    &app,
+                    &entry.resolved_flavors(),
+                    entry.sensitive.into(),
+                )?;
             }
         }
     }
@@ -238,6 +382,89 @@ pub async fn paste_entry(
     }
 
     Ok(())
+}
+
+/// User-facing error for a relative path with no local blob (for example a
+/// Windows path copied on one computer and pasted on another).
+const FOREIGN_PASTE_FILE_ERROR: &str = "This file is on another device and can't be pasted here.";
+
+/// File paths to put on the clipboard for a desktop paste.
+///
+/// Paths copied from a file manager are already absolute local files. A file
+/// shared from Android stores only its display name and the bytes in the blob
+/// store, so those bytes are copied into the app data folder under a safe file
+/// name and the real path is pasted instead of an invalid relative URI.
+#[cfg(desktop)]
+fn desktop_paste_file_paths(
+    storage: &crate::storage::LocalStorage,
+    entry: &copywraith_core::models::ClipboardEntry,
+    files: &[String],
+) -> Result<Vec<String>, String> {
+    if files
+        .iter()
+        .all(|file| std::path::Path::new(file).is_absolute())
+    {
+        return Ok(files.to_vec());
+    }
+    let Some(hash) = entry.blob_hash.as_deref() else {
+        return Err(FOREIGN_PASTE_FILE_ERROR.to_string());
+    };
+    if files.len() != 1 {
+        return Err("This entry has several files that cannot be pasted together.".to_string());
+    }
+    let name = safe_paste_file_name(&files[0]);
+    let path = storage
+        .materialize_paste_file(hash, &name)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![path.to_string_lossy().into_owned()])
+}
+
+/// A single file name safe to write in the paste-files folder on every desktop.
+///
+/// Rejects path separators and control/bidi characters through
+/// `shared_file_display_name`, replaces characters Windows forbids, trims
+/// trailing spaces and dots, and prefixes Windows reserved device names
+/// (CON, PRN, AUX, NUL, COM1-9, LPT1-9) with an underscore.
+#[cfg(any(desktop, test))]
+fn safe_paste_file_name(display_name: &str) -> String {
+    let name = shared_file_display_name(Some(display_name), std::path::Path::new("shared-file"));
+    let mut safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while safe.ends_with([' ', '.']) {
+        safe.pop();
+    }
+    if safe.is_empty() {
+        safe = "shared-file".to_string();
+    }
+    if is_windows_reserved_name(&safe) {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+#[cfg(any(desktop, test))]
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
 }
 
 #[tauri::command]
@@ -255,7 +482,7 @@ pub async fn paste_entry_plaintext(
     #[cfg(desktop)]
     {
         if let Some(plaintext) = entry.plain_text_for_paste() {
-            paste::write_and_paste_text(&app, &plaintext);
+            paste::write_and_paste_text(&app, &plaintext, entry.sensitive.into())?;
         }
     }
 
@@ -301,9 +528,12 @@ fn write_to_clipboard_mobile(
         return Err("This entry has no text that Android can copy".to_string());
     };
 
-    app.clipboard()
-        .write_text(text)
-        .map_err(|e| format!("Failed to write to clipboard: {}", e))
+    let written = if entry.sensitive {
+        app.clipboard().write_secret(text)
+    } else {
+        app.clipboard().write_text(text)
+    };
+    written.map_err(|e| format!("Failed to write to clipboard: {}", e))
 }
 
 /// Capture the current system clipboard and save it as a new entry.
@@ -325,8 +555,26 @@ pub async fn capture_clipboard(
     #[cfg(mobile)]
     {
         use tauri::Emitter;
+        #[cfg(not(target_os = "android"))]
         use tauri_plugin_clipboard_manager::ClipboardExt;
 
+        #[cfg(target_os = "android")]
+        let text = {
+            use copywraith_share_target::ShareTargetExt;
+
+            let read = app
+                .share_target()
+                .read_clipboard_text()
+                .map_err(|e| format!("Failed to read clipboard: {}", e))?;
+            if read.sensitive {
+                return Ok(false);
+            }
+            if let Some(error) = read.error {
+                return Err(format!("Failed to read clipboard: {error}"));
+            }
+            read.text
+        };
+        #[cfg(not(target_os = "android"))]
         let text = app
             .clipboard()
             .read_text()
@@ -346,7 +594,7 @@ pub async fn capture_clipboard(
             .insert_entry(ContentType::Text, &flavors, None, &content_hash, None)
         {
             Ok(Some(entry)) => {
-                let _ = app.emit("clipboard-updated", entry.clone());
+                let _ = app.emit("clipboard-updated", ());
                 // Trigger background sync for the new entry
                 let sync = state.sync_client.clone();
                 let storage = state.storage.clone();
@@ -361,14 +609,16 @@ pub async fn capture_clipboard(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug, serde::Deserialize)]
 struct PendingShareBatch {
     #[serde(default)]
     items: Vec<PendingShareItem>,
+    #[serde(default)]
+    rejected: Vec<RejectedShareItem>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug, serde::Deserialize)]
 struct PendingShareItem {
     #[serde(rename = "type")]
@@ -385,10 +635,28 @@ struct PendingShareItem {
     source_app: Option<String>,
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, serde::Deserialize)]
+struct RejectedShareItem {
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// A shared file the Android plugin could not stage, shown to the user after
+/// importing the rest of the batch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RejectedShare {
+    pub file_name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct ImportPendingSharesResult {
     pub imported: usize,
     pub skipped: usize,
+    pub rejected: Vec<RejectedShare>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -442,6 +710,7 @@ pub async fn import_pending_shares(
         Ok(ImportPendingSharesResult {
             imported: 0,
             skipped: 0,
+            rejected: Vec::new(),
         })
     }
 
@@ -477,28 +746,28 @@ pub async fn import_pending_shares(
 
         let mut imported = 0usize;
         let mut skipped = 0usize;
+        let mut rejected = Vec::new();
 
-        let entries = match std::fs::read_dir(&pending_dir) {
-            Ok(entries) => entries,
+        let paths = match pending_share_batch_paths(&pending_dir) {
+            Ok(paths) => paths,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ImportPendingSharesResult { imported, skipped });
+                return Ok(ImportPendingSharesResult {
+                    imported,
+                    skipped,
+                    rejected,
+                });
             }
             Err(e) => return Err(e.to_string()),
         };
 
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-
+        for path in paths {
             match import_pending_share_file(&app, &state, &path) {
-                Ok((new_imports, new_skips, had_item_error)) => {
-                    imported += new_imports;
-                    skipped += new_skips;
+                Ok(result) => {
+                    imported += result.imported;
+                    skipped += result.skipped;
+                    rejected.extend(result.rejected);
 
-                    if had_item_error {
+                    if result.had_item_error {
                         move_failed_share_batch(&path, &failed_dir);
                     } else if let Err(e) = std::fs::remove_file(&path) {
                         // Leave it pending so cleanup is retried. Re-import is
@@ -518,7 +787,11 @@ pub async fn import_pending_shares(
             let _ = app.emit("clipboard-updated", ());
         }
 
-        Ok(ImportPendingSharesResult { imported, skipped })
+        Ok(ImportPendingSharesResult {
+            imported,
+            skipped,
+            rejected,
+        })
     }
 }
 
@@ -555,6 +828,11 @@ pub async fn has_pending_shares(
 
         let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let pending_dir = data_dir.join("pending-shares");
+        let _ = cleanup_expired_failed_shares(
+            &pending_dir.join("failed"),
+            &pending_dir.join("files"),
+            chrono::Utc::now().timestamp_millis(),
+        );
         let has_pending_file = std::fs::read_dir(&pending_dir)
             .ok()
             .map(|entries| {
@@ -573,23 +851,81 @@ pub async fn has_pending_shares(
     }
 }
 
+/// Share batch files in the order they were staged. Batch names start with
+/// the staging timestamp, so sorting by name keeps separate shares in order
+/// instead of the filesystem's `read_dir` order.
+#[cfg(any(target_os = "android", test))]
+fn pending_share_batch_paths(
+    pending_dir: &std::path::Path,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(pending_dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(paths)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_pending_share_batch(data: &str) -> anyhow::Result<PendingShareBatch> {
+    Ok(serde_json::from_str(data)?)
+}
+
+/// Normalise rejected entries from a staged batch before showing them. The
+/// names come from the sending app's provider, so they go through the same
+/// final-component sanitising as imported file names; unknown reasons fall
+/// back to a generic one instead of reaching the UI verbatim.
+#[cfg(any(target_os = "android", test))]
+fn normalize_rejected_shares(items: &[RejectedShareItem]) -> Vec<RejectedShare> {
+    items
+        .iter()
+        .map(|item| {
+            let file_name = shared_file_display_name(
+                item.file_name.as_deref(),
+                std::path::Path::new("shared-file"),
+            );
+            let reason = match item.reason.as_deref() {
+                Some("too_large") => "too_large",
+                Some("unreadable") => "unreadable",
+                _ => "unknown",
+            };
+            RejectedShare {
+                file_name,
+                reason: reason.to_string(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+struct PendingShareImport {
+    imported: usize,
+    skipped: usize,
+    had_item_error: bool,
+    rejected: Vec<RejectedShare>,
+}
+
 #[cfg(target_os = "android")]
 fn import_pending_share_file(
     app: &tauri::AppHandle,
     state: &State<'_, AppState>,
     path: &std::path::Path,
-) -> anyhow::Result<(usize, usize, bool)> {
+) -> anyhow::Result<PendingShareImport> {
     let data = std::fs::read_to_string(path)?;
-    let batch: PendingShareBatch = serde_json::from_str(&data)?;
+    let batch = parse_pending_share_batch(&data)?;
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut had_item_error = false;
+    let rejected = normalize_rejected_shares(&batch.rejected);
 
     for item in batch.items {
         match import_pending_share_item(state, &item) {
             Ok(Some(entry)) => {
                 imported += 1;
-                let _ = app.emit("clipboard-updated", &entry);
+                let _ = app.emit("clipboard-updated", ());
                 let sync = state.sync_client.clone();
                 let storage = state.storage.clone();
                 tauri::async_runtime::spawn(async move {
@@ -605,7 +941,12 @@ fn import_pending_share_file(
         }
     }
 
-    Ok((imported, skipped, had_item_error))
+    Ok(PendingShareImport {
+        imported,
+        skipped,
+        had_item_error,
+        rejected,
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -621,6 +962,171 @@ fn move_failed_share_batch(path: &std::path::Path, failed_dir: &std::path::Path)
             target,
             e
         );
+    }
+}
+
+/// How long a failed share batch and its staged files are kept before the
+/// next pending-share check removes them.
+#[cfg(any(target_os = "android", test))]
+const FAILED_SHARE_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, serde::Deserialize)]
+struct ArchivedShareBatch {
+    #[serde(default)]
+    items: Vec<ArchivedShareItem>,
+    #[serde(default)]
+    created_at: Option<i64>,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, serde::Deserialize)]
+struct ArchivedShareItem {
+    #[serde(default)]
+    stored_path: Option<String>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn file_modified_ms(path: &std::path::Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(elapsed.as_millis()).ok()
+}
+
+/// Remove failed share batches older than a day and the staged files they
+/// reference.
+///
+/// A failed batch used to stay in `pending-shares/failed` with its files
+/// (up to 64 MiB each) forever. Only files inside `pending-shares/files` are
+/// removed, so a hand-edited or corrupt archive cannot delete anything else.
+#[cfg(any(target_os = "android", test))]
+fn cleanup_expired_failed_shares(
+    failed_dir: &std::path::Path,
+    files_dir: &std::path::Path,
+    now_ms: i64,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(failed_dir) else {
+        return 0;
+    };
+    let canonical_files = std::fs::canonicalize(files_dir).ok();
+    let mut removed = 0usize;
+
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(data) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(batch) = serde_json::from_str::<ArchivedShareBatch>(&data) else {
+            continue;
+        };
+        let Some(archived_at) = batch.created_at.or_else(|| file_modified_ms(&path)) else {
+            continue;
+        };
+        if now_ms.saturating_sub(archived_at) < FAILED_SHARE_RETENTION_MS {
+            continue;
+        }
+
+        if let Some(canonical_files) = &canonical_files {
+            for item in &batch.items {
+                let Some(stored_path) = item.stored_path.as_deref() else {
+                    continue;
+                };
+                let Ok(canonical) = std::fs::canonicalize(stored_path) else {
+                    continue;
+                };
+                if !canonical.starts_with(canonical_files) {
+                    continue;
+                }
+                if let Err(e) = std::fs::remove_file(&canonical) {
+                    log::warn!(
+                        "Failed to remove staged Android share file {:?}: {}",
+                        canonical,
+                        e
+                    );
+                }
+            }
+        }
+
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) => log::warn!(
+                "Failed to remove old failed Android share batch {:?}: {}",
+                path,
+                e
+            ),
+        }
+    }
+
+    removed
+}
+
+#[cfg(test)]
+mod share_cleanup_tests {
+    use super::{cleanup_expired_failed_shares, FAILED_SHARE_RETENTION_MS};
+
+    fn now_ms() -> i64 {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(elapsed.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn expired_failed_batches_release_their_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = dir.path().join("failed");
+        let files = dir.path().join("files");
+        let outside = dir.path().join("outside.bin");
+        std::fs::create_dir_all(&failed).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(&outside, b"keep").unwrap();
+
+        let old_file = files.join("1-old.mov");
+        let new_file = files.join("2-new.mov");
+        std::fs::write(&old_file, b"old").unwrap();
+        std::fs::write(&new_file, b"new").unwrap();
+        let now = now_ms();
+
+        let old_batch = failed.join("old.json");
+        let old_data = serde_json::json!({
+            "items": [
+                {"type": "file", "stored_path": old_file.to_string_lossy()},
+                {"type": "file", "stored_path": outside.to_string_lossy()}
+            ],
+            "created_at": now - FAILED_SHARE_RETENTION_MS - 1000
+        });
+        std::fs::write(&old_batch, serde_json::to_string(&old_data).unwrap()).unwrap();
+
+        let new_batch = failed.join("new.json");
+        let new_data = serde_json::json!({
+            "items": [{"type": "file", "stored_path": new_file.to_string_lossy()}],
+            "created_at": now
+        });
+        std::fs::write(&new_batch, serde_json::to_string(&new_data).unwrap()).unwrap();
+
+        assert_eq!(cleanup_expired_failed_shares(&failed, &files, now), 1);
+        assert!(!old_file.exists());
+        assert!(!old_batch.exists());
+        assert!(outside.exists());
+        assert!(new_file.exists());
+        assert!(new_batch.exists());
+    }
+
+    #[test]
+    fn a_fresh_failed_batch_without_a_timestamp_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = dir.path().join("failed");
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(&failed).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let batch = failed.join("fresh.json");
+        std::fs::write(&batch, r#"{"items":[]}"#).unwrap();
+
+        assert_eq!(cleanup_expired_failed_shares(&failed, &files, now_ms()), 0);
+        assert!(batch.exists());
     }
 }
 
@@ -727,7 +1233,7 @@ fn import_pending_file_share(
 /// entry's file list, which a desktop paste turns into a `file://` path. Only a
 /// final path component is kept, so a hostile name such as
 /// `/Users/alice/.ssh/id_rsa` cannot aim a desktop paste at a real file.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", desktop, test))]
 fn shared_file_display_name(raw: Option<&str>, stored_path: &std::path::Path) -> String {
     raw.and_then(|name| name.rsplit(['/', '\\']).next())
         .map(str::trim)
@@ -749,19 +1255,33 @@ fn shared_file_display_name(raw: Option<&str>, stored_path: &std::path::Path) ->
 
 /// Bidirectional overrides can make `photo\u{202E}gpj.exe` display as
 /// `photoexe.jpg`, disguising a file's real extension.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", desktop, test))]
 fn is_bidi_override(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Automatic,
+    Manual,
+}
+
 #[tauri::command]
 pub async fn sync_now(
+    mode: SyncMode,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<sync::PullSyncResult, String> {
     let storage = state.storage.clone();
     let sync_client = state.sync_client.clone();
     let configured_endpoint = sync::first_configured_endpoint(&storage);
+
+    // Sync Now retries clips the server refused earlier, so a fixed server
+    // limit or a corrected clip is picked up without waiting for a change.
+    if matches!(mode, SyncMode::Manual) {
+        storage.clear_push_errors().map_err(|e| e.to_string())?;
+    }
 
     let _ = app.emit(
         "sync-endpoint-status",
@@ -775,74 +1295,54 @@ pub async fn sync_now(
         "sync-endpoint-status",
         sync::checking_status_for_configured_endpoint(
             configured_endpoint.as_ref(),
-            "Pushing local unsynced entries to the server.",
+            "Pushing local unsynced entries and pulling remote ones.",
         ),
     );
 
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        sync_client.sync_unsynced_entries(&storage),
-    )
-    .await
-    .is_err()
-    {
-        let status = configured_endpoint
-            .as_ref()
-            .map(|endpoint| {
-                sync::SyncEndpointStatus::unreachable_endpoint(
-                    endpoint,
-                    "Timed out while pushing local unsynced entries.",
-                )
-            })
-            .unwrap_or_else(|| sync::checking_status(&storage, "No configured server endpoint."));
-        let _ = app.emit("sync-endpoint-status", &status);
-        return Ok(sync::PullSyncResult {
-            pulled: 0,
-            endpoint_status: status,
-        });
-    }
-
-    let _ = app.emit(
-        "sync-endpoint-status",
-        sync::checking_status_for_configured_endpoint(
-            configured_endpoint.as_ref(),
-            "Pulling remote entries from the server.",
-        ),
-    );
-
-    let pull_result = tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        sync_client.pull_new_entries(&storage),
-    )
-    .await;
+    // Push and pull run side by side: a slow upload must not stop remote
+    // entries from being pulled in the same manual sync.
+    let push_future = async {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            sync_client.sync_unsynced_entries(&storage),
+        )
+        .await
+        {
+            Err(_) => Some("Local entries were still uploading when the push timed out."),
+            Ok(sync::PushBatchOutcome::AlreadyRunning) => {
+                Some("Local entries are still uploading in the background.")
+            }
+            Ok(sync::PushBatchOutcome::Ran) => None,
+        }
+    };
+    // No fixed outer deadline for the pull: each request already has a deadline
+    // sized to what it transfers and a stall timeout, and a long pull keeps its
+    // progress page by page. Cancelling it at a fixed time made a large
+    // history impossible to finish. Waiting for a pull already running in the
+    // background loop also no longer turns into a timeout.
+    let (push_note, pull_result) = tokio::join!(push_future, async {
+        match mode {
+            SyncMode::Manual => sync_client.pull_new_entries_retrying_all(&storage).await,
+            SyncMode::Automatic => sync_client.pull_new_entries(&storage).await,
+        }
+    });
 
     match pull_result {
-        Err(_) => {
-            let status = configured_endpoint
-                .as_ref()
-                .map(|endpoint| {
-                    sync::SyncEndpointStatus::unreachable_endpoint(
-                        endpoint,
-                        "Timed out while pulling remote entries.",
-                    )
-                })
-                .unwrap_or_else(|| {
-                    sync::checking_status(&storage, "No configured server endpoint.")
-                });
-            let _ = app.emit("sync-endpoint-status", &status);
-            Ok(sync::PullSyncResult {
-                pulled: 0,
-                endpoint_status: status,
-            })
-        }
-        Ok(Ok(result)) => {
+        Ok(mut result) => {
+            if let Some(note) = push_note {
+                result.endpoint_status.message =
+                    Some(match result.endpoint_status.message.take() {
+                        Some(existing) => format!("{existing} {note}"),
+                        None => note.to_string(),
+                    });
+            }
             let _ = app.emit("sync-endpoint-status", &result.endpoint_status);
             if result.pulled > 0 {
                 let _ = app.emit("clipboard-updated", ());
             }
             Ok(result)
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             let fallback_status = configured_endpoint
                 .as_ref()
                 .map(|endpoint| {
@@ -935,15 +1435,9 @@ pub async fn set_shizuku_clipboard_enabled(
     #[cfg(target_os = "android")]
     {
         use copywraith_share_target::ShareTargetExt;
-        let settings = state.storage.get_settings();
-        let config = copywraith_share_target::ShizukuClipboardConfig {
-            server_url_primary: settings.server_url_primary,
-            server_url_fallback: settings.server_url_fallback,
-            api_key: settings.api_key,
-        };
 
         let status = if enabled {
-            app.share_target().start_shizuku_clipboard_listener(config)
+            app.share_target().start_shizuku_clipboard_listener()
         } else {
             app.share_target().stop_shizuku_clipboard_listener()
         }
@@ -984,17 +1478,240 @@ pub async fn get_platform() -> String {
 }
 
 #[tauri::command]
-pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
-    Ok(state.storage.get_settings())
+pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsForFrontend, String> {
+    let mut settings = SettingsForFrontend::from(&state.storage.get_settings());
+    settings.server_url_primary = crate::sync::strip_url_credentials(&settings.server_url_primary);
+    settings.server_url_fallback =
+        crate::sync::strip_url_credentials(&settings.server_url_fallback);
+    Ok(settings)
+}
+
+const HISTORY_IMPORT_TEMP_PREFIX: &str = "history-import-";
+
+fn ensure_owner_only_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Remove temporary slice-upload files left by an abandoned or crashed import.
+pub fn cleanup_history_import_temp_files(data_dir: &std::path::Path) {
+    let imports = data_dir.join("imports");
+    let Ok(entries) = std::fs::read_dir(&imports) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(name) = name.to_str() {
+            if name.starts_with(HISTORY_IMPORT_TEMP_PREFIX) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn valid_history_import_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 64 && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn history_import_path(app: &tauri::AppHandle, token: &str) -> Result<std::path::PathBuf, String> {
+    if !valid_history_import_token(token) {
+        return Err("Invalid history import token".to_string());
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(data_dir
+        .join("imports")
+        .join(format!("{HISTORY_IMPORT_TEMP_PREFIX}{token}.jsonl.tmp")))
 }
 
 #[tauri::command]
-pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
-    let previous = state.storage.get_settings();
+pub async fn export_history(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    include_sensitive: bool,
+) -> Result<HistoryExportResult, String> {
+    use std::io::{BufWriter, Write};
+
+    let target_dir = match app.path().download_dir() {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dir
+        }
+        Err(_) => {
+            let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            let dir = data_dir.join("exports");
+            ensure_owner_only_dir(&dir)?;
+            dir
+        }
+    };
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let path = target_dir.join(format!(
+        "copywraith-history-{}-{}.jsonl",
+        stamp,
+        ulid::Ulid::generate()
+    ));
+    let temp_path = target_dir.join(format!(
+        ".copywraith-history-{}.tmp",
+        ulid::Ulid::generate()
+    ));
+
+    let write_result = (|| -> Result<crate::storage::HistoryExportSummary, String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temp_path).map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::new(file);
+        let summary = state
+            .storage
+            .export_history_to_writer(&mut writer, include_sensitive)
+            .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let file = writer.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+        Ok(summary)
+    })();
+    let summary = match write_result {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("Could not write the export file: {}", error));
+        }
+    };
+
+    Ok(HistoryExportResult {
+        path: path.to_string_lossy().into_owned(),
+        entries: summary.entries,
+        blobs: summary.blobs,
+        left_out_missing: summary.left_out_missing,
+        bytes: summary.bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn begin_history_import(app: tauri::AppHandle) -> Result<String, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    cleanup_history_import_temp_files(&data_dir);
+    let imports = data_dir.join("imports");
+    ensure_owner_only_dir(&imports)?;
+    let token = ulid::Ulid::generate().to_string();
+    let path = imports.join(format!("{HISTORY_IMPORT_TEMP_PREFIX}{token}.jsonl.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+#[tauri::command]
+pub async fn append_history_import_chunk(
+    app: tauri::AppHandle,
+    token: String,
+    chunk: String,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let path = history_import_path(&app, &token)?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Import upload is no longer available: {}", e))?;
+    file.write_all(chunk.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_history_import(app: tauri::AppHandle, token: String) -> Result<bool, String> {
+    let path = history_import_path(&app, &token)?;
+    Ok(std::fs::remove_file(path).is_ok())
+}
+
+#[tauri::command]
+pub async fn import_history(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<HistoryImportResult, String> {
+    let path = history_import_path(&app, &token)?;
+    if !path.exists() {
+        return Err("The uploaded history file is no longer available".to_string());
+    }
+    let result = state.storage.import_history_file(&path);
+    let _ = std::fs::remove_file(&path);
+    let result = result.map_err(|e| e.to_string())?;
+    if result.imported > 0 {
+        state.sync_client.request_sync();
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_storage_usage(state: State<'_, AppState>) -> Result<StorageUsage, String> {
+    state.storage.storage_usage().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn preview_retention(
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+    server_configured: Option<bool>,
+) -> Result<RetentionSummary, String> {
     state
         .storage
-        .save_settings(&settings)
-        .map_err(|e| e.to_string())?;
+        .preview_retention_with_server_state_at(chrono::Utc::now(), &limits, server_configured)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_retention(
+    preview_id: String,
+    state: State<'_, AppState>,
+    limits: RetentionLimits,
+) -> Result<RetentionSummary, String> {
+    state
+        .storage
+        .apply_preview(&limits, &preview_id, None)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    settings: SettingsUpdate,
+    preview_id: Option<String>,
+) -> Result<crate::models::UpdateSettingsResult, String> {
+    let previous = state.storage.get_settings();
+    let settings = settings.apply_to(&previous);
+    sync::validate_settings_urls(&settings)?;
+    let limits = settings.retention_limits();
+    if limits.is_disabled() {
+        state
+            .storage
+            .save_settings(&settings)
+            .map_err(|e| e.to_string())?;
+    } else {
+        let preview = preview_id
+            .as_deref()
+            .ok_or("Preview cleanup before saving history limits.")?;
+        state
+            .storage
+            .apply_preview(&limits, preview, Some(&settings))
+            .map_err(|e| e.to_string())?;
+    }
 
     // Against a different server the old watermark would hide every entry
     // older than it. Re-walking is safe because ingestion is idempotent.
@@ -1005,11 +1722,27 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // install its watermark against the new one, with no reset left to clear it.
     if sync::server_endpoints_changed(&previous, &settings) {
         state.sync_client.reset_pull_cursor(&state.storage);
+        if let Err(error) = state.storage.clear_push_errors() {
+            log::warn!("Failed to clear refused push errors after server change: {error}");
+        }
     }
 
-    Ok(())
+    // The desktop registers the new shortcuts here, so that one the system
+    // refuses can be replaced before this call answers.
+    #[cfg(desktop)]
+    {
+        crate::shortcuts::register_saved(&app, &state.storage, &settings, &previous)
+    }
+
+    #[cfg(mobile)]
+    {
+        Ok(crate::models::UpdateSettingsResult::default())
+    }
 }
 
+/// Register the saved shortcuts again. `update_settings` already does this
+/// after it saves, so this is only needed after the stored Settings changed
+/// some other way.
 #[tauri::command]
 pub async fn reregister_shortcuts(
     #[allow(unused_variables)] app: tauri::AppHandle,
@@ -1040,6 +1773,7 @@ pub async fn get_shortcut_status(
         mechanism: "unsupported".to_string(),
         message: "Global shortcuts are desktop-only.".to_string(),
         commands: Vec::new(),
+        bindings: Vec::new(),
     };
 
     #[cfg(target_os = "linux")]
@@ -1061,6 +1795,24 @@ pub async fn hide_popup(app: tauri::AppHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Count of clips the server refused as too large and for other reasons.
+#[derive(Debug, serde::Serialize)]
+pub struct RefusedPushCounts {
+    pub too_large: usize,
+    pub refused: usize,
+}
+
+#[tauri::command]
+pub async fn get_refused_push_counts(
+    state: State<'_, AppState>,
+) -> Result<RefusedPushCounts, String> {
+    let (too_large, refused) = state
+        .storage
+        .push_error_counts()
+        .map_err(|e| e.to_string())?;
+    Ok(RefusedPushCounts { too_large, refused })
 }
 
 /// Event emitted whenever capture is paused or resumed.
@@ -1114,7 +1866,10 @@ fn set_capture_pause(
 
 #[cfg(test)]
 mod tests {
-    use super::{project_entry, truncate_chars, LIST_FULL_TEXT_CHARS, LIST_PREVIEW_CHARS};
+    use super::{
+        normalize_rejected_shares, parse_pending_share_batch, pending_share_batch_paths,
+        project_entry, truncate_chars, RejectedShare, LIST_FULL_TEXT_CHARS, LIST_PREVIEW_CHARS,
+    };
     use copywraith_core::models::ClipboardEntry;
 
     fn char_len(text: &str) -> usize {
@@ -1171,12 +1926,30 @@ mod tests {
 
         let projected = project_entry(entry);
 
-        assert!(!projected.preview.contains(&"9".repeat(10)));
-        let full_text = projected.full_text.expect("a mask is still shown");
-        assert!(!full_text.contains(&"9".repeat(10)));
+        // The mask reveals the endpoints, hides the middle with one star per
+        // hidden character, and stays bounded by the preview length.
+        let expected = format!("sk-9{}9999", "*".repeat(LIST_PREVIEW_CHARS - 8));
+        assert_eq!(projected.preview, expected);
+        let full_text = projected.full_text.as_ref().expect("a mask is still shown");
+        assert_eq!(full_text, &expected);
+        assert!(!serde_json::to_string(&projected).unwrap().contains(&secret));
         // A mask is already bounded, so there is nothing more to fetch — the
         // dialog must not call get_entry_text and expect the real value.
         assert!(!projected.full_text_truncated);
+    }
+
+    #[test]
+    fn revealing_requires_the_effective_sensitive_state() {
+        let secret = "password=hunter2".to_string();
+        let mut entry = ClipboardEntry::new_text(secret.clone());
+        entry.sensitive = true;
+        assert_eq!(
+            super::revealable_plain_text(&entry).unwrap().as_deref(),
+            Some(secret.as_str())
+        );
+
+        entry.sensitive = false;
+        assert!(super::revealable_plain_text(&entry).is_err());
     }
 
     #[test]
@@ -1238,5 +2011,233 @@ mod tests {
         assert_eq!(projected.preview, "[Image]");
         assert!(projected.full_text.is_none());
         assert!(!projected.full_text_truncated);
+    }
+
+    #[test]
+    fn share_batches_written_before_rejected_entries_still_parse() {
+        let batch = parse_pending_share_batch(
+            r#"{"items":[{"type":"file","text":"a note","mime_type":"text/plain","file_name":"notes.txt","stored_path":"/data/notes.txt","source_app":"Notes"}],"created_at":123}"#,
+        )
+        .unwrap();
+
+        assert_eq!(batch.items.len(), 1);
+        let item = &batch.items[0];
+        assert_eq!(item.item_type, "file");
+        assert_eq!(item.text.as_deref(), Some("a note"));
+        assert_eq!(item.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(item.file_name.as_deref(), Some("notes.txt"));
+        assert_eq!(item.stored_path.as_deref(), Some("/data/notes.txt"));
+        assert_eq!(item.source_app.as_deref(), Some("Notes"));
+        assert!(batch.rejected.is_empty());
+    }
+
+    #[test]
+    fn batches_with_rejected_entries_still_read_in_the_previous_batch_shape() {
+        // The release before skipped-file reporting only knew `items`; serde
+        // ignores unknown fields, so a new batch still imports its items there.
+        #[derive(serde::Deserialize)]
+        struct PreviousPendingShareBatch {
+            #[serde(default)]
+            items: Vec<PreviousPendingShareItem>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PreviousPendingShareItem {
+            #[serde(rename = "type")]
+            item_type: String,
+            #[serde(default)]
+            text: Option<String>,
+        }
+
+        let previous: PreviousPendingShareBatch = serde_json::from_str(
+            r#"{"items":[{"type":"text","text":"kept"}],"rejected":[{"file_name":"big.mov","reason":"too_large"}],"created_at":1}"#,
+        )
+        .unwrap();
+
+        assert_eq!(previous.items.len(), 1);
+        assert_eq!(previous.items[0].item_type, "text");
+        assert_eq!(previous.items[0].text.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn rejected_share_entries_are_sanitised_and_known_reasons_kept() {
+        let batch = parse_pending_share_batch(
+            r#"{"items":[],"rejected":[
+                {"file_name":"holiday.mp4","reason":"too_large"},
+                {"file_name":"/Users/alice/secret/notes.txt","reason":"unreadable"},
+                {"file_name":"photo\u202Egpj.exe","reason":"something_new"},
+                {"reason":""}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalize_rejected_shares(&batch.rejected),
+            vec![
+                RejectedShare {
+                    file_name: "holiday.mp4".to_string(),
+                    reason: "too_large".to_string(),
+                },
+                RejectedShare {
+                    file_name: "notes.txt".to_string(),
+                    reason: "unreadable".to_string(),
+                },
+                RejectedShare {
+                    file_name: "shared-file".to_string(),
+                    reason: "unknown".to_string(),
+                },
+                RejectedShare {
+                    file_name: "shared-file".to_string(),
+                    reason: "unknown".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_share_batches_import_in_staged_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["200-b.json", "100-a.json", "notes.txt", "300-c.json"] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+
+        let names: Vec<String> = pending_share_batch_paths(dir.path())
+            .unwrap()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(names, vec!["100-a.json", "200-b.json", "300-c.json"]);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn shared_file_entry_is_materialised_under_data_for_desktop_paste() {
+        use super::desktop_paste_file_paths;
+        use crate::storage::LocalStorage;
+        use copywraith_core::content::hash_bytes;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(data_dir.path()).unwrap();
+        let bytes = b"%PDF-1.7 invented shared file";
+        let hash = hash_bytes(bytes);
+        let flavors = ClipboardFlavors {
+            file_list: Some(vec!["report: 2026?.pdf".into()]),
+            ..Default::default()
+        };
+        let content_hash = flavors.payload_hash(ContentType::File, Some(&hash));
+        let entry = storage
+            .insert_entry(
+                ContentType::File,
+                &flavors,
+                Some(bytes),
+                &content_hash,
+                Some("Android share sheet"),
+            )
+            .unwrap()
+            .unwrap();
+
+        let paths =
+            desktop_paste_file_paths(&storage, &entry, &["report: 2026?.pdf".into()]).unwrap();
+        assert_eq!(paths.len(), 1);
+        let path = std::path::Path::new(&paths[0]);
+        assert!(path.is_absolute());
+        assert!(path.starts_with(data_dir.path().join("paste-files").join(&hash)));
+        assert_eq!(path.file_name().unwrap(), "report_ 2026_.pdf");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+
+        let unchanged = desktop_paste_file_paths(
+            &storage,
+            &entry,
+            &["/Users/example/Documents/real.pdf".into()],
+        )
+        .unwrap();
+        assert_eq!(unchanged, ["/Users/example/Documents/real.pdf"]);
+    }
+
+    #[test]
+    fn safe_paste_file_names_cannot_escape_and_prefix_windows_devices() {
+        use super::safe_paste_file_name;
+
+        assert_eq!(
+            safe_paste_file_name("../../secret/report.pdf"),
+            "report.pdf"
+        );
+        for (raw, expected) in [
+            ("CON", "_CON"),
+            ("con.txt", "_con.txt"),
+            ("PRN.pdf", "_PRN.pdf"),
+            ("aux.tar.gz", "_aux.tar.gz"),
+            ("NUL", "_NUL"),
+            ("COM1", "_COM1"),
+            ("com9.log", "_com9.log"),
+            ("LPT1.txt", "_LPT1.txt"),
+            ("lpt9", "_lpt9"),
+            ("COM0.txt", "COM0.txt"),
+            ("LPT10.txt", "LPT10.txt"),
+            ("report: 2026?.pdf", "report_ 2026_.pdf"),
+        ] {
+            assert_eq!(safe_paste_file_name(raw), expected, "{raw}");
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn a_foreign_path_without_a_blob_says_it_is_on_another_device() {
+        use super::{desktop_paste_file_paths, FOREIGN_PASTE_FILE_ERROR};
+        use crate::storage::LocalStorage;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(data_dir.path()).unwrap();
+        for files in [
+            vec!["C:\\Users\\me\\report.pdf".to_string()],
+            vec!["C:\\a.txt".to_string(), "C:\\b.txt".to_string()],
+        ] {
+            let flavors = ClipboardFlavors {
+                file_list: Some(files.clone()),
+                ..Default::default()
+            };
+            let content_hash = flavors.payload_hash(ContentType::File, None);
+            let entry = storage
+                .insert_entry(ContentType::File, &flavors, None, &content_hash, None)
+                .unwrap()
+                .unwrap();
+            let error = desktop_paste_file_paths(&storage, &entry, &files).unwrap_err();
+            assert_eq!(error, FOREIGN_PASTE_FILE_ERROR);
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn a_shared_file_entry_with_missing_blob_reports_it() {
+        use super::desktop_paste_file_paths;
+        use crate::storage::LocalStorage;
+        use copywraith_core::content::hash_bytes;
+        use copywraith_core::models::{ClipboardFlavors, ContentType};
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(data_dir.path()).unwrap();
+        let bytes = b"gone";
+        let hash = hash_bytes(bytes);
+        let flavors = ClipboardFlavors {
+            file_list: Some(vec!["gone.txt".into()]),
+            ..Default::default()
+        };
+        let content_hash = flavors.payload_hash(ContentType::File, Some(&hash));
+        let entry = storage
+            .insert_entry(
+                ContentType::File,
+                &flavors,
+                Some(bytes),
+                &content_hash,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(data_dir.path().join("blobs").join(&hash)).unwrap();
+
+        let error = desktop_paste_file_paths(&storage, &entry, &["gone.txt".into()]).unwrap_err();
+        assert!(error.contains("missing from local storage"), "{error}");
     }
 }

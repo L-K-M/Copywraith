@@ -1,16 +1,17 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
+	import { onBackButtonPress } from '@tauri-apps/api/app';
 	import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-	import { TitleBar, Notification, ErrorBanner, ModalDialog, ProgressBar } from '@lkmc/system7-ui';
-	import { WindowManager, WindowActivitySource } from '$lib/windowManager';
-	import { windowFocused } from '$lib/util/windowState';
-	import { notifications } from '$lib/util/notifications';
-	import { platform, isMobile } from '$lib/util/platform';
+	import { TitleBar, Notification, ErrorBanner, ModalDialog, ProgressBar, Button } from '@lkmc/system7-ui';
+	import { WindowManager, WindowActivitySource } from '#lib/windowManager.ts';
+	import { windowFocused } from '#lib/util/windowState.ts';
+	import { notifications } from '#lib/util/notifications.ts';
+	import { platform, isMobile } from '#lib/util/platform.ts';
 	import {
 		setSyncEndpointStatus,
 		type SyncEndpointStatusInput
-	} from '$lib/util/syncStatusStore';
+	} from '#lib/util/syncStatusStore.ts';
 	import {
 		loadEntries,
 		moveSelection,
@@ -24,17 +25,35 @@
 		pasteEntryAt,
 		pasteEntryPlaintext,
 		toggleStar,
-		deleteEntry
-	} from '$lib/util/clipboardStore';
-	import { isModKey, resolveShortcut, type ShortcutAction } from '$lib/util/keyboard';
-	import { notify } from '$lib/util/notifications';
-	import { TauriService } from '$lib/tauri';
+		deleteEntry,
+		resetSearchForPopup
+	} from '#lib/util/clipboardStore.ts';
+	import {
+		isModKey,
+		resolveShortcut,
+		isArrowKeyControl,
+		isInteractiveControl,
+		isTextEditingTarget,
+		isTypeToFilterKey,
+		type ShortcutAction
+	} from '#lib/util/keyboard.ts';
+	import { resolveBackAction } from '#lib/util/androidBack.ts';
+	import {
+		nextMobileRefreshFinishedAt,
+		planMobileRefresh,
+		type MobileRefreshSource
+	} from '#lib/util/mobileRefresh.ts';
+	import { notify } from '#lib/util/notifications.ts';
+	import { summarizeShareImport } from '#lib/util/shareImport.ts';
+	import { TauriService } from '#lib/tauri.ts';
 
-	import FilterBar from '$lib/components/FilterBar.svelte';
-	import EntryList from '$lib/components/EntryList.svelte';
-	import EntryPreview from '$lib/components/EntryPreview.svelte';
-	import StatusBar from '$lib/components/StatusBar.svelte';
-	import SettingsDialog from '$lib/components/SettingsDialog.svelte';
+	import FilterBar from '#lib/components/FilterBar.svelte';
+	import EntryList from '#lib/components/EntryList.svelte';
+	import EntryPreview from '#lib/components/EntryPreview.svelte';
+	import StatusBar from '#lib/components/StatusBar.svelte';
+	import UndoDeleteBar from '#lib/components/UndoDeleteBar.svelte';
+	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
+	import ShortcutsDialog from '#lib/components/ShortcutsDialog.svelte';
 
 	const appWindow = getCurrentWindow();
 	const windowManager = new WindowManager();
@@ -44,8 +63,11 @@
 	// While Cmd (macOS) or Ctrl is held, the first rows show their quick-paste digit.
 	let quickKeysVisible = $state(false);
 	let showSettings = $state(false);
+	let showShortcuts = $state(false);
+	let syncDetailsOpen = $state(false);
 	let errorMessage = $state('');
 	let filterBar: FilterBar | undefined = $state();
+	let settingsDialog: SettingsDialog | undefined = $state();
 	let previewEntryId: string | null = $state(null);
 	let previewEntry = $derived(
 		previewEntryId ? $entries.find((entry) => entry.id === previewEntryId) ?? null : null
@@ -55,6 +77,8 @@
 	let shareProgressTitle = $state('Importing Shared Items');
 	let shareProgressMessage = $state('Preparing Android share import...');
 	let shareProgressDetail = $state('');
+	let shareProgressAwaitingAck = $state(false);
+	let shareDialogElement: HTMLDivElement | undefined = $state();
 	let mobileSyncProgressVisible = $state(false);
 	let mobileSyncProgressValue = $state(0);
 	let mobileSyncProgressLabel = $state('Preparing sync...');
@@ -75,21 +99,35 @@
 	let unlistenPasteFailed: UnlistenFn;
 	let unlistenShizukuClipboardStaged: { unregister: () => Promise<void> } | undefined;
 	let mobileRefreshInFlight = false;
+	let pendingShizukuRefresh = false;
+	let lastMobileRefreshFinishedAt: number | null = null;
 	let shareProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
 	let mobileSyncProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
 
 	onMount(async () => {
-		// Detect platform first so all components can adapt
-		let detectedPlatform = '';
-		try {
-			detectedPlatform = await TauriService.getPlatform();
-			platform.set(detectedPlatform);
-		} catch {
-			platform.set('');
+		// The root layout resolves the platform before the page mounts so the
+		// first frame is already the right shell. Query it here only when the
+		// layout load did not run (or failed).
+		let detectedPlatform = $platform;
+		if (!detectedPlatform) {
+			try {
+				detectedPlatform = await TauriService.getPlatform();
+				platform.set(detectedPlatform);
+			} catch {
+				platform.set('');
+			}
 		}
 
 		if (destroyed) return;
 		const mobile = detectedPlatform === 'android' || detectedPlatform === 'ios';
+
+		// The desktop popup starts hidden, so that it is never an empty window:
+		// a start that wants it shows it once it is drawn.
+		if (!mobile) {
+			void TauriService.popupReady().catch((e) => {
+				console.debug('The backend did not take the popup-ready notice:', e);
+			});
+		}
 
 		// Native move grabs must neither dim nor dismiss the desktop popup.
 		if (!mobile) {
@@ -125,13 +163,13 @@
 		void loadEntries();
 
 		if (mobile) {
-			void refreshMobileEntries('App opened on mobile.');
+			void refreshMobileEntries('App opened on mobile.', 'open');
 		}
 
 		if (detectedPlatform === 'android') {
 			try {
 				unlistenShizukuClipboardStaged = await TauriService.onShizukuClipboardStaged(() => {
-					void refreshMobileEntries('Shizuku captured Android clipboard.');
+					void refreshMobileEntries('Shizuku captured Android clipboard.', 'shizuku');
 				});
 			} catch (e) {
 				console.debug('Shizuku clipboard listener events unavailable:', e);
@@ -142,7 +180,7 @@
 		if (mobile) {
 			const stop = await appWindow.onFocusChanged(({ payload: focused }) => {
 				windowFocused.set(focused);
-				if (focused) void refreshMobileEntries('App resumed on mobile.');
+				if (focused) void refreshMobileEntries('App resumed on mobile.', 'focus');
 			});
 			if (destroyed) stop();
 			else unlistenFocus = stop;
@@ -161,7 +199,7 @@
 		if (!mobile) {
 			unlistenPopupShow = await listen<boolean>('popup-show', (event) => {
 				quickKeysVisible = false;
-				starredOnly.set(event.payload);
+				resetSearchForPopup(event.payload);
 				selectFirstEntry({ forceReselect: true });
 				loadEntries({ forceSelectFirst: true });
 				// Auto-focus the filter field
@@ -216,6 +254,54 @@
 		isWindowShaded = await windowManager.toggleShade();
 	}
 
+	/*
+	 * Android's back button closes the open dialog instead of backgrounding the
+	 * app with the dialog still there. Registering the listener takes over the
+	 * system default, so it only lives while a dialog is open; otherwise the
+	 * normal back behaviour stays in place.
+	 */
+	$effect(() => {
+		if ($platform !== 'android') return;
+		if (!shareProgressAwaitingAck && !previewEntry && !showSettings && !syncDetailsOpen) return;
+
+		let cancelled = false;
+		let listener: { unregister: () => Promise<void> } | undefined;
+
+		void onBackButtonPress(() => handleAndroidBack())
+			.then((registered) => {
+				if (cancelled) {
+					void registered.unregister();
+					return;
+				}
+				listener = registered;
+			})
+			.catch((e) => {
+				console.debug('Android back button listener unavailable:', e);
+			});
+
+		return () => {
+			cancelled = true;
+			void listener?.unregister();
+		};
+	});
+
+	function handleAndroidBack() {
+		const action = resolveBackAction({
+			shareResultOpen: shareProgressAwaitingAck,
+			previewOpen: previewEntry !== null,
+			settingsOpen: showSettings,
+			syncDetailsOpen
+		});
+
+		if (action === 'close-share-result') closeShareProgress();
+		else if (action === 'close-preview') previewEntryId = null;
+		else if (action === 'close-settings') {
+			// The graveyard and the cleanup question lie on top of Settings.
+			if (!settingsDialog?.closeNestedDialog()) showSettings = false;
+		}
+		else if (action === 'close-sync-details') syncDetailsOpen = false;
+	}
+
 	function handleWindowDrag(e: MouseEvent | TouchEvent) {
 		windowManager.startDragging();
 	}
@@ -228,18 +314,36 @@
 		showSettings = true;
 	}
 
-	async function refreshMobileEntries(reason = 'Manual mobile refresh.') {
-		if (mobileRefreshInFlight) return;
-		mobileRefreshInFlight = true;
-		const configuredEndpoint = await getConfiguredSyncEndpoint();
-		let hadWarning = false;
-		showMobileSyncProgress('Preparing mobile sync...', 5, reason);
-		setSyncEndpointStatus({
-			state: 'checking',
-			role: configuredEndpoint.role,
-			url: configuredEndpoint.url,
-			message: `${reason} Refreshing clipboard and contacting the sync server.`
+	async function refreshMobileEntries(
+		reason = 'Manual mobile refresh.',
+		source: MobileRefreshSource = 'focus'
+	) {
+		const refreshPlan = planMobileRefresh(source, {
+			inFlight: mobileRefreshInFlight,
+			lastFinishedAt: lastMobileRefreshFinishedAt,
+			now: Date.now()
 		});
+		if (refreshPlan === 'skip') {
+			// The staged batch may have arrived after this pass checked for shares.
+			if (source === 'shizuku') pendingShizukuRefresh = true;
+			return;
+		}
+		mobileRefreshInFlight = true;
+		const syncWithServer = refreshPlan === 'full';
+		let hadWarning = false;
+		let progressShown = false;
+		let syncEndpointState: string | null = null;
+		if (syncWithServer) {
+			const configuredEndpoint = await getConfiguredSyncEndpoint();
+			showMobileSyncProgress('Preparing mobile sync...', 5, reason);
+			progressShown = true;
+			setSyncEndpointStatus({
+				state: 'checking',
+				role: configuredEndpoint.role,
+				url: configuredEndpoint.url,
+				message: `${reason} Refreshing clipboard and contacting the sync server.`
+			});
+		}
 
 
 		if ($platform === 'android') {
@@ -259,6 +363,7 @@
 						10
 					);
 
+					let keepShareOpen = false;
 					try {
 						updateShareProgress('Importing Shared Items', 'Saving shared items locally.', 45);
 						const shareResult = await withTimeout(
@@ -266,6 +371,8 @@
 							10000,
 							'Android shared-item import did not respond within 10 seconds.'
 						);
+						const summary = summarizeShareImport(shareResult);
+						keepShareOpen = summary.keepOpen;
 						if (shareResult.imported > 0) {
 							updateShareProgress(
 								'Updating List',
@@ -273,20 +380,23 @@
 								80
 							);
 							await loadEntries();
-							notify(
-								'success',
-								`Imported ${shareResult.imported} shared item${shareResult.imported === 1 ? '' : 's'}.`
-							);
-							updateShareProgress('Share Import Complete', 'Shared items are now in local history.', 100);
-						} else {
-							updateShareProgress('No Shared Items Imported', 'No new shared items were waiting.', 100);
+							if (summary.notify) notify('success', summary.notify);
 						}
+						if ((shareResult.rejected?.length ?? 0) > 0) {
+							hadWarning = true;
+						}
+						updateShareProgress(summary.title, summary.message, 100, summary.detail);
 					} catch (e) {
 						hadWarning = true;
+						keepShareOpen = true;
 						console.error('Failed to import Android shared items:', e);
 						updateShareProgress('Share Import Failed', 'Could not import shared items.', 100, String(e));
 					} finally {
-						scheduleShareProgressHide();
+						if (keepShareOpen) {
+							shareProgressAwaitingAck = true;
+						} else {
+							scheduleShareProgressHide();
+						}
 					}
 				}
 			} catch (e) {
@@ -295,73 +405,108 @@
 			}
 		}
 
-		try {
+		if (syncWithServer) {
 			updateMobileSyncProgress('Capturing clipboard...', 30, 'Checking the current mobile clipboard.');
+		}
+		try {
 			const captured = await withTimeout(
 				TauriService.captureClipboard(),
 				5000,
 				'Clipboard capture did not respond within 5 seconds.'
 			);
 			if (captured) {
-				updateMobileSyncProgress('Clipboard captured locally.', 45, 'Updating local history before server sync.');
+				if (syncWithServer) {
+					updateMobileSyncProgress('Clipboard captured locally.', 45, 'Updating local history before server sync.');
+				} else {
+					progressShown = true;
+					showMobileSyncProgress('Clipboard captured locally.', 45, 'Updating local history.');
+				}
 				await loadEntries();
-			} else {
+			} else if (syncWithServer) {
 				updateMobileSyncProgress('Clipboard capture complete.', 45);
 			}
 		} catch (e) {
 			hadWarning = true;
+			progressShown = true;
 			console.error('Failed to capture clipboard:', e);
-			updateMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
+			if (syncWithServer) {
+				updateMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
+			} else {
+				showMobileSyncProgress('Clipboard capture failed.', 45, String(e), 'error');
+			}
+		}
+
+		if (syncWithServer) {
+			try {
+				updateMobileSyncProgress('Syncing with server...', 65, 'Uploading local entries and pulling server changes.');
+				const result = await TauriService.refreshSync();
+				syncEndpointState = result.endpoint_status.state;
+				setSyncEndpointStatus(result.endpoint_status);
+				// The backend reports failures as a status, not an exception.
+				if (result.endpoint_status.state === 'disabled') {
+					updateMobileSyncProgress('Sync is disabled. Configure a server in Settings.', 85);
+				} else if (result.endpoint_status.state !== 'online') {
+					hadWarning = true;
+					updateMobileSyncProgress(
+						'Server sync did not complete.',
+						85,
+						result.endpoint_status.message ?? '',
+						'error'
+					);
+				} else {
+					updateMobileSyncProgress(
+						result.pulled > 0
+							? `Pulled ${result.pulled} server entr${result.pulled === 1 ? 'y' : 'ies'}.`
+							: 'Server sync complete.',
+						85
+					);
+				}
+			} catch (e) {
+				hadWarning = true;
+				console.error('Failed to sync entries:', e);
+				updateMobileSyncProgress('Server sync failed.', 85, String(e), 'error');
+			}
 		}
 
 		try {
-			updateMobileSyncProgress('Syncing with server...', 65, 'Uploading local entries and pulling server changes.');
-			const result = await withTimeout(
-				TauriService.syncNow(),
-				45000,
-				'Sync did not finish within 45 seconds. Check the server URL and network.'
-			);
-			setSyncEndpointStatus(result.endpoint_status);
-			// The backend reports failures as a status, not an exception.
-			if (result.endpoint_status.state === 'disabled') {
-				updateMobileSyncProgress('Sync is disabled. Configure a server in Settings.', 85);
-			} else if (result.endpoint_status.state !== 'online') {
-				hadWarning = true;
-				updateMobileSyncProgress(
-					'Server sync did not complete.',
-					85,
-					result.endpoint_status.message ?? '',
-					'error'
-				);
-			} else {
-				updateMobileSyncProgress(
-					result.pulled > 0
-						? `Pulled ${result.pulled} server entr${result.pulled === 1 ? 'y' : 'ies'}.`
-						: 'Server sync complete.',
-					85
-				);
+			if (syncWithServer) {
+				updateMobileSyncProgress('Reloading history...', 92, 'Refreshing local clipboard history.');
+			}
+			await loadEntries();
+			if (syncWithServer || progressShown || hadWarning) {
+				const label = hadWarning ? 'Refresh finished with warnings.' : 'Clipboard history is up to date.';
+				const detail = hadWarning ? 'Open Sync Details if entries are missing.' : '';
+				const tone = hadWarning ? 'error' : 'success';
+				if (progressShown || syncWithServer) {
+					updateMobileSyncProgress(label, 100, detail, tone);
+				} else {
+					progressShown = true;
+					showMobileSyncProgress(label, 100, detail, tone);
+				}
 			}
 		} catch (e) {
-			hadWarning = true;
-			console.error('Failed to sync entries:', e);
-			updateMobileSyncProgress('Server sync failed.', 85, String(e), 'error');
-		}
-
-		try {
-			updateMobileSyncProgress('Reloading history...', 92, 'Refreshing local clipboard history.');
-			await loadEntries();
-			updateMobileSyncProgress(
-				hadWarning ? 'Refresh finished with warnings.' : 'Clipboard history is up to date.',
-				100,
-				hadWarning ? 'Open Sync Details if entries are missing.' : '',
-				hadWarning ? 'error' : 'success'
-			);
-		} catch (e) {
+			progressShown = true;
 			console.error('Failed to reload clipboard history:', e);
-			updateMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
+			if (syncWithServer) {
+				updateMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
+			} else {
+				showMobileSyncProgress('List refresh failed.', 100, String(e), 'error');
+			}
 		} finally {
 			mobileRefreshInFlight = false;
-			scheduleMobileSyncProgressHide();
+			if (pendingShizukuRefresh && !destroyed) {
+				pendingShizukuRefresh = false;
+				queueMicrotask(() => void refreshMobileEntries('Importing staged clips.', 'shizuku'));
+			}
+			lastMobileRefreshFinishedAt = nextMobileRefreshFinishedAt(
+				lastMobileRefreshFinishedAt,
+				refreshPlan,
+				syncEndpointState,
+				Date.now()
+			);
+			if (progressShown) {
+				scheduleMobileSyncProgressHide();
+			}
 		}
 	}
 
@@ -371,8 +516,28 @@
 			shareProgressHideTimer = null;
 		}
 		shareProgressVisible = true;
+		shareProgressAwaitingAck = false;
 		updateShareProgress(title, message, value, detail);
 	}
+
+	function closeShareProgress() {
+		if (shareProgressHideTimer) {
+			clearTimeout(shareProgressHideTimer);
+			shareProgressHideTimer = null;
+		}
+		shareProgressVisible = false;
+		shareProgressAwaitingAck = false;
+	}
+
+	// When something was skipped or failed, wait for OK and put focus on it so
+	// the message cannot disappear before it is read. The refresh keeps going
+	// behind the dialog; only the auto-hide waits for nothing.
+	$effect(() => {
+		if (!shareProgressVisible || !shareProgressAwaitingAck) return;
+		void tick().then(() => {
+			shareDialogElement?.querySelector<HTMLButtonElement>('button')?.focus();
+		});
+	});
 
 	function updateShareProgress(title: string, message: string, value: number, detail = '') {
 		shareProgressTitle = title;
@@ -475,14 +640,12 @@
 	function handleGlobalKeydown(e: KeyboardEvent) {
 		// Skip keyboard shortcuts on mobile
 		if ($isMobile) return;
+		if (e.isComposing) return;
 
-		const target = e.target;
-		const isInputTarget =
-			target instanceof HTMLElement &&
-			(target.tagName === 'INPUT' ||
-				target.tagName === 'TEXTAREA' ||
-				target.tagName === 'SELECT' ||
-				target.isContentEditable);
+		const target = e.target instanceof HTMLElement ? e.target : null;
+		const textEditing = isTextEditingTarget(target);
+		const activationControl = isInteractiveControl(target);
+		const arrowControl = isArrowKeyControl(target);
 
 		// Escape hides the popup
 		if (e.key === 'Escape') {
@@ -493,6 +656,10 @@
 			}
 			if (showSettings) {
 				showSettings = false;
+				return;
+			}
+			if (showShortcuts) {
+				showShortcuts = false;
 				return;
 			}
 			windowManager.close();
@@ -506,29 +673,66 @@
 			return;
 		}
 
+		// ? opens the shortcut reference from the list, not while typing.
+		if (
+			e.key === '?' &&
+			!e.metaKey &&
+			!e.ctrlKey &&
+			!e.altKey &&
+			!showSettings &&
+			!previewEntryId &&
+			!showShortcuts &&
+			!textEditing
+		) {
+			e.preventDefault();
+			showShortcuts = true;
+			return;
+		}
+
 		// The digits only mean something where the list shortcuts apply.
-		if (isModKey(e.key, $platform) && !showSettings && !previewEntryId) {
+		if (
+			isModKey(e.key, $platform) &&
+			!showSettings &&
+			!previewEntryId &&
+			!showShortcuts
+		) {
 			quickKeysVisible = true;
 		}
 
-		// List shortcuts act on the history, not on an open dialog.
-		const shortcut =
-			e.defaultPrevented || showSettings || previewEntryId
+		let shortcut =
+			e.defaultPrevented || showSettings || previewEntryId || showShortcuts
 				? null
 				: resolveShortcut(e, {
 						platform: $platform,
-						inTextField: isInputTarget,
+						inTextField: textEditing,
 						filterEmpty: !$filterText
 					});
+		// Enter variants belong to a focused button, link, menu item or field.
+		if (shortcut?.type === 'paste-plaintext' && activationControl) shortcut = null;
+		// Arrows, Home/End and Page keys belong to controls that use them.
+		if (
+			shortcut &&
+			(shortcut.type === 'move' || shortcut.type === 'select-edge') &&
+			arrowControl
+		) {
+			shortcut = null;
+		}
 		if (shortcut) {
 			e.preventDefault();
 			runShortcut(shortcut);
 			return;
 		}
 
-		if (isInputTarget) {
+		// Text fields keep typing, arrows and Enter; their Mod shortcuts already ran.
+		if (textEditing) return;
+
+		if (isTypeToFilterKey(e)) {
+			e.preventDefault();
+			filterBar?.typeToFilter(e.key);
 			return;
 		}
+
+		if (arrowControl) return;
 
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
@@ -543,10 +747,12 @@
 		}
 
 		if (e.key === 'Enter') {
+			if (activationControl) return;
 			e.preventDefault();
 			if (!e.repeat) pasteSelectedEntry();
 		}
 	}
+
 </script>
 
 <svelte:window
@@ -599,10 +805,14 @@
 		<main class="app-content">
 			<FilterBar bind:this={filterBar} onsettings={handleSettingsOpen} />
 			<EntryList {quickKeysVisible} onpreview={(entry) => { previewEntryId = entry.id; }} />
+			<UndoDeleteBar />
 			<StatusBar
 				progressVisible={mobileSyncProgressVisible}
 				progressValue={mobileSyncProgressValue}
 				progressTone={mobileSyncProgressTone}
+				onshortcuts={() => (showShortcuts = true)}
+				progressLabel={mobileSyncProgressLabel}
+				bind:syncDetailsOpen
 			/>
 		</main>
 	{/if}
@@ -666,27 +876,36 @@
 -->
 <div class="dialog-layer" class:s7-root={$isMobile} class:mobile={$isMobile}>
 	{#if showSettings}
-		<SettingsDialog onclose={() => (showSettings = false)} />
+		<SettingsDialog bind:this={settingsDialog} onclose={() => (showSettings = false)} />
 	{/if}
 
 	{#if previewEntry}
 		<EntryPreview entry={previewEntry} onclose={() => { previewEntryId = null; }} />
 	{/if}
 
+	{#if showShortcuts}
+		<ShortcutsDialog onclose={() => (showShortcuts = false)} />
+	{/if}
+
 	{#if shareProgressVisible && $isMobile}
 		<!-- The frame adds a 32px border on each side (content-box sizing). -->
 		<ModalDialog width="min(340px, calc(100% - 64px))">
-			<div class="mobile-progress-dialog">
+			<div class="mobile-progress-dialog" bind:this={shareDialogElement}>
 				<div class="progress-title">{shareProgressTitle}</div>
 				<ProgressBar
 					value={shareProgressValue}
 					max={100}
 					height={16}
-					ariaLabel="Shared item import progress"
+					ariaLabel={shareProgressTitle}
 				/>
-				<div class="progress-message">{shareProgressMessage}</div>
+				<div class="progress-message" role="status" aria-live="polite">{shareProgressMessage}</div>
 				{#if shareProgressDetail}
 					<div class="progress-detail">{shareProgressDetail}</div>
+				{/if}
+				{#if shareProgressAwaitingAck}
+					<div class="progress-actions">
+						<Button variant="primary" onclick={closeShareProgress}>OK</Button>
+					</div>
 				{/if}
 			</div>
 		</ModalDialog>
@@ -804,7 +1023,8 @@
 	}
 
 	.progress-detail {
-		max-height: 72px;
+		/* Room for two long file names, with a cap for very long lists. */
+		max-height: 160px;
 		overflow: auto;
 		font-size: 16px;
 		line-height: 1.3;
@@ -812,6 +1032,18 @@
 		word-break: break-word;
 		border-top: 1px solid #bbb;
 		padding-top: 6px;
+	}
+
+	.progress-actions {
+		display: flex;
+		justify-content: center;
+		padding-top: 2px;
+	}
+
+	.progress-actions :global(.sys7-btn) {
+		min-width: 88px;
+		min-height: 44px;
+		font-size: 16px;
 	}
 
 	.resize-handle {

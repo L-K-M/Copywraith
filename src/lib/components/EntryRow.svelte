@@ -1,10 +1,11 @@
 <script lang="ts">
-	import type { ClipboardEntry } from '$lib/types';
-	import { toggleStar, pasteEntry, pasteEntryPlaintext, deleteEntry } from '$lib/util/clipboardStore';
-	import { isMobile } from '$lib/util/platform';
+	import type { ClipboardEntry } from '#lib/types.ts';
+	import { toggleStar, pasteEntry, pasteEntryPlaintext, deleteEntry, filterText } from '#lib/util/clipboardStore.ts';
+	import { isMobile } from '#lib/util/platform.ts';
 	import { BalloonHelp } from '@lkmc/system7-ui';
-	import { TauriService } from '$lib/tauri';
-	import { now, formatRelativeTime, imageMimeFromBase64, RelativeTimeStyle } from '$lib/util/clock';
+	import { TauriService } from '#lib/tauri.ts';
+	import { now, formatRelativeTime, imageMimeFromBase64, RelativeTimeStyle } from '#lib/util/clock.ts';
+	import { buildRowPreview } from '#lib/util/searchMatch.ts';
 
 	/**
 	 * Start fetching a row's image this far outside the viewport.
@@ -49,7 +50,9 @@
 	let imageVisible = $state(false);
 
 	// Metadata refreshes replace entry objects without changing their image.
-	let imageEntryId = $derived(entry.has_image ? entry.id : null);
+	// A locally sensitive image must not even keep its decoded thumbnail in the
+	// row's memory; clearing the answer fetches it again without a restart.
+	let imageEntryId = $derived(entry.has_image && !entry.sensitive ? entry.id : null);
 
 	// The mobile time column fits about three characters, not a date.
 	let relativeTime = $derived(
@@ -61,6 +64,17 @@
 	);
 	let imageSrc = $derived(
 		imageData ? `data:${imageMimeFromBase64(imageData)};base64,${imageData}` : null
+	);
+	// Approximate results matched through the backend typo fallback, so the
+	// query text is not in the row and must not be highlighted or labelled as a
+	// late match.
+	let literalQuery = $derived(
+		(entry as ClipboardEntry & { approximate_search?: boolean }).approximate_search === true
+			? ''
+			: $filterText
+	);
+	let rowPreview = $derived(
+		entry.has_image && !entry.sensitive ? null : buildRowPreview(entry.preview, entry.full_text, literalQuery, entry.sensitive)
 	);
 
 	// Only fetch a row's image once the row is on (or near) screen. Loading every
@@ -90,7 +104,13 @@
 
 	$effect(() => {
 		const id = imageEntryId;
-		if (!id || !imageVisible) return;
+		if (!id) {
+			imageData = null;
+			imageLoading = false;
+			imageFailed = false;
+			return;
+		}
+		if (!imageVisible) return;
 
 		let disposed = false;
 
@@ -232,39 +252,50 @@
 			onmousedown={stopRowClick}
 			onclick={handleStarClick}
 			title={entry.starred ? 'Unstar' : 'Star'}
+			aria-label="Star"
+			aria-pressed={entry.starred}
 		>
 			{entry.starred ? '\u2605' : '\u2606'}
 		</button>
 	</td>
 	<td class="col-content">
-		{#if quickKey !== null}
-			<span class="quick-key" aria-hidden="true">{quickKey}</span>
-		{/if}
-		{#if entry.has_image && imageSrc}
-			<div class="image-preview">
-				<!--
-					A blob can be truncated, corrupt, or in a format this WebView
-					cannot decode. Without onerror the cell would show a broken
-					image icon forever, even though the fallback text state below
-					already exists.
-				-->
-				<img
-					src={imageSrc}
-					alt="Copied screenshot"
-					onerror={handleImageDecodeError}
-				/>
-			</div>
-		{:else if entry.has_image && imageLoading}
-			<div class="text-preview muted">[Loading image...]</div>
-		{:else if entry.has_image && imageFailed}
-			<div class="text-preview muted">[Image unavailable]</div>
-		{:else if entry.has_image}
-			<div class="text-preview muted">[Image]</div>
-		{:else}
-			<div class="text-preview" class:sensitive-content={entry.sensitive}>
-				{entry.preview}
-			</div>
-		{/if}
+		<div class="content-line">
+			{#if quickKey !== null}
+				<span class="quick-key" aria-hidden="true">{quickKey}</span>
+			{/if}
+			{#if entry.has_image && !entry.sensitive && imageSrc}
+				<div class="image-preview">
+					<!--
+						A blob can be truncated, corrupt, or in a format this WebView
+						cannot decode. Without onerror the cell would show a broken
+						image icon forever, even though the fallback text state below
+						already exists.
+					-->
+					<img
+						src={imageSrc}
+						alt="Copied screenshot"
+						onerror={handleImageDecodeError}
+					/>
+				</div>
+			{:else if entry.has_image && !entry.sensitive && imageLoading}
+				<div class="text-preview muted">[Loading image...]</div>
+			{:else if entry.has_image && !entry.sensitive && imageFailed}
+				<div class="text-preview muted">[Image unavailable]</div>
+			{:else if entry.has_image && !entry.sensitive}
+				<div class="text-preview muted">[Image]</div>
+			{:else if rowPreview}
+				<div
+					class="text-preview"
+					class:sensitive-content={entry.sensitive}
+					dir="auto"
+					title={rowPreview.matchHidden ? 'The match is later in this clip' : undefined}
+				>
+					{#each rowPreview.segments as segment}
+						{#if segment.match}<mark class="search-match">{segment.text}</mark>{:else}{segment.text}{/if}
+					{/each}
+				</div>
+			{/if}
+		</div>
 	</td>
 	<td class="col-type">
 		<span class="type-badge">{getTypeLabel(entry.content_type)}</span>
@@ -272,7 +303,15 @@
 	<td class="col-time">
 		{#if $isMobile}
 			<!-- Balloon help needs hover; the preview dialog shows the full date. -->
-			<span class="time">{relativeTime}</span>
+			<span class="time">
+				<span aria-hidden="true">{relativeTime}</span>
+				<span class="visually-hidden">
+					{`${relativeTime}, ${new Date(entry.updated_at).toLocaleString(undefined, {
+						dateStyle: 'long',
+						timeStyle: 'short'
+					})}`}
+				</span>
+			</span>
 		{:else}
 			<BalloonHelp message={new Date(entry.updated_at).toLocaleString()} delay={600}>
 				<span class="time">{relativeTime}</span>
@@ -315,15 +354,13 @@
 	/*
 	 * Keep keyboard focus visible over selection and hover. Touch browsers
 	 * keep :hover on the last tapped row, so hover styling needs a real hover.
+	 * Selection is the full inversion; hover is a quiet grey shade so the two
+	 * never look like two selected rows.
 	 */
 	@media (hover: hover) {
-		.entry-row:hover {
-			background: var(--system7-color-highlight, #000);
-			color: var(--system7-color-highlight-text, #fff);
-		}
-
-		.entry-row:hover .star-btn.starred {
-			color: #ffd700;
+		.entry-row:not(.selected):hover {
+			background: #e4e4e4;
+			color: var(--system7-color-ink, #000);
 		}
 	}
 
@@ -368,16 +405,21 @@
 	.col-content {
 		max-width: 0;
 		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 		padding: 3px 6px;
+	}
+
+	.content-line {
+		display: flex;
+		align-items: flex-start;
+		gap: 6px;
+		min-width: 0;
 	}
 
 	/* A System 7 style keycap in front of the first nine rows. */
 	.quick-key {
-		float: left;
+		flex: 0 0 auto;
 		min-width: 14px;
-		margin: 5px 6px 0 0;
+		margin-top: 1px;
 		padding: 0 2px;
 		border: 1px solid currentColor;
 		border-radius: 3px;
@@ -387,11 +429,23 @@
 		text-align: center;
 	}
 
+	/*
+	 * Desktop text rows use one line with a fixed line box so rows containing
+	 * emoji keep the same height and rhythm as plain text. Mobile-specific
+	 * sizing lives in the .entry-row.mobile rules below.
+	 */
 	.text-preview {
+		flex: 1;
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		font-size: 24px;
+	}
+
+	.entry-row:not(.mobile) .text-preview {
+		line-height: 18px;
+		height: 18px;
 	}
 
 	.text-preview.muted {
@@ -401,6 +455,16 @@
 	.sensitive-content {
 		font-style: italic;
 		opacity: 0.6;
+	}
+
+	.search-match {
+		background: var(--system7-color-ink, #000);
+		color: var(--system7-color-paper, #fff);
+	}
+
+	.entry-row.selected .search-match {
+		background: var(--system7-color-highlight-text, #fff);
+		color: var(--system7-color-highlight, #000);
 	}
 
 	.image-preview {
@@ -433,6 +497,18 @@
 		padding: 2px 4px;
 		font-size: 11px;
 		opacity: 0.7;
+	}
+
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
 	}
 
 	.col-actions {
@@ -573,6 +649,29 @@
 		font-size: 24px;
 	}
 
+	/*
+	 * A phone's content column is only 126-236px wide, so a 24px single line
+	 * showed about ten to sixteen characters. Two lines at Geneva's crisp 1x
+	 * size show a full sentence or path while still fitting the existing 44px
+	 * row height (two 19px lines). Wider screens and tablets keep the 24px
+	 * desktop-style line.
+	 */
+	@media (max-width: 520px) {
+		.entry-row.mobile .col-content {
+			white-space: normal;
+		}
+
+		.entry-row.mobile .text-preview {
+			display: -webkit-box;
+			-webkit-box-orient: vertical;
+			-webkit-line-clamp: 2;
+			font-size: 16px;
+			line-height: 19px;
+			white-space: normal;
+			word-break: break-word;
+		}
+	}
+
 	.entry-row.mobile .image-preview {
 		height: 56px;
 	}
@@ -597,7 +696,13 @@
 		text-align: right;
 	}
 
+	/*
+	 * The hidden date is positioned absolutely. Without a positioned parent in
+	 * the row it leaves the scrolling list and makes the window taller, and the
+	 * next scrollIntoView then pushes the filter bar out of sight.
+	 */
 	.entry-row.mobile .time {
+		position: relative;
 		font-size: 16px;
 	}
 

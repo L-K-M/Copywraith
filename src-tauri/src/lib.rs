@@ -8,6 +8,9 @@ mod models;
 mod native_clipboard;
 #[cfg(desktop)]
 mod paste;
+
+#[cfg(desktop)]
+mod shortcuts;
 mod storage;
 mod sync;
 mod window_activity;
@@ -23,18 +26,22 @@ pub struct AppState {
     pub capture_pause: std::sync::Mutex<models::CapturePause>,
     #[cfg(desktop)]
     pub last_focused_app: std::sync::Mutex<Option<String>>,
+    /// HWND of the window that was foreground before the popup opened, used
+    /// to restore focus and paste there on Windows.
+    #[cfg(target_os = "windows")]
+    pub last_foreground_window: std::sync::atomic::AtomicIsize,
     #[cfg(desktop)]
     pub popup_open: std::sync::atomic::AtomicBool,
     #[cfg(desktop)]
     pub last_popup_toggle_at: std::sync::Mutex<Option<std::time::Instant>>,
     #[cfg(desktop)]
     pub last_popup_opened_at: std::sync::Mutex<Option<std::time::Instant>>,
-    /// When set, all clipboard-monitor events whose arrival time is before this
-    /// instant are suppressed.  This handles multiple rapid monitor events from a
-    /// single paste write (e.g. duplicate system notifications) without requiring
-    /// per-event counter management.
+    /// The frontend of the popup has drawn itself once.
     #[cfg(desktop)]
-    pub suppress_monitor_until: std::sync::Mutex<Option<std::time::Instant>>,
+    pub popup_ready: std::sync::atomic::AtomicBool,
+    /// A start without a command asked for the popup before it was drawn.
+    #[cfg(desktop)]
+    pub popup_show_requested: std::sync::atomic::AtomicBool,
     /// How the global shortcuts ended up bound, surfaced in the Settings dialog.
     #[cfg(desktop)]
     pub shortcut_status: std::sync::Mutex<models::ShortcutStatus>,
@@ -44,16 +51,24 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Linux/KDE: if Copywraith is already running, forward this invocation's
-    // arguments (e.g. a KDE global shortcut bound to `copywraith --toggle`) to
-    // the running instance over a Unix socket and exit. Done before building the
-    // app so the second process stays cheap and short-lived.
+    // Linux/KDE: bind the single-instance socket before the app is built, or
+    // forward this invocation's arguments (e.g. a KDE global shortcut bound to
+    // `copywraith --toggle`) to the running instance and exit. Binding here
+    // keeps two cold starts from both becoming owners, and lets a later launch
+    // connect even before the setup hook starts accepting commands.
     #[cfg(target_os = "linux")]
-    {
-        if linux::forward_to_running_instance() {
+    let (single_instance, single_instance_warning) = match linux::acquire_single_instance() {
+        Ok(linux::SingleInstance::Forwarded) => return,
+        Ok(linux::SingleInstance::Owner(listener)) => (Some(listener), None),
+        Ok(linux::SingleInstance::Unresponsive(message)) => {
+            eprintln!("{message}");
             return;
         }
-    }
+        Err(error) => (
+            None,
+            Some(format!("Single-instance listener disabled: {error}")),
+        ),
+    };
 
     let mut builder = tauri::Builder::default();
 
@@ -77,7 +92,7 @@ pub fn run() {
     }
 
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let app_handle = app.handle().clone();
             if let Some(popup) = app.get_webview_window("popup") {
                 // Activity tracking must not prevent the clipboard app from starting.
@@ -91,6 +106,7 @@ pub fn run() {
                 .app_data_dir()
                 .expect("failed to get app data dir");
             std::fs::create_dir_all(&data_dir).expect("failed to create data dir");
+            commands::cleanup_history_import_temp_files(&data_dir);
 
             let storage =
                 Arc::new(storage::LocalStorage::new(&data_dir).expect("failed to init storage"));
@@ -103,6 +119,8 @@ pub fn run() {
                 capture_pause: std::sync::Mutex::new(models::CapturePause::default()),
                 #[cfg(desktop)]
                 last_focused_app: std::sync::Mutex::new(None),
+                #[cfg(target_os = "windows")]
+                last_foreground_window: std::sync::atomic::AtomicIsize::new(0),
                 #[cfg(desktop)]
                 popup_open: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(desktop)]
@@ -110,7 +128,9 @@ pub fn run() {
                 #[cfg(desktop)]
                 last_popup_opened_at: std::sync::Mutex::new(None),
                 #[cfg(desktop)]
-                suppress_monitor_until: std::sync::Mutex::new(None),
+                popup_ready: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(desktop)]
+                popup_show_requested: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(desktop)]
                 shortcut_status: std::sync::Mutex::new(models::ShortcutStatus::default()),
                 #[cfg(target_os = "macos")]
@@ -139,6 +159,7 @@ pub fn run() {
 
             // Start periodic two-way sync loop (push unsynced + pull remote)
             start_sync_loop(app_handle.clone(), storage.clone(), sync_client.clone());
+            start_graveyard_maintenance_loop(storage.clone());
 
             // Linux/KDE: system tray, single-instance listener, and a command
             // passed on first launch (e.g. `copywraith --toggle` bound to a KDE
@@ -149,33 +170,36 @@ pub fn run() {
                     log::warn!("Failed to build system tray: {}", e);
                 }
 
-                // Listen for forwarded commands from later invocations.
-                let listener_app = app_handle.clone();
-                linux::start_single_instance_listener(move |argv| {
-                    let dispatch_app = listener_app.clone();
-                    let _ = listener_app.run_on_main_thread(move || {
-                        dispatch_cli_command(&dispatch_app, &argv);
+                if let Some(warning) = single_instance_warning {
+                    log::warn!("{warning}");
+                }
+
+                // Listen for forwarded commands from later invocations. The
+                // socket is already bound, so commands that arrive meanwhile
+                // wait in the kernel queue for this thread.
+                if let Some(listener) = single_instance {
+                    let listener_app = app_handle.clone();
+                    linux::start_single_instance_listener(listener, move |argv| {
+                        let dispatch_app = listener_app.clone();
+                        let _ = listener_app.run_on_main_thread(move || {
+                            dispatch_cli_command(&dispatch_app, &argv);
+                        });
                     });
-                });
+                }
 
                 let argv: Vec<String> = std::env::args().collect();
                 dispatch_cli_command(&app_handle, &argv);
+                // After the start was read: an old autostart entry has to be
+                // there still to tell the login start by. Now it follows this
+                // copy of Copywraith.
+                linux::refresh_autostart_entry();
             }
 
             #[cfg(target_os = "android")]
             if storage.get_settings().shizuku_clipboard_enabled {
                 use copywraith_share_target::ShareTargetExt;
-                let settings = storage.get_settings();
-                let config = copywraith_share_target::ShizukuClipboardConfig {
-                    server_url_primary: settings.server_url_primary,
-                    server_url_fallback: settings.server_url_fallback,
-                    api_key: settings.api_key,
-                };
 
-                if let Err(e) = app_handle
-                    .share_target()
-                    .start_shizuku_clipboard_listener(config)
-                {
+                if let Err(e) = app_handle.share_target().start_shizuku_clipboard_listener() {
                     log::debug!("Shizuku clipboard listener not started: {}", e);
                 }
             }
@@ -185,13 +209,28 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_entries,
             commands::get_entry_text,
+            commands::reveal_entry_text,
             commands::get_entry_image,
+            commands::reveal_entry_image,
+            commands::set_entry_sensitive,
             commands::toggle_star,
             commands::delete_entry,
+            commands::restore_entry,
+            commands::get_deleted_entries,
+            commands::delete_entry_permanently,
+            commands::empty_graveyard,
             commands::paste_entry,
             commands::paste_entry_plaintext,
             commands::get_settings,
             commands::update_settings,
+            commands::get_storage_usage,
+            commands::preview_retention,
+            commands::apply_retention,
+            commands::export_history,
+            commands::begin_history_import,
+            commands::append_history_import_chunk,
+            commands::cancel_history_import,
+            commands::import_history,
             commands::reregister_shortcuts,
             commands::get_shortcut_status,
             commands::capture_clipboard,
@@ -204,9 +243,11 @@ pub fn run() {
             commands::open_licenses,
             commands::get_platform,
             commands::hide_popup,
+            popup_ready,
             commands::get_capture_pause,
             commands::pause_capture,
             commands::resume_capture,
+            commands::get_refused_push_counts,
             window_activity::is_window_active,
         ])
         .build(tauri::generate_context!())
@@ -235,8 +276,11 @@ pub fn run() {
 }
 
 #[cfg(desktop)]
-pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+pub fn register_shortcuts(
+    app: &tauri::AppHandle,
+    settings: &models::Settings,
+) -> models::ShortcutStatus {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
     // Unregister all existing shortcuts first
     let _ = app.global_shortcut().unregister_all();
@@ -259,80 +303,57 @@ pub fn register_shortcuts(app: &tauri::AppHandle, settings: &models::Settings) {
             outcome.status.mechanism,
             outcome.status.message
         );
-        if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(mut status) = state.shortcut_status.lock() {
-                *status = outcome.status;
-            }
-        }
         if !outcome.use_in_process {
-            return;
+            return remember_shortcut_status(app, outcome.status);
         }
     }
 
-    let shortcut_toggle = &settings.shortcut_toggle_popup;
-    let shortcut_starred = &settings.shortcut_starred_popup;
-    let shortcut_plaintext = &settings.shortcut_paste_plaintext;
-    let toggle_and_starred_conflict = !shortcut_toggle.is_empty()
-        && !shortcut_starred.is_empty()
-        && shortcut_toggle.eq_ignore_ascii_case(shortcut_starred);
+    // Every accelerator is checked before any is registered, and one the
+    // system refuses is reported instead of being logged away.
+    let bindings = shortcuts::register(app, settings);
+    remember_shortcut_status(
+        app,
+        models::ShortcutStatus {
+            mechanism: "in_process".to_string(),
+            message: String::new(),
+            commands: Vec::new(),
+            bindings,
+        },
+    )
+}
 
-    if !shortcut_toggle.is_empty() {
-        let app_handle = app.clone();
-        app.global_shortcut()
-            .on_shortcut(shortcut_toggle.as_str(), move |_app, _shortcut, event| {
-                // Use Released to avoid key-repeat firing open->close while
-                // modifiers are still held.
-                if event.state == ShortcutState::Released {
-                    paste::remember_frontmost_app(&app_handle);
-                    let _ = toggle_popup(&app_handle, false);
-                }
-            })
-            .unwrap_or_else(|e| {
-                log::warn!("Failed to register {}: {}", shortcut_toggle, e);
-            });
+/// Keep the last answer for the Settings dialog and hand it back to the caller.
+#[cfg(desktop)]
+fn remember_shortcut_status(
+    app: &tauri::AppHandle,
+    status: models::ShortcutStatus,
+) -> models::ShortcutStatus {
+    // A refused registration was logged with the system's reason when it happened.
+    for binding in status.bindings.iter().filter(|binding| {
+        binding.problem.is_some() && binding.problem != Some(models::ShortcutProblem::Refused)
+    }) {
+        log::warn!(
+            "The shortcut for {:?} ({}) is not in effect: {:?}",
+            binding.action,
+            binding.accelerator,
+            binding.problem
+        );
     }
 
-    if !shortcut_starred.is_empty() {
-        if toggle_and_starred_conflict {
-            log::warn!(
-                "Skipping starred popup shortcut because it matches toggle shortcut ({})",
-                shortcut_starred
-            );
-        } else {
-            let app_handle = app.clone();
-            app.global_shortcut()
-                .on_shortcut(shortcut_starred.as_str(), move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Released {
-                        paste::remember_frontmost_app(&app_handle);
-                        let _ = toggle_popup(&app_handle, true);
-                    }
-                })
-                .unwrap_or_else(|e| {
-                    log::warn!("Failed to register {}: {}", shortcut_starred, e);
-                });
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut current) = state.shortcut_status.lock() {
+            *current = status.clone();
         }
     }
-
-    if !shortcut_plaintext.is_empty() {
-        let app_handle = app.clone();
-        app.global_shortcut()
-            .on_shortcut(
-                shortcut_plaintext.as_str(),
-                move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        paste::remember_frontmost_app(&app_handle);
-                        paste::paste_most_recent_plaintext(&app_handle);
-                    }
-                },
-            )
-            .unwrap_or_else(|e| {
-                log::warn!("Failed to register {}: {}", shortcut_plaintext, e);
-            });
-    }
+    status
 }
 
 #[cfg(desktop)]
-fn toggle_popup(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String> {
+pub(crate) fn toggle_popup(
+    app: &tauri::AppHandle,
+    starred_only: bool,
+    from_shortcut: bool,
+) -> Result<(), String> {
     // Shortcut callbacks can run on worker threads. NSWindow needs the main
     // thread, as do Linux monitor conversions: Tauri returns native monitor
     // handles, then reads their GDK properties on the caller's thread.
@@ -341,7 +362,7 @@ fn toggle_popup(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String
         let app = app.clone();
         if let Some(popup) = app.get_webview_window("popup") {
             let _ = popup.run_on_main_thread(move || {
-                let _ = toggle_popup_impl(&app, starred_only);
+                let _ = toggle_popup_impl(&app, starred_only, from_shortcut);
             });
         }
         Ok(())
@@ -349,12 +370,17 @@ fn toggle_popup(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        toggle_popup_impl(app, starred_only)
+        toggle_popup_impl(app, starred_only, from_shortcut)
     }
 }
 
 #[cfg(desktop)]
-fn toggle_popup_impl(app: &tauri::AppHandle, starred_only: bool) -> Result<(), String> {
+fn toggle_popup_impl(
+    app: &tauri::AppHandle,
+    starred_only: bool,
+    from_shortcut: bool,
+) -> Result<(), String> {
+    let _ = from_shortcut;
     // Guard against key auto-repeat causing immediate open->close toggles.
     {
         let state = app.state::<AppState>();
@@ -411,6 +437,11 @@ fn toggle_popup_impl(app: &tauri::AppHandle, starred_only: bool) -> Result<(), S
         }
 
         log::debug!("Toggle requested open for popup");
+        if !from_shortcut {
+            // Only a shortcut knows the app to paste into. Opening from the
+            // tray or another command must not reuse an old shortcut target.
+            paste::forget_paste_target(app);
+        }
         position_popup_near_cursor(&popup);
         #[cfg(target_os = "macos")]
         ensure_popup_panel_for_fullscreen_spaces(app, &popup);
@@ -778,26 +809,161 @@ fn configure_popup_panel_for_fullscreen_spaces_now(app: &tauri::AppHandle) -> Re
     Ok(())
 }
 
-/// Dispatch a command-line action to the running instance.
+/// What a start's arguments ask of the Copywraith that keeps running. Only
+/// Linux reads arguments; the tests run on every desktop.
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    TogglePopup,
+    StarredPopup,
+    PastePlaintext,
+    /// The autostart entry's start: nothing is shown.
+    StartInBackground,
+    /// The application menu, an AppImage or the Flatpak ran Copywraith without
+    /// a command. It has to show something, and the popup is what it has.
+    ShowPopup,
+}
+
+/// Read the arguments after the program's name. Arguments that are not known
+/// are ignored.
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+fn requests_in(argv: &[String]) -> Vec<Request> {
+    let mut requests = Vec::new();
+    for argument in argv.iter().skip(1) {
+        match argument.as_str() {
+            "--toggle" | "toggle" => requests.push(Request::TogglePopup),
+            "--starred" | "starred" => requests.push(Request::StarredPopup),
+            "--paste-plaintext" | "paste-plaintext" => requests.push(Request::PastePlaintext),
+            autostart_entry::START_IN_BACKGROUND => requests.push(Request::StartInBackground),
+            _ => {}
+        }
+    }
+    if requests.is_empty() {
+        requests.push(Request::ShowPopup);
+    }
+    requests
+}
+
+/// Carry out the arguments of a start.
 ///
-/// Used both at first launch and (via the single-instance plugin) when a second
-/// process is started — typically by a KDE global shortcut bound to
+/// Used at first launch and when a later start hands its arguments over the
+/// single-instance socket, typically by a GNOME or KDE shortcut bound to
 /// `copywraith --toggle` / `--starred` / `--paste-plaintext`.
 #[cfg(target_os = "linux")]
 fn dispatch_cli_command(app: &tauri::AppHandle, argv: &[String]) {
-    for arg in argv.iter().skip(1) {
-        match arg.as_str() {
-            "--toggle" | "toggle" => {
-                let _ = toggle_popup(app, false);
+    for request in requests_in(argv) {
+        match request {
+            Request::TogglePopup => {
+                let _ = toggle_popup(app, false, false);
             }
-            "--starred" | "starred" => {
-                let _ = toggle_popup(app, true);
+            Request::StarredPopup => {
+                let _ = toggle_popup(app, true, false);
             }
-            "--paste-plaintext" | "paste-plaintext" => {
+            Request::PastePlaintext => {
+                paste::forget_paste_target(app);
                 paste::paste_most_recent_plaintext(app);
             }
-            _ => {}
+            Request::StartInBackground => {}
+            Request::ShowPopup => show_popup_after_a_plain_start(app),
         }
+    }
+}
+
+/// A start without a command shows the popup, except while an autostart entry
+/// written before entries had the background argument still exists: that start
+/// is the login start, and it brings the entry up to date. So it is read
+/// before the entry is refreshed at a start.
+#[cfg(target_os = "linux")]
+fn show_popup_after_a_plain_start(app: &tauri::AppHandle) {
+    if linux::autostart_entry_opens_the_popup() {
+        log::info!("A start without a command while an old autostart entry exists is the login start; the popup stays hidden");
+        linux::refresh_autostart_entry();
+        return;
+    }
+    show_popup_when_drawn(app);
+}
+
+/// Show the popup when it is not open yet, unlike the toggle of a shortcut.
+/// The window itself is asked: the recorded state can say "open" for a window
+/// that is hidden, and the toggle would then close it instead of showing it.
+#[cfg(desktop)]
+fn show_popup(app: &tauri::AppHandle, starred_only: bool) {
+    let Some(popup) = app.get_webview_window("popup") else {
+        return;
+    };
+    if popup.is_visible().unwrap_or(false) {
+        return;
+    }
+    let _ = toggle_popup(app, starred_only, false);
+}
+
+/// Show the popup as soon as it has been drawn, or now if it has been.
+#[cfg(target_os = "linux")]
+fn show_popup_when_drawn(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.popup_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        show_popup(app, false);
+    } else {
+        state
+            .popup_show_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The frontend of the popup calls this once it is drawn. A start that asked
+/// for the popup before that shows it now, instead of an empty window.
+#[tauri::command]
+fn popup_ready(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    {
+        let state = app.state::<AppState>();
+        state
+            .popup_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if state
+            .popup_show_requested
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            show_popup(&app, false);
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+}
+
+#[cfg(all(test, desktop))]
+mod request_tests {
+    use super::{requests_in, Request};
+
+    fn requests(arguments: &[&str]) -> Vec<Request> {
+        let argv: Vec<String> = std::iter::once("copywraith")
+            .chain(arguments.iter().copied())
+            .map(String::from)
+            .collect();
+        requests_in(&argv)
+    }
+
+    #[test]
+    fn a_start_without_a_command_shows_the_popup() {
+        assert_eq!(requests(&[]), [Request::ShowPopup]);
+        // What is not known is ignored; it does not hide the popup.
+        assert_eq!(requests(&["--verbose"]), [Request::ShowPopup]);
+    }
+
+    #[test]
+    fn the_autostart_start_shows_nothing() {
+        assert_eq!(requests(&["--background"]), [Request::StartInBackground]);
+    }
+
+    #[test]
+    fn the_shortcuts_keep_their_commands() {
+        assert_eq!(requests(&["--toggle"]), [Request::TogglePopup]);
+        assert_eq!(requests(&["--starred"]), [Request::StarredPopup]);
+        assert_eq!(requests(&["--paste-plaintext"]), [Request::PastePlaintext]);
+        assert_eq!(
+            requests(&["toggle", "--paste-plaintext"]),
+            [Request::TogglePopup, Request::PastePlaintext]
+        );
     }
 }
 
@@ -833,12 +999,13 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "tray_show" => {
-                let _ = toggle_popup(app, false);
+                let _ = toggle_popup(app, false, false);
             }
             "tray_starred" => {
-                let _ = toggle_popup(app, true);
+                let _ = toggle_popup(app, true, false);
             }
             "tray_paste_plain" => {
+                paste::forget_paste_target(app);
                 paste::paste_most_recent_plaintext(app);
             }
             "tray_autostart" => {
@@ -860,9 +1027,25 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);
     }
+    if let Some(dir) = linux::tray_icon_dir() {
+        tray = tray.temp_dir_path(dir);
+    }
 
     tray.build(app)?;
     Ok(())
+}
+
+/// Remove expired graveyard rows hourly while the app keeps running.
+fn start_graveyard_maintenance_loop(storage: Arc<storage::LocalStorage>) {
+    tauri::async_runtime::spawn(async move {
+        const PURGE_INTERVAL_SECS: u64 = 60 * 60;
+        loop {
+            tokio::time::sleep(Duration::from_secs(PURGE_INTERVAL_SECS)).await;
+            if let Err(error) = storage.purge_expired_graveyard_at(chrono::Utc::now()) {
+                log::warn!("Failed to purge expired graveyard entries: {}", error);
+            }
+        }
+    });
 }
 
 fn start_sync_loop(
@@ -877,10 +1060,16 @@ fn start_sync_loop(
         let mut current_interval = BASE_INTERVAL_SECS;
 
         loop {
-            // Push local unsynced entries first
-            sync_client.sync_unsynced_entries(&storage).await;
+            // Start pushing local unsynced entries without waiting. A slow
+            // upload must not hold up pulling entries from other devices; the
+            // push lock makes extra passes while one batch runs return at once.
+            let push_client = sync_client.clone();
+            let push_storage = storage.clone();
+            drop(tauri::async_runtime::spawn(async move {
+                let _ = push_client.sync_unsynced_entries(&push_storage).await;
+            }));
 
-            // Then pull entries created on other devices
+            // Pull entries created on other devices while the push runs.
             match sync_client.pull_new_entries(&storage).await {
                 Ok(result) => {
                     let _ = app.emit("sync-endpoint-status", &result.endpoint_status);
@@ -925,3 +1114,6 @@ fn start_sync_loop(
         }
     });
 }
+
+#[cfg(all(desktop, any(target_os = "linux", test)))]
+mod autostart_entry;

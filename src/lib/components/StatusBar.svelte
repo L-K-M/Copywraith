@@ -1,23 +1,45 @@
 <script lang="ts">
 	import { Button, MovableDialog, ProgressBar } from '@lkmc/system7-ui';
 	import { onMount } from 'svelte';
-	import { TauriService } from '$lib/tauri';
-	import { entries, starredOnly } from '$lib/util/clipboardStore';
-	import { isMobile, platform } from '$lib/util/platform';
-	import { setSyncEndpointStatus, syncEndpointStatus } from '$lib/util/syncStatusStore';
+	import { TauriService } from '#lib/tauri.ts';
+	import {
+		entries,
+		starredOnly,
+		filterText,
+		hasMoreEntries,
+		loadError
+	} from '#lib/util/clipboardStore.ts';
+	import { isMobile, platform } from '#lib/util/platform.ts';
+	import { setSyncEndpointStatus, syncEndpointStatus } from '#lib/util/syncStatusStore.ts';
+	import { refusedPushLabel } from '#lib/util/syncRefused.ts';
+	import { listCountLabel } from '#lib/util/listState.ts';
 	import CapturePauseControl from './CapturePauseControl.svelte';
 
 	let {
 		progressVisible = false,
 		progressValue = 0,
-		progressTone = 'normal'
+		progressTone = 'normal',
+		progressLabel = '',
+		syncDetailsOpen = $bindable(false),
+		onshortcuts
 	}: {
 		progressVisible?: boolean;
 		progressValue?: number;
 		progressTone?: 'normal' | 'success' | 'error';
+		progressLabel?: string;
+		syncDetailsOpen?: boolean;
+		onshortcuts?: () => void;
 	} = $props();
 
-	let entryCount = $derived($entries.length);
+	let countLabel = $derived(
+		listCountLabel({
+			count: $entries.length,
+			hasMore: $hasMoreEntries,
+			filter: $filterText,
+			starredOnly: $starredOnly,
+			error: $loadError
+		})
+	);
 	let mod = $derived($platform === 'macos' ? '⌘' : 'Ctrl+');
 	let shortcutHint = $derived(
 		`Enter paste · ${$platform === 'macos' ? '⇧' : 'Shift+'}Enter plain · ${mod}1–9 quick paste · ${mod}S star`
@@ -33,13 +55,14 @@
 			`↑/↓, Page Up/Down: move · ${mod}F: filter`
 		].join('\n')
 	);
-	let starredLabel = $derived($starredOnly ? ' (starred)' : '');
-	let showSyncDetails = $state(false);
 	let configuredLocalUrl: string | null = $state(null);
 	let configuredVpnUrl: string | null = $state(null);
 	let settingsError: string | null = $state(null);
 	let isSyncing = $state(false);
 	let lastSyncSummary: string | null = $state(null);
+	let refusedTooLarge = $state(0);
+	let refusedOther = $state(0);
+	let refusedLabel = $derived(refusedPushLabel(refusedTooLarge, refusedOther));
 
 	function formatEndpointHost(url: string | null): string {
 		if (!url) return '';
@@ -116,7 +139,19 @@
 
 	onMount(() => {
 		void loadSyncSettings();
+		void loadRefusedPushCounts();
 	});
+
+	async function loadRefusedPushCounts() {
+		try {
+			const counts = await TauriService.getRefusedPushCounts();
+			refusedTooLarge = counts?.too_large ?? 0;
+			refusedOther = counts?.refused ?? 0;
+		} catch {
+			refusedTooLarge = 0;
+			refusedOther = 0;
+		}
+	}
 
 	/**
 	 * Opening the details panel is a read-only action.
@@ -127,9 +162,10 @@
 	 */
 	function toggleSyncDetails(event: MouseEvent) {
 		event.stopPropagation();
-		showSyncDetails = !showSyncDetails;
-		if (showSyncDetails) {
+		syncDetailsOpen = !syncDetailsOpen;
+		if (syncDetailsOpen) {
 			void loadSyncSettings();
+			void loadRefusedPushCounts();
 		}
 	}
 
@@ -190,19 +226,41 @@
 			lastSyncSummary = 'Sync failed. See the message below.';
 		} finally {
 			isSyncing = false;
+			void loadRefusedPushCounts();
 		}
 	}
 </script>
 
 <div class="status-bar" class:mobile={$isMobile}>
-	<span class="status-text">
-		{entryCount} item{entryCount !== 1 ? 's' : ''}{starredLabel}
-	</span>
 	{#if $isMobile && progressVisible}
-		<div class="mobile-sync-progress" class:success={progressTone === 'success'} class:error={progressTone === 'error'}>
-			<ProgressBar value={progressValue} max={100} height={8} ariaLabel="Mobile sync progress" />
+		<!--
+			A phone has no room in the status row for the stage name, so the
+			current stage and percent sit in their own strip above it. The live
+			region tells TalkBack what the bar is doing, not just its value.
+		-->
+		<div
+			class="mobile-progress-strip"
+			class:success={progressTone === 'success'}
+			class:error={progressTone === 'error'}
+			role="status"
+			aria-live="polite"
+		>
+			<div class="mobile-progress-heading">
+				<span class="mobile-progress-label">{progressLabel || 'Updating clipboard history...'}</span>
+				<span class="mobile-progress-percent" aria-hidden="true">{Math.round(progressValue)}%</span>
+			</div>
+			<ProgressBar
+				value={progressValue}
+				max={100}
+				height={8}
+				ariaLabel={progressLabel || 'Mobile sync progress'}
+			/>
 		</div>
-	{:else}
+	{/if}
+	<div class="status-row">
+		<span class="status-text" aria-live="polite">
+			{countLabel}
+		</span>
 		<span class="status-hint" title={$isMobile ? undefined : shortcutHelp}>
 			{#if $isMobile}
 				Tap to copy
@@ -210,33 +268,45 @@
 				{shortcutHint}
 			{/if}
 		</span>
-	{/if}
-	<div class="sync-status-wrap">
-		{#if !$isMobile}
-			<CapturePauseControl />
-		{/if}
-		<button
-			type="button"
-			class="status-endpoint"
-			class:online={$syncEndpointStatus.state === 'online'}
-			class:disabled={$syncEndpointStatus.state === 'disabled'}
-			class:unreachable={$syncEndpointStatus.state === 'unreachable' ||
-				$syncEndpointStatus.state === 'error'}
-			class:unauthorized={$syncEndpointStatus.state === 'unauthorized'}
-			class:checking={$syncEndpointStatus.state === 'checking'}
-			title={endpointTooltip}
-			aria-expanded={showSyncDetails}
-			onclick={toggleSyncDetails}
-		>
-			{endpointText}
-		</button>
+		<div class="sync-status-wrap">
+			{#if !$isMobile}
+				<button
+					type="button"
+					class="status-help"
+					title="Keyboard shortcuts (?)"
+					aria-label="Keyboard shortcuts"
+					onclick={onshortcuts}
+				>
+					?
+				</button>
+				<CapturePauseControl />
+			{/if}
+			<button
+				type="button"
+				class="status-endpoint"
+				class:online={$syncEndpointStatus.state === 'online'}
+				class:disabled={$syncEndpointStatus.state === 'disabled'}
+				class:unreachable={$syncEndpointStatus.state === 'unreachable' ||
+					$syncEndpointStatus.state === 'error'}
+				class:unauthorized={$syncEndpointStatus.state === 'unauthorized'}
+				class:checking={$syncEndpointStatus.state === 'checking'}
+				title={endpointTooltip}
+				aria-expanded={syncDetailsOpen}
+				onclick={toggleSyncDetails}
+			>
+				{endpointText}
+			</button>
 
+		</div>
 	</div>
 </div>
 
-{#if showSyncDetails}
-	<MovableDialog title="Sync Details" width="360px" onclose={() => (showSyncDetails = false)}>
+{#if syncDetailsOpen}
+	<MovableDialog title="Sync Details" width="360px" onclose={() => (syncDetailsOpen = false)}>
 		<div class="sync-details-body" class:mobile={$isMobile} role="status">
+			{#if refusedLabel}
+				<p class="sync-refused">{refusedLabel}. Sync Now tries them again.</p>
+			{/if}
 			<div class="sync-details-row">
 				<span>State</span>
 				<strong>{endpointText}</strong>
@@ -280,16 +350,21 @@
 <style>
 	.status-bar {
 		position: relative;
-		display: grid;
-		grid-template-columns: auto minmax(48px, 1fr) auto;
-		align-items: center;
-		gap: 8px;
-		padding: 4px 8px;
+		display: flex;
+		flex-direction: column;
 		border-top: 1px solid #000;
 		background: #eee;
 		font-size: 13px;
 		user-select: none;
 		flex-shrink: 0;
+	}
+
+	.status-row {
+		display: grid;
+		grid-template-columns: auto minmax(48px, 1fr) auto;
+		align-items: center;
+		gap: 8px;
+		padding: 4px 8px;
 	}
 
 	.status-text {
@@ -304,6 +379,17 @@
 		gap: 6px;
 		justify-self: end;
 		min-width: 0;
+	}
+
+	.status-help {
+		padding: 2px 6px;
+		border: 1px solid #777;
+		background: #f5f5f5;
+		color: inherit;
+		font: inherit;
+		font-size: 13px;
+		white-space: nowrap;
+		cursor: pointer;
 	}
 
 	.status-endpoint {
@@ -349,6 +435,8 @@
 		flex-direction: column;
 		gap: 6px;
 		font-size: 12px;
+		max-height: calc(100vh - 170px);
+		overflow-y: auto;
 	}
 
 	.sync-details-row {
@@ -369,6 +457,11 @@
 	.sync-details-body p {
 		margin: 8px 0;
 		line-height: 1.35;
+	}
+
+	.sync-details-body .sync-refused {
+		margin: 0 0 4px;
+		font-weight: bold;
 	}
 
 	.sync-details-actions {
@@ -398,17 +491,42 @@
 		min-width: 0;
 	}
 
-	.mobile-sync-progress {
-		justify-self: stretch;
-		min-width: 64px;
+	.mobile-progress-strip {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 6px 8px 5px;
+		border-bottom: 1px solid #000;
 	}
 
-	.mobile-sync-progress.success {
-		filter: hue-rotate(80deg) saturate(1.2);
+	.mobile-progress-heading {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 8px;
+		font-size: 16px;
+		line-height: 20px;
 	}
 
-	.mobile-sync-progress.error {
-		filter: hue-rotate(170deg) saturate(1.2);
+	.mobile-progress-label {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-weight: bold;
+	}
+
+	.mobile-progress-percent {
+		flex-shrink: 0;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.mobile-progress-strip.success .mobile-progress-label {
+		color: #1d5c24;
+	}
+
+	.mobile-progress-strip.error .mobile-progress-label {
+		color: #a01717;
 	}
 
 	/*
@@ -421,7 +539,7 @@
 	 * The middle track keeps room for the sync progress bar, and the endpoint
 	 * button shrinks to its own track (ellipsizing) instead of painting over it.
 	 */
-	.status-bar.mobile {
+	.status-bar.mobile .status-row {
 		grid-template-columns: auto minmax(64px, 1fr) auto;
 		padding-bottom: calc(4px + var(--safe-area-bottom, 0px));
 	}
@@ -437,7 +555,7 @@
 
 	.status-bar.mobile .status-endpoint {
 		max-width: 60vw;
-		min-height: 32px;
+		min-height: 44px;
 		padding: 4px 8px;
 		font-size: 16px;
 	}

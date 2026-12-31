@@ -11,6 +11,7 @@ const handler = component.slice(component.indexOf('async function handleSyncNow(
 for (const state of ['unreachable', 'disabled', 'checking']) {
 	test(`manual sync does not claim success when ${state}`, async () => {
 		const context = createContext({
+		loadRefusedPushCounts() {},
 			isSyncing: false,
 			lastSyncSummary: null,
 			configuredLocalUrl: null,
@@ -28,6 +29,7 @@ for (const state of ['unreachable', 'disabled', 'checking']) {
 for (const [pulled, expected] of [[0, 'No new entries pulled.'], [1, 'Pulled 1 entry.'], [2, 'Pulled 2 entries.']]) {
 	test(`manual sync reports ${pulled} pulled entries`, async () => {
 		const context = createContext({
+		loadRefusedPushCounts() {},
 			isSyncing: false,
 			lastSyncSummary: null,
 			configuredLocalUrl: null,
@@ -43,6 +45,7 @@ for (const [pulled, expected] of [[0, 'No new entries pulled.'], [1, 'Pulled 1 e
 
 test('manual sync points at the password when the server rejects it', async () => {
 	const context = createContext({
+		loadRefusedPushCounts() {},
 		isSyncing: false,
 		lastSyncSummary: null,
 		configuredLocalUrl: null,
@@ -79,3 +82,22 @@ for (const state of ['unauthorized', 'error', 'online', 'unreachable']) {
 test('status store treats an unknown state as unreachable', () => {
 	assert.equal(storeModule.exports.normalizeSyncEndpointStatus({ state: 'haunted' }).state, 'unreachable');
 });
+
+const refusedUtil = readFileSync(new URL('../../src/lib/util/syncRefused.ts', import.meta.url), 'utf8');
+const refusedModule = { exports: {} };
+new Function('module', 'exports', ts.transpileModule(refusedUtil, {
+	compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+}).outputText)(refusedModule, refusedModule.exports);
+
+for (const [tooLarge, refused, expected] of [
+	[0, 0, ''],
+	[1, 0, '1 clip is too large for the server'],
+	[2, 0, '2 clips are too large for the server'],
+	[0, 1, '1 clip was refused by the server'],
+	[1, 1, '2 clips were refused by the server'],
+	[0, 2, '2 clips were refused by the server']
+]) {
+	test(`refused clips label for ${tooLarge} too large and ${refused} other`, () => {
+		assert.equal(refusedModule.exports.refusedPushLabel(tooLarge, refused), expected);
+	});
+}

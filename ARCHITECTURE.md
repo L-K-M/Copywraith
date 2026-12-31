@@ -61,7 +61,9 @@ serialized payload).
 
 1. **Capture.** Desktop owns a native clipboard monitor in Rust
    (`src-tauri/src/clipboard.rs`); content is read in priority order
-   `Image > File > Html > Rtf > Text`. Android captures on app open/resume, via
+   `Image > File > Text/HTML/RTF`, except that copied text published beside a
+   rendered image (spreadsheet cells) wins unless its markup is only an `<img>`.
+   Android captures on app open/resume, via
    the share sheet, or via the optional Shizuku listener.
 2. **Normalize & dedup.** The entry is normalized into flavors and hashed.
 3. **Store locally.** Written to a local SQLite DB plus a blob directory.

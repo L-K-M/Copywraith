@@ -5,9 +5,9 @@
 		debouncedLoad,
 		moveSelection,
 		pasteSelectedEntry
-	} from '$lib/util/clipboardStore';
+	} from '#lib/util/clipboardStore.ts';
 	import { Button, Checkbox } from '@lkmc/system7-ui';
-	import { isMobile } from '$lib/util/platform';
+	import { isMobile } from '#lib/util/platform.ts';
 
 	let { onsettings }: { onsettings?: () => void } = $props();
 
@@ -16,6 +16,17 @@
 	export function focus() {
 		filterInput?.focus();
 		filterInput?.select();
+	}
+
+	/** Append a printable key pressed outside the field and focus the filter. */
+	export function typeToFilter(character: string) {
+		if (!filterInput) return;
+		const nextValue = `${$filterText}${character}`;
+		filterInput.focus();
+		filterInput.value = nextValue;
+		filterText.set(nextValue);
+		debouncedLoad();
+		filterInput.setSelectionRange(nextValue.length, nextValue.length);
 	}
 
 	function handleInput(e: Event) {
@@ -176,20 +187,22 @@
 	 * library, hence :global; the label stays the tap target it already is.
 	 */
 	.filter-bar.mobile .filter-input {
-		min-height: 40px;
+		min-height: 44px;
+		padding-right: 64px;
 	}
 
 	.filter-bar.mobile .clear-filter-btn {
-		height: 32px;
+		height: 44px;
+		min-width: 52px;
 		font-size: 16px;
 	}
 
 	.filter-bar.mobile :global(.sys7-checkbox) {
-		min-height: 40px;
+		min-height: 44px;
 	}
 
 	.filter-bar.mobile :global(.sys7-btn) {
-		min-height: 36px;
+		min-height: 44px;
 	}
 
 	@media (max-width: 520px) {

@@ -1,5 +1,17 @@
 import { addPluginListener, invoke, type PluginListener } from '@tauri-apps/api/core';
-import type { ClipboardEntry, Settings, ShortcutStatus } from './types';
+import type {
+	ClipboardEntry,
+	DeletedEntry,
+	HistoryExportResult,
+	HistoryImportResult,
+	RetentionLimits,
+	RetentionSummary,
+	Settings,
+	SettingsUpdate,
+	ShortcutStatus,
+	StorageUsage,
+	UpdateSettingsResult
+} from './types';
 import type { SyncEndpointStatusInput } from './util/syncStatusStore';
 import type { CapturePauseStatus } from './util/capturePause';
 
@@ -8,9 +20,20 @@ export interface SyncNowResult {
 	endpoint_status: SyncEndpointStatusInput;
 }
 
+export interface RefusedPushCounts {
+	too_large: number;
+	refused: number;
+}
+
+export interface RejectedShare {
+	file_name: string;
+	reason: string;
+}
+
 export interface ImportPendingSharesResult {
 	imported: number;
 	skipped: number;
+	rejected?: RejectedShare[];
 }
 
 export interface PendingSharesStatus {
@@ -69,8 +92,41 @@ export class TauriService {
 		return await invoke('delete_entry', { id });
 	}
 
+	static async restoreEntry(id: string): Promise<boolean> {
+		return await invoke('restore_entry', { id });
+	}
+
+	/** Soft-deleted entries waiting in the 24-hour graveyard. */
+	static async getDeletedEntries(limit = 100): Promise<DeletedEntry[]> {
+		return await invoke('get_deleted_entries', { limit });
+	}
+
+	static async deleteEntryPermanently(id: string): Promise<boolean> {
+		return await invoke('delete_entry_permanently', { id });
+	}
+
+	static async emptyGraveyard(entries: DeletedEntry[]): Promise<number> {
+		const confirmed = entries.map(({ entry, deleted_at }) => [entry.id, deleted_at]);
+		return await invoke('empty_graveyard', { confirmed });
+	}
+
 	static async getEntryImage(id: string): Promise<string | null> {
 		return await invoke('get_entry_image', { id });
+	}
+
+	/** Reveal one sensitive image only for an explicit preview action. */
+	static async revealEntryImage(id: string): Promise<string | null> {
+		return await invoke('reveal_entry_image', { id });
+	}
+
+	/** Reveal one sensitive text payload only for an explicit preview action. */
+	static async revealEntryText(id: string): Promise<string | null> {
+		return await invoke('reveal_entry_text', { id });
+	}
+
+	/** Set the device-local sensitivity decision and return the updated entry projection. */
+	static async setEntrySensitive(id: string, sensitive: boolean): Promise<ClipboardEntry> {
+		return await invoke('set_entry_sensitive', { id, sensitive });
 	}
 
 	/**
@@ -96,10 +152,55 @@ export class TauriService {
 		return await invoke('get_settings');
 	}
 
-	static async updateSettings(settings: Settings): Promise<void> {
-		await invoke('update_settings', { settings });
+	static async getStorageUsage(): Promise<StorageUsage> {
+		return await invoke('get_storage_usage');
 	}
 
+	/**
+	 * Save the settings. On the desktop this also registers the shortcuts; the
+	 * answer names the ones the system refused, whose earlier keys are kept.
+	 */
+	static async updateSettings(settings: SettingsUpdate, previewId?: string): Promise<UpdateSettingsResult> {
+		const result: UpdateSettingsResult | null = await invoke('update_settings', { settings, previewId });
+		return result ?? { kept_shortcuts: [] };
+	}
+
+	static async previewRetention(
+		limits: RetentionLimits,
+		serverConfigured?: boolean
+	): Promise<RetentionSummary> {
+		return await invoke('preview_retention', {
+			limits,
+			serverConfigured: serverConfigured ?? null
+		});
+	}
+
+	static async applyRetention(limits: RetentionLimits, previewId: string): Promise<RetentionSummary> {
+		return await invoke('apply_retention', { limits, previewId });
+	}
+
+	static async exportHistory(includeSensitive = false): Promise<HistoryExportResult> {
+		return await invoke('export_history', { includeSensitive });
+	}
+
+	/** Create a temporary owner-only file for a sliced import upload. */
+	static async beginHistoryImport(): Promise<string> {
+		return await invoke('begin_history_import');
+	}
+
+	static async appendHistoryImportChunk(token: string, chunk: string): Promise<void> {
+		await invoke('append_history_import_chunk', { token, chunk });
+	}
+
+	static async importHistory(token: string): Promise<HistoryImportResult> {
+		return await invoke('import_history', { token });
+	}
+
+	static async cancelHistoryImport(token: string): Promise<boolean> {
+		return await invoke('cancel_history_import', { token });
+	}
+
+	/** Register the stored shortcuts again, without saving anything. */
 	static async reregisterShortcuts(): Promise<void> {
 		await invoke('reregister_shortcuts');
 	}
@@ -126,7 +227,16 @@ export class TauriService {
 
 	/** Push local changes and pull the latest entries from the server now. */
 	static async syncNow(): Promise<SyncNowResult> {
-		return await invoke('sync_now');
+		return await invoke('sync_now', { mode: 'manual' });
+	}
+
+	static async refreshSync(): Promise<SyncNowResult> {
+		return await invoke('sync_now', { mode: 'automatic' });
+	}
+
+	/** Clips the server refused, split into too-large (413) and other refusals. */
+	static async getRefusedPushCounts(): Promise<RefusedPushCounts> {
+		return await invoke('get_refused_push_counts');
 	}
 
 	/** Reset pull cursor so the next sync re-scans server entries. */
@@ -168,5 +278,13 @@ export class TauriService {
 	/** Hides the popup window (and NSPanel on macOS when enabled). */
 	static async hidePopup(): Promise<void> {
 		await invoke('hide_popup');
+	}
+
+	/**
+	 * Tell the desktop backend that the popup is drawn. The desktop app starts
+	 * hidden; a start that wants the popup shows it when it hears this.
+	 */
+	static async popupReady(): Promise<void> {
+		await invoke('popup_ready');
 	}
 }

@@ -11,6 +11,8 @@ Do not regenerate with upgraded dependencies: these bytes test backward compatib
 - `text.enc`: `legacy ciphertext 🦀` in the existing `ENC:1:` envelope.
 - `blob.enc`: bytes `\x00\xfflegacy blob` in the existing `ENCB` envelope.
 - `legacy.db`: SQLite database missing flavor/search/sensitive columns.
+- `desktop-v0.4.1.db`: desktop SQLite database in the v0.4.1 schema, before
+  the device-local sensitivity answer column. Its secret-shaped text is invented.
 - `entry.json`: original ULID and serialized entry corresponding to its row.
 
 The desktop test adds its historical `synced` column before opening this shared

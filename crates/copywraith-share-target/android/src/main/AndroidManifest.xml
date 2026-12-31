@@ -15,8 +15,11 @@
             android:name="ch.lkmc.copywraith.share.LicensesActivity"
             android:exported="false" />
 
+        <!-- The launcher and other apps start this activity. A library that
+             targets Android 12 or later has to say so itself. -->
         <activity
             android:name="${applicationId}.MainActivity"
+            android:exported="true"
             tools:node="merge">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

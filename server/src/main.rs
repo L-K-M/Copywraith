@@ -6,11 +6,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use axum::extract::Request;
+use axum::http::{HeaderName, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -30,32 +33,42 @@ const FALLBACK_HTML: &str = r#"<!DOCTYPE html>
 </body>
 </html>"#;
 
-/// Swagger UI shell that loads OpenAPI JSON from /api-docs/openapi.json.
+/// API documentation without third-party scripts running in the admin origin.
 const SWAGGER_UI_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Copywraith API Docs</title>
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
 </head>
 <body>
-  <div id="swagger-ui"></div>
-  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-  <script>
-    window.ui = SwaggerUIBundle({
-      url: '/api-docs/openapi.json',
-      dom_id: '#swagger-ui',
-      deepLinking: true,
-      presets: [SwaggerUIBundle.presets.apis],
-    });
-  </script>
+  <p>Download the <a href="/api-docs/openapi.json">OpenAPI specification</a>.</p>
 </body>
 </html>"#;
+
+/// Bounds concurrent Argon2id derivations (64 MiB each) so a burst of stale
+/// passwords cannot exhaust memory or CPU while still running off the async
+/// workers.
+pub const MAX_CONCURRENT_PASSWORD_CHECKS: usize = 2;
 
 pub struct AppState {
     pub storage: Storage,
     pub crypto: SharedCryptoState,
+    /// Serialises password setup and change-password operations.
+    pub auth_op: tokio::sync::Mutex<()>,
+    /// Limits simultaneous Argon2id derivations.
+    pub password_checks: Arc<tokio::sync::Semaphore>,
+}
+
+impl AppState {
+    pub fn new(storage: Storage, crypto: SharedCryptoState) -> Self {
+        Self {
+            storage,
+            crypto,
+            auth_op: tokio::sync::Mutex::new(()),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PASSWORD_CHECKS)),
+        }
+    }
 }
 
 #[tokio::main]
@@ -83,10 +96,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("No password configured -- password setup required before use");
     }
 
-    let state = Arc::new(AppState {
-        storage,
-        crypto: Mutex::new(crypto_state),
-    });
+    let state = Arc::new(AppState::new(storage, Mutex::new(crypto_state)));
 
     // Resolve UI dist directory: check env var, then common relative paths
     let ui_dir = resolve_ui_dir();
@@ -118,11 +128,6 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn build_app(state: Arc<AppState>, ui_dir: Option<&std::path::Path>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
     let router = Router::new()
         .route("/swagger-ui", get(swagger_ui))
         .route("/swagger-ui/", get(swagger_ui))
@@ -140,9 +145,44 @@ fn build_app(state: Arc<AppState>, ui_dir: Option<&std::path::Path>) -> Router {
 
     router
         .layer(compression_layer())
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<axum::body::Body>| {
+                // Search queries can contain clipboard secrets.
+                tracing::info_span!("http_request", method = %request.method(), path = request.uri().path())
+            },
+        ))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// The admin UI only loads its own bundled scripts, styles, fonts and images
+/// (plus masked entry images exposed as blob: or data: URLs).
+const ADMIN_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(ADMIN_CSP),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    response
 }
 
 /// Gzip for API and admin UI responses, negotiated per request.
@@ -204,10 +244,10 @@ mod tests {
 
     fn test_app() -> (tempfile::TempDir, Router) {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState {
-            storage: Storage::new(dir.path()).unwrap(),
-            crypto: Mutex::new(CryptoState::load(dir.path()).unwrap()),
-        });
+        let state = Arc::new(AppState::new(
+            Storage::new(dir.path()).unwrap(),
+            Mutex::new(CryptoState::load(dir.path()).unwrap()),
+        ));
         (dir, build_app(state, None))
     }
 
@@ -227,6 +267,74 @@ mod tests {
             .headers()
             .get(header::CONTENT_ENCODING)
             .map(|value| value.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn responses_carry_restrictive_security_headers() {
+        let (_dir, app) = test_app();
+        for path in ["/api/health", "/", "/api-docs/openapi.json"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let headers = response.headers();
+            let csp = headers
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("script-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("img-src 'self' data: blob:"), "{path}: {csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+            assert!(csp.contains("object-src 'none'"), "{path}: {csp}");
+            assert_eq!(
+                headers
+                    .get("x-content-type-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff"),
+                "{path}"
+            );
+            assert_eq!(
+                headers
+                    .get("x-frame-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("DENY"),
+                "{path}"
+            );
+            assert_eq!(
+                headers
+                    .get("referrer-policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-referrer"),
+                "{path}"
+            );
+            assert_eq!(
+                headers
+                    .get("cross-origin-resource-policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("same-origin"),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_origin_cannot_read_api_responses() {
+        let (_dir, app) = test_app();
+        let response = app
+            .oneshot(
+                Request::get("/api/auth/status")
+                    .header(header::ORIGIN, "https://attacker.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
     }
 
     #[tokio::test]

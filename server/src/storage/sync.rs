@@ -130,6 +130,43 @@ fn save_receipt(
 }
 
 impl Storage {
+    /// v1 rich rows have to be identified with the authorized key before
+    /// a v2 client observes the initial head. Never publish an ambiguous head.
+    pub fn prepare_sync_identities(&self, dek: &[u8; 32]) -> anyhow::Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO metadata(key,value) VALUES ('typed_sync_v1','1')",
+            [],
+        )? != 0
+        {
+            let mut query = tx.prepare(&format!(
+                "SELECT {ENTRY_SELECT_COLUMNS},content_hash FROM entries
+                 WHERE blob_hash IS NULL AND content_type IN ('html','rtf','file') ORDER BY id"
+            ))?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut entry = row_to_entry(row)?;
+                let old: String = row.get(13)?;
+                decrypt_entry_text_fields(&mut entry, dek)?;
+                if entry
+                    .flavors
+                    .legacy_rich_hash(entry.content_type, None)
+                    .as_ref()
+                    == Some(&old)
+                {
+                    let hash = entry.flavors.payload_hash(entry.content_type, None);
+                    tx.execute(
+                        "UPDATE entries SET content_hash = ?1 WHERE id = ?2",
+                        params![hash, entry.id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn sync_info(&self) -> anyhow::Result<SyncInfo> {
         Ok(SyncInfo {
             version: SYNC_PROTOCOL_VERSION,
@@ -183,7 +220,11 @@ impl Storage {
                     .blob_hash
                     .as_ref()
                     .map(|_| format!("/api/sync/{server_id}/entries/{id}/blob"));
-                Some(EntryResponse { entry, blob_url })
+                Some(EntryResponse {
+                    entry,
+                    blob_url,
+                    unreadable: false,
+                })
             };
             changes.push(SyncChange {
                 sequence: u64::try_from(sequence)?,
@@ -230,6 +271,8 @@ impl Storage {
         }
 
         let mut retired_blob = None;
+        let mut inserted = false;
+        let mut deleted = false;
         let (outcome, generation) = match &request.action {
             SyncAction::Create { expected, payload } => {
                 let current = head(&tx, &payload.content_hash)?;
@@ -241,7 +284,7 @@ impl Storage {
                         .clone()
                         .unwrap_or_default()
                         .merge_legacy(payload.content_type, payload.text_content.as_deref());
-                    let (entry, _) = self.create_entry_in(
+                    let (entry, created) = self.create_entry_in(
                         &tx,
                         payload.content_type,
                         &flavors,
@@ -251,6 +294,7 @@ impl Storage {
                         &payload.content_hash,
                         Some(dek),
                     )?;
+                    inserted = created;
                     (
                         SyncOutcome::Applied,
                         Some(GenerationHead {
@@ -316,7 +360,7 @@ impl Storage {
                     }
                 };
                 if let Some(mut target) = target {
-                    retired_blob = self.delete_entry_in(&tx, &target.id)?.1;
+                    (deleted, retired_blob) = self.delete_entry_in(&tx, &target.id)?;
                     target.state = GenerationState::Deleted;
                     (SyncOutcome::Applied, Some(target))
                 } else if matches!(
@@ -340,6 +384,12 @@ impl Storage {
         };
         save_receipt(&tx, Some(&fingerprint), request.action.kind(), &result)?;
         tx.commit()?;
+        if inserted {
+            self.entry_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if deleted {
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+        }
         self.remove_unreferenced_blob(&db, retired_blob.as_deref())?;
         Ok(result)
     }

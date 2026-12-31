@@ -10,6 +10,11 @@ use crate::native_clipboard::{ClipboardPayload, NativeClipboard};
 use crate::storage::LocalStorage;
 use crate::sync::SyncClient;
 
+/// Bounded retry for a clipboard that answers slowly or is briefly locked.
+const CAPTURE_RETRY_ATTEMPTS: usize = 2;
+
+const CAPTURE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Subscribe before starting the native watcher; capture runs on its worker.
 pub fn start_monitoring(
     app: tauri::AppHandle,
@@ -21,11 +26,6 @@ pub fn start_monitoring(
     if let Err(error) = clipboard.start_monitor(
         move || {
             let state = callback_app.state::<crate::AppState>();
-            if let Ok(guard) = state.suppress_monitor_until.lock() {
-                if guard.is_some_and(|deadline| std::time::Instant::now() < deadline) {
-                    return;
-                }
-            }
             // Paused: do not even read the clipboard.
             if state
                 .capture_pause
@@ -47,11 +47,11 @@ pub fn start_monitoring(
 
 /// Handle a clipboard change by reading current clipboard contents and storing them.
 ///
-/// Priority order for primary entry type: Image > File > Text/HTML/RTF bundle.
-/// If an image is present, we store the image so the UI can render a thumbnail
-/// preview. If files are present, we store them as a file-list entry. For
-/// text-based payloads we capture all available standard flavors together
-/// (`text/plain`, `text/html`, `text/rtf`) in one logical entry.
+/// Priority order for primary entry type: Image > File > Text/HTML/RTF bundle,
+/// except that non-empty text published beside a rendered image is kept as
+/// text unless its HTML is only an `<img>` wrapper (see `read_payload`). Text
+/// entries capture all available standard flavors together (`text/plain`,
+/// `text/html`, `text/rtf`).
 fn handle_clipboard_change(
     app: &tauri::AppHandle,
     clipboard: &NativeClipboard,
@@ -60,7 +60,15 @@ fn handle_clipboard_change(
 ) {
     let source_app = read_cached_source_app(app);
 
-    let payload = match clipboard.read() {
+    let mut local_only = false;
+    let payload = match read_with_retry(
+        || {
+            let (payload, marked_local) = clipboard.read_with_local_only()?;
+            local_only = marked_local;
+            Ok(payload)
+        },
+        std::thread::sleep,
+    ) {
         Ok(payload) => payload,
         Err(error) => {
             log::error!("Failed to capture clipboard: {error}");
@@ -79,6 +87,7 @@ fn handle_clipboard_change(
                 Some(&bytes),
                 &content_hash,
                 source_app.as_deref(),
+                local_only,
             );
             return;
         }
@@ -94,6 +103,7 @@ fn handle_clipboard_change(
                     Some(&bytes),
                     &content_hash,
                     source_app.as_deref(),
+                    local_only,
                 );
                 return;
             }
@@ -111,6 +121,7 @@ fn handle_clipboard_change(
                 None,
                 &content_hash,
                 source_app.as_deref(),
+                local_only,
             );
             return;
         }
@@ -120,7 +131,11 @@ fn handle_clipboard_change(
             log::debug!("Skipping clipboard content marked private by its source");
             return;
         }
-        ClipboardPayload::Empty => return,
+        ClipboardPayload::OwnWrite => return,
+        ClipboardPayload::Empty => {
+            log::debug!("Clipboard was empty after retrying");
+            return;
+        }
     };
     if !flavors.is_empty() {
         let content_type = if flavors.text_plain.is_some() {
@@ -141,8 +156,33 @@ fn handle_clipboard_change(
             None,
             &content_hash,
             source_app.as_deref(),
+            local_only,
         );
     }
+}
+
+/// Read once, and retry when the board is empty or unreadable.
+///
+/// An X11 owner that is still busy preparing a large copy can time out the
+/// first selection request; Windows briefly locks the clipboard while another
+/// process writes it. Our own writes and private markers are not retried.
+fn read_with_retry(
+    mut read: impl FnMut() -> Result<ClipboardPayload, String>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<ClipboardPayload, String> {
+    let mut result = read();
+    for _ in 0..CAPTURE_RETRY_ATTEMPTS {
+        let retryable = match &result {
+            Ok(ClipboardPayload::Empty) | Err(_) => true,
+            Ok(_) => false,
+        };
+        if !retryable {
+            return result;
+        }
+        sleep(CAPTURE_RETRY_DELAY);
+        result = read();
+    }
+    result
 }
 
 #[cfg(desktop)]
@@ -171,22 +211,26 @@ fn store_entry(
     blob_content: Option<&[u8]>,
     content_hash: &str,
     source_app: Option<&str>,
+    local_only: bool,
 ) {
-    match storage.insert_entry(
+    match storage.insert_entry_with_local_only(
         content_type,
         flavors,
         blob_content,
         content_hash,
         source_app,
+        local_only,
     ) {
         Ok(Some(entry)) => {
-            let _ = app.emit("clipboard-updated", &entry);
-            // Trigger background sync
-            let sync = sync_client.clone();
-            let storage = storage.clone();
-            tauri::async_runtime::spawn(async move {
-                sync.sync_entry(&entry, &storage).await;
-            });
+            let _ = app.emit("clipboard-updated", ());
+            if !local_only {
+                // Trigger background sync
+                let sync = sync_client.clone();
+                let storage = storage.clone();
+                tauri::async_runtime::spawn(async move {
+                    sync.sync_entry(&entry, &storage).await;
+                });
+            }
         }
         Ok(None) => {
             // Duplicate content — still notify frontend of potential reorder
@@ -276,5 +320,99 @@ mod tests {
         let fake = file(&dir, "not-really.png", b"plain text");
 
         assert_eq!(single_image_file(&[fake]), None);
+    }
+
+    #[test]
+    fn slow_or_locked_clipboard_is_read_again_once_it_answers() {
+        use super::{read_with_retry, CAPTURE_RETRY_DELAY};
+        use crate::native_clipboard::ClipboardPayload;
+        use copywraith_core::models::ClipboardFlavors;
+
+        let mut reads = 0;
+        let mut sleeps = 0;
+        let result = read_with_retry(
+            || {
+                reads += 1;
+                if reads == 1 {
+                    Ok(ClipboardPayload::Empty)
+                } else {
+                    Ok(ClipboardPayload::Flavors(ClipboardFlavors {
+                        text_plain: Some("slow copy".into()),
+                        ..Default::default()
+                    }))
+                }
+            },
+            |duration| {
+                assert_eq!(duration, CAPTURE_RETRY_DELAY);
+                sleeps += 1;
+            },
+        );
+        assert!(
+            matches!(result, Ok(ClipboardPayload::Flavors(ref flavors)) if flavors.text_plain.as_deref() == Some("slow copy"))
+        );
+        assert_eq!(reads, 2);
+        assert_eq!(sleeps, 1);
+    }
+
+    #[test]
+    fn own_writes_private_markers_and_content_are_not_retried() {
+        use super::{read_with_retry, CAPTURE_RETRY_DELAY};
+        use crate::native_clipboard::ClipboardPayload;
+
+        for payload in [
+            ClipboardPayload::OwnWrite,
+            ClipboardPayload::Private,
+            ClipboardPayload::Image(vec![1, 2, 3]),
+            ClipboardPayload::Files(vec!["/tmp/a".into()]),
+            ClipboardPayload::Empty,
+        ] {
+            let mut reads = 0;
+            let mut sleeps = 0;
+            let result = read_with_retry(
+                || {
+                    reads += 1;
+                    Ok(match &payload {
+                        ClipboardPayload::OwnWrite => ClipboardPayload::OwnWrite,
+                        ClipboardPayload::Private => ClipboardPayload::Private,
+                        ClipboardPayload::Image(bytes) => ClipboardPayload::Image(bytes.clone()),
+                        ClipboardPayload::Files(files) => ClipboardPayload::Files(files.clone()),
+                        _ => ClipboardPayload::Empty,
+                    })
+                },
+                |duration| {
+                    assert_eq!(duration, CAPTURE_RETRY_DELAY);
+                    sleeps += 1;
+                },
+            );
+            assert!(result.is_ok());
+            if matches!(payload, ClipboardPayload::Empty) {
+                assert_eq!(reads, 1 + super::CAPTURE_RETRY_ATTEMPTS);
+                assert_eq!(sleeps, super::CAPTURE_RETRY_ATTEMPTS);
+            } else {
+                assert_eq!(reads, 1);
+                assert_eq!(sleeps, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_errors_retry_a_bound_number_of_times() {
+        use super::{read_with_retry, CAPTURE_RETRY_ATTEMPTS, CAPTURE_RETRY_DELAY};
+
+        let mut reads = 0;
+        let mut sleeps = 0;
+        let result = read_with_retry(
+            || {
+                reads += 1;
+                Err("owner disappeared".to_string())
+            },
+            |duration| {
+                assert_eq!(duration, CAPTURE_RETRY_DELAY);
+                sleeps += 1;
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(reads, 1 + CAPTURE_RETRY_ATTEMPTS);
+        assert_eq!(sleeps, CAPTURE_RETRY_ATTEMPTS);
     }
 }

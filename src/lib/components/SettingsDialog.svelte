@@ -1,12 +1,31 @@
 <script lang="ts">
-	import { Button, MovableDialog } from '@lkmc/system7-ui';
-	import LicensesDialog from '$lib/components/LicensesDialog.svelte';
-	import { TauriService } from '$lib/tauri';
-	import { isMobile } from '$lib/util/platform';
-	import { notify } from '$lib/util/notifications';
-	import { onMount } from 'svelte';
-	import type { ShortcutStatus } from '$lib/types';
-	import { bearerPasswordProblem } from '$lib/util/password';
+	import { Button, Checkbox, ConfirmDialog, MovableDialog } from '@lkmc/system7-ui';
+	import LicensesDialog from '#lib/components/LicensesDialog.svelte';
+	import GraveyardDialog from '#lib/components/GraveyardDialog.svelte';
+	import ShortcutField from './ShortcutField.svelte';
+	import { TauriService } from '#lib/tauri.ts';
+	import { isMobile, platform } from '#lib/util/platform.ts';
+	import { notify } from '#lib/util/notifications.ts';
+	import { onMount, tick } from 'svelte';
+	import type {
+		RetentionLimits,
+		RetentionSummary,
+		SettingsUpdate,
+		ShortcutActionId,
+		ShortcutProblem,
+		ShortcutStatus,
+		StorageUsage
+	} from '#lib/types.ts';
+	import {
+		SHORTCUT_ACTIONS,
+		formatAccelerator,
+		localShortcutProblem,
+		shortcutProblemSentence
+	} from '#lib/util/shortcut.ts';
+	import { bearerPasswordProblem } from '#lib/util/password.ts';
+	import { loadEntries } from '#lib/util/clipboardStore.ts';
+	import { validateServerUrl } from '#lib/util/serverUrl.ts';
+	import { readBlobInChunks } from '#lib/util/readBlobInChunks.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -15,6 +34,10 @@
 	let primaryUrlError = $state('');
 	let fallbackUrlError = $state('');
 	let apiKey = $state('');
+	let savedPrimary = '';
+	let savedFallback = '';
+	let hasSavedApiKey = $state(false);
+	let removeApiKey = $state(false);
 	let apiKeyError = $state('');
 	let shortcutTogglePopup = $state('CmdOrCtrl+Shift+V');
 	let shortcutStarredPopup = $state('CmdOrCtrl+Shift+B');
@@ -29,7 +52,39 @@
 	// How the backend actually bound the shortcuts. Only interesting when it is
 	// not the usual in-process grab (i.e. on a Wayland session).
 	let shortcutStatus = $state<ShortcutStatus | null>(null);
+	// What a save says about a shortcut the system refused, by action.
+	let keptAfterRefusal = $state<Partial<Record<ShortcutActionId, string>>>({});
+	// Actions whose keys changed since the last registration said something about them.
+	let changedSinceRegistration = $state<Partial<Record<ShortcutActionId, boolean>>>({});
+	// Said under the fields when a save went through except for some shortcuts.
+	let saveNote = $state('');
 	let showLicenses = $state(false);
+	let showGraveyard = $state(false);
+	let storageUsage = $state<StorageUsage | null>(null);
+	let storageUsageError = $state('');
+	let retentionMaxAgeDays = $state<number | null>(0);
+	let retentionMaxEntries = $state<number | null>(0);
+	let retentionMaxMb = $state<number | null>(0);
+	let retentionPreview = $state<RetentionSummary | null>(null);
+	let retentionApplied = $state('');
+	let retentionError = $state('');
+	let retentionBusy = $state(false);
+	let retentionSummaryEl = $state<HTMLDivElement | undefined>();
+	type PendingRetention = { kind: 'save' | 'cleanup'; limits: RetentionLimits; previewId: string; count: number };
+	let pendingRetention = $state<PendingRetention | null>(null);
+	let pendingRetentionMessage = $derived.by(() => {
+		const pending = pendingRetention;
+		if (!pending) return '';
+		const count = pending.count.toLocaleString('en-US');
+		return `Remove ${count} clip${pending.count === 1 ? '' : 's'} from this device?`;
+	});
+	let exportBusy = $state(false);
+	let importBusy = $state(false);
+	let includeSensitive = $state(false);
+	let backupMessage = $state('');
+	let backupError = $state('');
+	let importInput = $state<HTMLInputElement | undefined>();
+	const IMPORT_CHUNK_BYTES = 4 * 1024 * 1024;
 
 	onMount(() => {
 		void loadSettings();
@@ -40,13 +95,27 @@
 		loadError = '';
 		try {
 			const settings = await TauriService.getSettings();
+			savedPrimary = normalizeServerUrl(settings.server_url_primary);
+			savedFallback = normalizeServerUrl(settings.server_url_fallback);
 			primaryServerUrl = settings.server_url_primary;
 			fallbackServerUrl = settings.server_url_fallback;
-			apiKey = settings.api_key;
+			apiKey = '';
+			hasSavedApiKey = settings.has_api_key;
+			removeApiKey = false;
 			shortcutTogglePopup = settings.shortcut_toggle_popup;
 			shortcutStarredPopup = settings.shortcut_starred_popup;
 			shortcutPastePlaintext = settings.shortcut_paste_plaintext;
 			shizukuClipboardEnabled = settings.shizuku_clipboard_enabled;
+			keptAfterRefusal = {};
+			changedSinceRegistration = {};
+			saveNote = '';
+			retentionMaxAgeDays = settings.retention_max_age_days;
+			retentionMaxEntries = settings.retention_max_entries;
+			retentionMaxMb = Math.round(settings.retention_max_bytes / (1024 * 1024));
+			retentionPreview = null;
+			retentionApplied = '';
+			retentionError = '';
+			void loadStorageUsage();
 			if ($isMobile) {
 				void refreshShizukuStatus();
 			} else {
@@ -62,6 +131,37 @@
 
 	async function handleSave() {
 		if (isLoadingSettings || isSaving || loadError) return;
+		if (!validateSettingsFields()) return;
+		const limits = currentRetentionLimits();
+		const limitsDisabled =
+			limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0;
+		let previewId: string | undefined;
+		if (!limitsDisabled) {
+			isSaving = true;
+			try {
+				const preview = await TauriService.previewRetention(limits, serverConfiguredFromFields());
+				previewId = preview.preview_id;
+				if (preview.removed_entries > 0) {
+					pendingRetention = {
+						kind: 'save',
+						previewId,
+						limits,
+						count: preview.removed_entries
+					};
+					return;
+				}
+			} catch (e) {
+				console.error('Failed to preview retention before saving:', e);
+				notify('error', `Could not check what saving would remove: ${e}`);
+				return;
+			} finally {
+				isSaving = false;
+			}
+		}
+		await performSave(limits, previewId);
+	}
+
+	function validateSettingsFields(): boolean {
 		// Validate URLs before saving so misconfiguration surfaces here instead of
 		// silently failing later at sync time.
 		primaryUrlError = validateServerUrl(primaryServerUrl) ?? '';
@@ -69,27 +169,83 @@
 		// Servers never accept a password shorter than eight characters, so a
 		// shorter one can only fail later, at sync time. Empty means "not set".
 		apiKeyError =
-			apiKey && apiKey.length < 8
-				? 'Server passwords have at least 8 characters.'
-				: (bearerPasswordProblem(apiKey) ?? '');
-		if (primaryUrlError || fallbackUrlError || apiKeyError) {
-			notify('error', 'Please fix the highlighted fields before saving.');
-			return;
+			!removeApiKey && apiKey
+				? apiKey.length < 8
+					? 'Server passwords have at least 8 characters.'
+					: (bearerPasswordProblem(apiKey) ?? '')
+				: '';
+		if (hasSavedApiKey && !removeApiKey && !apiKey &&
+			(savedPrimary !== normalizeServerUrl(primaryServerUrl) ||
+			 savedFallback !== normalizeServerUrl(fallbackServerUrl))) {
+			apiKeyError = 'Enter the password for the new server or remove the saved password.';
 		}
+		if (primaryUrlError || fallbackUrlError || apiKeyError || hasShortcutProblem) {
+			notify('error', 'Please fix the highlighted fields before saving.');
+			return false;
+		}
+		return true;
+	}
+
+	function serverConfiguredFromFields(): boolean {
+		return Boolean(
+			normalizeServerUrl(primaryServerUrl) || normalizeServerUrl(fallbackServerUrl)
+		);
+	}
+
+	function buildSettings(limits: RetentionLimits): SettingsUpdate {
+		const update: SettingsUpdate = {
+			server_url_primary: normalizeServerUrl(primaryServerUrl),
+			server_url_fallback: normalizeServerUrl(fallbackServerUrl),
+			shortcut_toggle_popup: shortcutTogglePopup,
+			shortcut_starred_popup: shortcutStarredPopup,
+			shortcut_paste_plaintext: shortcutPastePlaintext,
+			shizuku_clipboard_enabled: shizukuClipboardEnabled,
+			retention_max_age_days: limits.max_age_days,
+			retention_max_entries: limits.max_entries,
+			retention_max_bytes: limits.max_bytes
+		};
+		if (removeApiKey) {
+			update.api_key = '';
+		} else if (apiKey) {
+			update.api_key = apiKey;
+		}
+		return update;
+	}
+
+	async function performSave(limits: RetentionLimits, previewId?: string) {
 		isSaving = true;
 		try {
-			await TauriService.updateSettings({
-				server_url_primary: normalizeServerUrl(primaryServerUrl),
-				server_url_fallback: normalizeServerUrl(fallbackServerUrl),
-				api_key: apiKey,
-				shortcut_toggle_popup: shortcutTogglePopup,
-				shortcut_starred_popup: shortcutStarredPopup,
-				shortcut_paste_plaintext: shortcutPastePlaintext,
-				shizuku_clipboard_enabled: shizukuClipboardEnabled
+			const update = buildSettings(limits);
+			const saved = await TauriService.updateSettings(update, previewId);
+			savedPrimary = update.server_url_primary;
+			savedFallback = update.server_url_fallback;
+			if (update.api_key !== undefined) hasSavedApiKey = !!update.api_key;
+			apiKey = '';
+			removeApiKey = false;
+			// Saved. A new server address must take effect now, whatever the
+			// shortcuts below do: this dialog may stay open on their account,
+			// and after failures the next round is up to two minutes away.
+			void TauriService.refreshSync().catch((e) => {
+				console.error('Failed to refresh sync status after saving settings:', e);
 			});
+			void loadEntries();
 			if (!$isMobile) {
-				await TauriService.reregisterShortcuts();
+				// Saving registers the shortcuts. The keys of one the system
+				// refused went back to the ones that worked before.
+				const refused: Partial<Record<ShortcutActionId, string>> = {};
+				for (const kept of saved.kept_shortcuts) {
+					setShortcutValue(kept.action, kept.kept);
+					refused[kept.action] = sentenceForKeptShortcut(kept.refused, kept.kept);
+				}
+				keptAfterRefusal = refused;
+				changedSinceRegistration = {};
 				await refreshShortcutStatus();
+				// The dialog stays open so the notes under the fields can be read;
+				// a toast would cover its buttons.
+				if (saved.kept_shortcuts.length > 0 || SHORTCUT_ACTIONS.some((action) => statusSentence(action.id))) {
+					saveNote = 'Saved, but some shortcuts are not in use. The notes under them say why.';
+					return;
+				}
 				// On Wayland the app cannot grab keys itself, so say where the
 				// shortcuts actually ended up before the dialog closes.
 				if (shortcutStatus && shortcutStatus.mechanism !== 'in_process') {
@@ -100,9 +256,6 @@
 					);
 				}
 			}
-			void TauriService.syncNow().catch((e) => {
-				console.error('Failed to refresh sync status after saving settings:', e);
-			});
 			notify('success', 'Settings saved');
 			onclose();
 		} catch (e) {
@@ -110,6 +263,21 @@
 		} finally {
 			isSaving = false;
 		}
+	}
+
+	async function handleConfirmRetention() {
+		const pending = pendingRetention;
+		pendingRetention = null;
+		if (!pending) return;
+		if (pending.kind === 'save') {
+			await performSave(pending.limits, pending.previewId);
+		} else {
+			await performCleanup(pending.limits, pending.previewId);
+		}
+	}
+
+	function handleCancelRetention() {
+		pendingRetention = null;
 	}
 
 	async function refreshShortcutStatus() {
@@ -120,6 +288,73 @@
 			shortcutStatus = null;
 		}
 	}
+
+	function shortcutValue(action: ShortcutActionId): string {
+		switch (action) {
+			case 'toggle_popup':
+				return shortcutTogglePopup;
+			case 'starred_popup':
+				return shortcutStarredPopup;
+			case 'paste_plaintext':
+				return shortcutPastePlaintext;
+		}
+	}
+
+	function setShortcutValue(action: ShortcutActionId, accelerator: string) {
+		switch (action) {
+			case 'toggle_popup':
+				shortcutTogglePopup = accelerator;
+				break;
+			case 'starred_popup':
+				shortcutStarredPopup = accelerator;
+				break;
+			case 'paste_plaintext':
+				shortcutPastePlaintext = accelerator;
+				break;
+		}
+	}
+
+	function recorded(action: ShortcutActionId, accelerator: string) {
+		setShortcutValue(action, accelerator);
+		saveNote = '';
+		changedSinceRegistration[action] = true;
+		delete keptAfterRefusal[action];
+	}
+
+	/** What is wrong with the keys in the fields, before they are saved. */
+	function fieldProblem(action: ShortcutActionId): ShortcutProblem | null {
+		const index = SHORTCUT_ACTIONS.findIndex((candidate) => candidate.id === action);
+		const earlier = SHORTCUT_ACTIONS.slice(0, index).map((candidate) => ({
+			action: candidate.id,
+			accelerator: shortcutValue(candidate.id)
+		}));
+		return localShortcutProblem(shortcutValue(action), $platform, earlier);
+	}
+
+	/** What the last registration says about a stored shortcut. */
+	function statusSentence(action: ShortcutActionId): string | undefined {
+		const problem = shortcutStatus?.bindings?.find((binding) => binding.action === action)?.problem;
+		return problem ? shortcutProblemSentence(problem, $platform) : undefined;
+	}
+
+	function sentenceForKeptShortcut(refused: string, kept: string): string {
+		const taken = formatAccelerator(refused, $platform);
+		if (kept === '') return `${taken} is unavailable, so this shortcut is off.`;
+		return `${taken} is unavailable. ${formatAccelerator(kept, $platform)} is kept.`;
+	}
+
+	/** The sentence under one field: what is wrong with its keys now, or what the last save said. */
+	function shortcutSentence(action: ShortcutActionId): string | undefined {
+		const problem = fieldProblem(action);
+		if (problem) return shortcutProblemSentence(problem, $platform);
+		if (keptAfterRefusal[action]) return keptAfterRefusal[action];
+		if (!changedSinceRegistration[action]) return statusSentence(action);
+		return undefined;
+	}
+
+	let hasShortcutProblem = $derived(
+		!$isMobile && SHORTCUT_ACTIONS.some((action) => fieldProblem(action.id) !== null)
+	);
 
 	async function refreshShizukuStatus() {
 		try {
@@ -168,6 +403,19 @@
 		return backend ? `${status.message} Backend: ${backend}.` : status.message;
 	}
 
+	/** Close the dialog on top of Settings, if there is one (Android's back button). */
+	export function closeNestedDialog(): boolean {
+		if (pendingRetention) {
+			handleCancelRetention();
+			return true;
+		}
+		if (showGraveyard) {
+			showGraveyard = false;
+			return true;
+		}
+		return false;
+	}
+
 	// Android has a native screen that also lists the Maven libraries; desktop
 	// builds show the notices bundled with the frontend.
 	async function handleOpenLicenses() {
@@ -192,32 +440,196 @@
 		}
 	}
 
+	function formatBytes(bytes: number): string {
+		if (bytes < 1024) return `${bytes} B`;
+		const units = ['KB', 'MB', 'GB'];
+		let value = bytes;
+		let index = -1;
+		do {
+			value /= 1024;
+			index += 1;
+		} while (value >= 1024 && index < units.length - 1);
+		return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+	}
+
+	function formatPicturesAndFiles(count: number): string {
+		if (count === 1) return '1 picture or file';
+		return `${count} pictures and files`;
+	}
+
+	function leftOutMissingMessage(count: number): string {
+		if (count === 1) return '1 clip was left out because its picture is missing.';
+		return `${count} clips were left out because their picture is missing.`;
+	}
+
+	async function handleExportHistory() {
+		if (exportBusy || importBusy) return;
+		exportBusy = true;
+		backupError = '';
+		backupMessage = '';
+		try {
+			const result = await TauriService.exportHistory(includeSensitive);
+			const leftOut =
+				result.left_out_missing > 0 ? ` ${leftOutMissingMessage(result.left_out_missing)}` : '';
+			backupMessage = `Exported ${result.entries} clip${result.entries === 1 ? '' : 's'} and ${formatPicturesAndFiles(result.blobs)} (${formatBytes(result.bytes)}) to ${result.path}${includeSensitive ? '' : ' Sensitive clips were left out.'}${leftOut}`;
+		} catch (e) {
+			console.error('Failed to export history:', e);
+			backupError = `History export failed: ${e}`;
+		} finally {
+			exportBusy = false;
+		}
+	}
+
+	function triggerImport() {
+		if (exportBusy || importBusy) return;
+		importInput?.click();
+	}
+
+	async function handleImportHistoryFile(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file || exportBusy || importBusy) return;
+		importBusy = true;
+		backupError = '';
+		backupMessage = '';
+		let token: string | null = null;
+		try {
+			const activeToken = await TauriService.beginHistoryImport();
+			token = activeToken;
+			await readBlobInChunks(file, IMPORT_CHUNK_BYTES, async (chunk) => {
+				await TauriService.appendHistoryImportChunk(activeToken, chunk);
+			});
+			const result = await TauriService.importHistory(activeToken);
+			token = null;
+			await loadEntries();
+			backupMessage = `Imported ${result.imported} clip${result.imported === 1 ? '' : 's'} (${result.skipped} already present, ${formatPicturesAndFiles(result.blobs)} verified).`;
+			// An import is never pushed, so say where the clips are now.
+			if (result.imported > 0 && (primaryServerUrl.trim() || fallbackServerUrl.trim())) {
+				backupMessage += ' They stay on this device until you change a star. Clips marked local only stay here even then.';
+			}
+		} catch (e) {
+			console.error('Failed to import history:', e);
+			backupError = `History import failed: ${e}`;
+		} finally {
+			if (token) {
+				try {
+					await TauriService.cancelHistoryImport(token);
+				} catch {
+					// The backend removes the temporary file when import runs.
+				}
+			}
+			importBusy = false;
+		}
+	}
+
 	function normalizeServerUrl(url: string) {
 		return url.trim().replace(/\/+$/, '');
 	}
 
-	/// Returns an error message if the URL is malformed, or null if it's valid.
-	/// An empty string is valid and means "not configured".
-	function validateServerUrl(raw: string): string | null {
-		const trimmed = raw.trim();
-		if (trimmed === '') {
-			return null;
-		}
+	function currentRetentionLimits(): RetentionLimits {
+		const days = Math.max(0, Math.floor(retentionMaxAgeDays ?? 0));
+		const entries = Math.max(0, Math.floor(retentionMaxEntries ?? 0));
+		const mb = Math.max(0, retentionMaxMb ?? 0);
+		return {
+			max_age_days: days,
+			max_entries: entries,
+			max_bytes: Math.round(mb * 1024 * 1024)
+		};
+	}
 
-		let parsed: URL;
+	function clearRetentionPreview() {
+		retentionPreview = null;
+		retentionApplied = '';
+		retentionError = '';
+	}
+
+	async function loadStorageUsage() {
+		storageUsageError = '';
 		try {
-			parsed = new URL(trimmed);
-		} catch {
-			return 'Enter a full URL, e.g. http://192.168.1.5:3742';
+			storageUsage = await TauriService.getStorageUsage();
+		} catch (e) {
+			console.error('Failed to read storage usage:', e);
+			storageUsageError = 'Storage use could not be read.';
 		}
+	}
 
-		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-			return 'URL must start with http:// or https://';
+	function formatCount(count: number): string {
+		return count.toLocaleString('en-US');
+	}
+
+	function blobProblemText(count: number, message: string): string {
+		return `${formatCount(count)} picture${count === 1 ? ' or file is' : 's or files are'} ${message}`;
+	}
+
+	function formatRetentionPreview(summary: RetentionSummary, limits: RetentionLimits): string {
+		if (limits.max_age_days === 0 && limits.max_entries === 0 && limits.max_bytes === 0) {
+			return `No limits set. ${summary.kept_starred_entries} starred clips stay and nothing is removed automatically.`;
 		}
-		if (!parsed.hostname) {
-			return 'URL is missing a host name.';
+		const removed =
+			summary.removed_entries === 0
+				? 'Nothing would be removed right now.'
+				: `Would remove ${summary.removed_entries} unstarred clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
+		const unsynced =
+			summary.kept_unsynced_entries > 0
+				? ` ${summary.kept_unsynced_entries} clip${summary.kept_unsynced_entries === 1 ? ' is' : 's are'} kept because ${summary.kept_unsynced_entries === 1 ? "it hasn't" : "they haven't"} been synced yet.`
+				: '';
+		return `${removed} ${summary.kept_starred_entries} starred clip${summary.kept_starred_entries === 1 ? ' stays' : 's stay'} and ${summary.kept_unstarred_entries} unstarred clip${summary.kept_unstarred_entries === 1 ? ' remains' : 's remain'} (${formatBytes(summary.kept_unstarred_bytes)}).${unsynced}${retentionApplied ? ` ${retentionApplied}` : ''}`;
+	}
+
+	async function handlePreviewRetention() {
+		if (retentionBusy) return;
+		retentionBusy = true;
+		retentionError = '';
+		retentionApplied = '';
+		try {
+			retentionPreview = await TauriService.previewRetention(currentRetentionLimits());
+			await tick();
+			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
+		} catch (e) {
+			console.error('Failed to preview retention:', e);
+			retentionError = 'The cleanup preview could not be loaded.';
+		} finally {
+			retentionBusy = false;
 		}
-		return null;
+	}
+
+	async function handleApplyRetention() {
+		if (retentionBusy || !retentionPreview) return;
+		const limits = currentRetentionLimits();
+		if (retentionPreview.removed_entries > 0) {
+			pendingRetention = {
+				kind: 'cleanup',
+				previewId: retentionPreview.preview_id,
+				limits,
+				count: retentionPreview.removed_entries
+			};
+			return;
+		}
+		await performCleanup(limits, retentionPreview.preview_id);
+	}
+
+	async function performCleanup(limits: RetentionLimits, previewId: string) {
+		if (retentionBusy) return;
+		retentionBusy = true;
+		retentionError = '';
+		retentionApplied = '';
+		try {
+			const summary = await TauriService.applyRetention(limits, previewId);
+			retentionPreview = await TauriService.previewRetention(limits);
+			retentionApplied =
+				summary.removed_entries === 0
+					? 'Nothing was removed.'
+					: `Removed ${summary.removed_entries} clip${summary.removed_entries === 1 ? '' : 's'} (${formatBytes(summary.removed_bytes)}).`;
+			await loadEntries();
+			await tick();
+			retentionSummaryEl?.scrollIntoView({ block: 'nearest' });
+		} catch (e) {
+			console.error('Failed to apply retention:', e);
+			retentionError = 'The cleanup could not be completed.';
+		} finally {
+			retentionBusy = false;
+		}
 	}
 </script>
 
@@ -265,17 +677,37 @@
 				id="server-password"
 				type="password"
 				class="s7-input"
-				placeholder="Password from admin UI"
+				placeholder={hasSavedApiKey ? 'Saved' : 'Password from admin UI'}
 				bind:value={apiKey}
+				disabled={removeApiKey}
 				aria-invalid={apiKeyError ? 'true' : undefined}
 				oninput={() => (apiKeyError = '')}
 			/>
+			{#if hasSavedApiKey}
+				<label class="remove-password">
+					<input
+						type="checkbox"
+						bind:checked={removeApiKey}
+						onchange={() => {
+							if (removeApiKey) {
+								apiKey = '';
+								apiKeyError = '';
+							}
+						}}
+					/>
+					Remove saved password
+				</label>
+			{/if}
 			{#if apiKeyError}
 				<div class="field-error" role="alert">{apiKeyError}</div>
 			{/if}
 			<div class="field-hint">
-				Use the same password configured on the server admin UI. Copywraith sends it as an
-				Authorization: Bearer header.
+				{#if hasSavedApiKey}
+					Leave this empty to keep the saved password.
+				{:else}
+					Use the same password configured on the server admin UI. Copywraith sends it as an
+					Authorization: Bearer header.
+				{/if}
 			</div>
 		</div>
 
@@ -310,54 +742,50 @@
 			<div class="section-divider"></div>
 			<div class="section-label">Keyboard Shortcuts</div>
 
-			{#if !shortcutStatus?.mechanism.startsWith('kde')}
-				<div class="s7-form-group">
-					<label for="shortcut-toggle">Toggle Popup</label>
-					<input
-						id="shortcut-toggle"
-						type="text"
-						class="s7-input"
-						placeholder="CmdOrCtrl+Shift+V"
-						bind:value={shortcutTogglePopup}
-					/>
-				</div>
-
-				<div class="s7-form-group">
-					<label for="shortcut-starred">Starred Popup</label>
-					<input
-						id="shortcut-starred"
-						type="text"
-						class="s7-input"
-						placeholder="CmdOrCtrl+Shift+B"
-						bind:value={shortcutStarredPopup}
-					/>
-				</div>
-
-				<div class="s7-form-group">
-					<label for="shortcut-plaintext">Paste as Plaintext</label>
-					<input
-						id="shortcut-plaintext"
-						type="text"
-						class="s7-input"
-						placeholder="CmdOrCtrl+Shift+Alt+V"
-						bind:value={shortcutPastePlaintext}
-					/>
-				</div>
-
-			{/if}
-
-			<div class="shortcut-hint">
-				{#if shortcutStatus?.mechanism.startsWith('kde')}
+			{#if shortcutStatus?.mechanism.startsWith('kde')}
+				<div class="shortcut-hint">
 					{#if shortcutStatus.mechanism === 'kde_unavailable'}
 						KDE shortcuts are unavailable. Use the commands below and check the status for recovery steps.
 					{:else}
 						KDE manages these shortcuts. Assign or disable them in System Settings.
 					{/if}
 					<button class="s7-button" type="button" onclick={refreshShortcutStatus}>Refresh status</button>
-				{:else}
-					Use format: CmdOrCtrl+Shift+Key. Leave empty to disable.
-				{/if}
-			</div>
+				</div>
+			{:else}
+				<div class="shortcut-fields">
+					<ShortcutField
+						id="shortcut-toggle"
+						label="Toggle Popup"
+						value={shortcutTogglePopup}
+						problem={shortcutSentence('toggle_popup')}
+						hintId="shortcut-hint"
+						onrecord={(accelerator) => recorded('toggle_popup', accelerator)}
+					/>
+					<ShortcutField
+						id="shortcut-starred"
+						label="Starred Popup"
+						value={shortcutStarredPopup}
+						problem={shortcutSentence('starred_popup')}
+						hintId="shortcut-hint"
+						onrecord={(accelerator) => recorded('starred_popup', accelerator)}
+					/>
+					<ShortcutField
+						id="shortcut-plaintext"
+						label="Paste as Plaintext"
+						value={shortcutPastePlaintext}
+						problem={shortcutSentence('paste_plaintext')}
+						hintId="shortcut-hint"
+						onrecord={(accelerator) => recorded('paste_plaintext', accelerator)}
+					/>
+				</div>
+				<div class="shortcut-hint" id="shortcut-hint">
+					{#if saveNote}
+						<span class="shortcut-note" role="status">{saveNote}</span>
+					{:else}
+						Click a shortcut, then press the keys you want. The close box turns it off.
+					{/if}
+				</div>
+			{/if}
 
 			{#if shortcutStatus && shortcutStatus.mechanism !== 'in_process'}
 				<div
@@ -384,6 +812,148 @@
 		{/if}
 
 		<div class="section-divider"></div>
+		<div class="section-label">History</div>
+		<div class="field-hint">
+			Deleted clips rest in the graveyard for 24 hours before they are removed for good.
+		</div>
+		<div class="settings-actions inline-actions">
+			<Button onclick={() => (showGraveyard = true)}>Open Graveyard</Button>
+		</div>
+
+		<div class="section-divider"></div>
+		<div class="section-label">History Limits</div>
+		<div class="field-hint">
+			Copywraith removes old clips by itself when they pass a limit. 0 means no limit. Starred clips
+			always stay. With a saved server, pending uploads stay too. Imported and restored clips
+			get 24 hours before cleanup. Cleanup removes clips permanently from this device.
+			Preview Cleanup and Clean Up Now use your saved server settings.
+		</div>
+		<div class="retention-grid">
+			<div class="s7-form-group">
+				<label for="retention-days">Days</label>
+				<input
+					id="retention-days"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxAgeDays}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+			<div class="s7-form-group">
+				<label for="retention-entries">Max clips</label>
+				<input
+					id="retention-entries"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxEntries}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+			<div class="s7-form-group">
+				<label for="retention-mb">Max MB</label>
+				<input
+					id="retention-mb"
+					type="number"
+					min="0"
+					step="1"
+					class="s7-input"
+					bind:value={retentionMaxMb}
+					oninput={clearRetentionPreview}
+				/>
+			</div>
+		</div>
+		<div class="settings-actions inline-actions">
+			<Button onclick={handlePreviewRetention} disabled={retentionBusy}>Preview Cleanup</Button>
+			<Button
+				onclick={handleApplyRetention}
+				disabled={retentionBusy || !retentionPreview}
+			>
+				{retentionBusy ? 'Working...' : 'Clean Up Now'}
+			</Button>
+		</div>
+		{#if retentionError}
+			<div class="field-error" role="alert">{retentionError}</div>
+		{/if}
+		{#if retentionPreview}
+			<div class="retention-summary" role="status" bind:this={retentionSummaryEl}>
+				{formatRetentionPreview(retentionPreview, currentRetentionLimits())}
+			</div>
+		{/if}
+
+		<div class="section-divider"></div>
+		<div class="section-label">Storage</div>
+		{#if storageUsage}
+			<div class="storage-usage" role="status">
+				<div>
+					{formatCount(storageUsage.total_entries)} active clip{storageUsage.total_entries === 1 ? '' : 's'}. Storage including the graveyard uses
+					{formatBytes(storageUsage.db_bytes +
+						storageUsage.wal_bytes +
+						storageUsage.shm_bytes +
+						storageUsage.blob_bytes)} on this device:
+					{formatBytes(storageUsage.text_bytes)} text, {formatBytes(storageUsage.blob_bytes)} pictures and files.
+				</div>
+				{#if storageUsage.missing_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.missing_blobs, "missing and can't be pasted.")}
+					</div>
+				{/if}
+				{#if storageUsage.corrupt_blobs > 0}
+					<div class="storage-warning">
+						{blobProblemText(storageUsage.corrupt_blobs, 'damaged.')}
+					</div>
+				{/if}
+				{#if storageUsage.orphan_blobs > 0}
+					<div>
+						Leftover files without a clip: {formatCount(storageUsage.orphan_blobs)} ({formatBytes(storageUsage.orphan_blob_bytes)}).
+					</div>
+				{/if}
+			</div>
+		{:else if storageUsageError}
+			<div class="field-error" role="alert">{storageUsageError}</div>
+		{:else}
+			<div class="field-hint" role="status">Reading storage use...</div>
+		{/if}
+
+		{#if !$isMobile}
+			<div class="section-divider"></div>
+			<div class="section-label">Backup</div>
+			<div class="field-hint backup-hint">
+				Anyone with the file can read it. Clips marked sensitive on this device are left out
+				unless you include them. Local-only clips are included. Imports do not refill the server.
+			</div>
+			<Checkbox checked={includeSensitive} onchange={(checked) => (includeSensitive = checked)}>
+				Include sensitive clips
+			</Checkbox>
+			<div class="settings-actions inline-actions">
+				<Button onclick={handleExportHistory} disabled={exportBusy || importBusy}>
+					{exportBusy ? 'Exporting...' : 'Export History'}
+				</Button>
+				<Button onclick={triggerImport} disabled={exportBusy || importBusy}>
+					{importBusy ? 'Importing...' : 'Import History'}
+				</Button>
+				<input
+					bind:this={importInput}
+					class="file-input"
+					type="file"
+					accept=".jsonl,application/json"
+					onchange={handleImportHistoryFile}
+					tabindex="-1"
+					aria-hidden="true"
+				/>
+			</div>
+			{#if backupError}
+				<div class="field-error" role="alert">{backupError}</div>
+			{/if}
+			{#if backupMessage}
+				<div class="backup-status" role="status">{backupMessage}</div>
+			{/if}
+		{/if}
+
+		<div class="section-divider"></div>
 		<div class="section-label">About</div>
 		<div class="field-hint">
 			Copywraith's own code is public domain (Unlicense). Bundled third-party components keep
@@ -395,7 +965,7 @@
 
 		<div class="settings-actions s7-actions">
 			<Button onclick={onclose}>Cancel</Button>
-			<Button variant="primary" onclick={handleSave} disabled={isSaving}>
+			<Button variant="primary" onclick={handleSave} disabled={isSaving || hasShortcutProblem}>
 				{isSaving ? 'Saving...' : 'Save'}
 			</Button>
 		</div>
@@ -421,6 +991,20 @@
 
 {#if showLicenses}
 	<LicensesDialog onclose={() => (showLicenses = false)} />
+{/if}
+
+{#if showGraveyard}
+	<GraveyardDialog onclose={() => (showGraveyard = false)} />
+{/if}
+
+{#if pendingRetention}
+	<ConfirmDialog
+		message={pendingRetentionMessage}
+		okText="Remove"
+		cancelText="Cancel"
+		onconfirm={handleConfirmRetention}
+		oncancel={handleCancelRetention}
+	/>
 {/if}
 
 <style>
@@ -457,10 +1041,67 @@
 		color: #333;
 	}
 
+	.shortcut-fields {
+		display: grid;
+		gap: 7px;
+	}
+
+	.shortcut-note {
+		color: #a01717;
+		font-weight: bold;
+	}
+
 	.shortcut-hint {
 		font-size: 10px;
 		color: #888;
 		line-height: 1.3;
+	}
+
+	.retention-grid {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.retention-grid :global(.s7-form-group) {
+		min-width: 0;
+	}
+
+	.backup-hint {
+		color: #8a2b00;
+	}
+
+	.file-input {
+		display: none;
+	}
+
+	.storage-warning {
+		color: #a01717;
+		font-weight: bold;
+	}
+
+	.retention-summary,
+	.storage-usage,
+	.backup-status {
+		border: 1px solid #999;
+		background: #f5f5f5;
+		padding: 5px 6px;
+		font-size: 10px;
+		line-height: 1.4;
+		color: #333;
+		overflow-wrap: anywhere;
+	}
+
+	.mobile .retention-summary,
+	.mobile .storage-usage,
+	.mobile .backup-status {
+		font-size: 16px;
+		line-height: 20px;
+		padding: 8px;
+	}
+
+	.mobile :global(.sys7-checkbox) {
+		min-height: 44px;
 	}
 
 	.shortcut-status {
@@ -510,6 +1151,23 @@
 		color: #666;
 		line-height: 1.35;
 		margin-top: 2px;
+	}
+
+	.remove-password {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 10px;
+		font-weight: normal;
+		color: #444;
+		margin: 0;
+		cursor: pointer;
+	}
+
+	.mobile .remove-password {
+		font-size: 16px;
+		line-height: 20px;
+		min-height: 32px;
 	}
 
 	.field-error {

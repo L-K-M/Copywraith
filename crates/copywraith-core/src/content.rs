@@ -202,7 +202,9 @@ pub fn strip_rtf(rtf: &str) -> String {
     // Track whether we're in a group that should be skipped (like \fonttbl, \colortbl, etc.)
     let mut skip_depth: Option<usize> = None;
     // Number of fallback characters following each \uN escape (set by \ucN).
+    // \ucN counts only inside its group: `{` keeps the value, `}` restores it.
     let mut uc_skip: usize = 1;
+    let mut outer_uc_skips: Vec<usize> = Vec::new();
     // High half of a UTF-16 surrogate pair from a previous \uN escape.
     let mut pending_high_surrogate: Option<u32> = None;
 
@@ -210,6 +212,7 @@ pub fn strip_rtf(rtf: &str) -> String {
         match chars[i] {
             '{' => {
                 depth += 1;
+                outer_uc_skips.push(uc_skip);
                 // Check if this starts a skippable group
                 if skip_depth.is_none() && i + 1 < len && chars[i + 1] == '\\' {
                     let rest: String = chars[i + 1..].iter().take(20).collect();
@@ -217,6 +220,8 @@ pub fn strip_rtf(rtf: &str) -> String {
                         || rest.starts_with("\\colortbl")
                         || rest.starts_with("\\stylesheet")
                         || rest.starts_with("\\info")
+                        // The image itself, written out in hexadecimal.
+                        || rest.starts_with("\\pict")
                         || rest.starts_with("\\*\\")
                         || rest.starts_with("\\expandedcolortbl")
                     {
@@ -233,6 +238,7 @@ pub fn strip_rtf(rtf: &str) -> String {
                 // must not underflow `depth` (which would panic in debug builds
                 // and wrap to a huge value in release builds).
                 depth = depth.saturating_sub(1);
+                uc_skip = outer_uc_skips.pop().unwrap_or(1);
                 i += 1;
             }
             '\\' if skip_depth.is_none() => {
@@ -405,18 +411,47 @@ fn skip_rtf_fallback_chars(chars: &[char], mut i: usize, count: usize) -> usize 
     i
 }
 
-/// Mask sensitive text: show first 3 characters, replace the rest with bullets.
+/// Characters revealed at each end of a masked sensitive value.
+const SENSITIVE_REVEAL_CHARS: usize = 4;
+/// Hidden characters required before the endpoints are revealed. Below this,
+/// showing 4 + 4 characters would expose most of the value.
+const SENSITIVE_MIN_HIDDEN_CHARS: usize = 8;
+
+/// Mask a sensitive value for display.
+///
+/// A value long enough to keep at least [`SENSITIVE_MIN_HIDDEN_CHARS`]
+/// characters hidden shows its first and last [`SENSITIVE_REVEAL_CHARS`]
+/// characters with one `*` per hidden character between them, so the mask
+/// still shows the value's shape and length. A shorter value is replaced by
+/// `*` alone, because revealing its endpoints would expose most of the value.
+///
+/// The result is at most `max_len` characters. A hidden run longer than that
+/// budget is truncated, so the length indication is exact only up to the bound.
 pub fn mask_sensitive(text: &str, max_len: usize) -> String {
     let trimmed = text.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let visible = 3.min(chars.len());
-    let prefix: String = chars[..visible].iter().collect();
-    let remaining = chars
-        .len()
-        .saturating_sub(visible)
-        .min(max_len.saturating_sub(visible));
-    let bullets: String = "\u{2022}".repeat(remaining);
-    format!("{}{}", prefix, bullets)
+    let len = trimmed.chars().count();
+
+    if len == 0 {
+        return "[Sensitive]".to_string();
+    }
+
+    let reveal = SENSITIVE_REVEAL_CHARS * 2;
+    let hidden = len.saturating_sub(reveal);
+    let star_budget = max_len.saturating_sub(reveal);
+
+    if hidden < SENSITIVE_MIN_HIDDEN_CHARS || star_budget == 0 {
+        return "*".repeat(len.min(max_len));
+    }
+
+    // Only the endpoints and the length are needed, so the value is never
+    // collected into a full `Vec`: a large secret would otherwise allocate one
+    // `char` per input character to build a mask bounded by `max_len`.
+    let prefix: String = trimmed.chars().take(SENSITIVE_REVEAL_CHARS).collect();
+    let mut suffix: Vec<char> = trimmed.chars().rev().take(SENSITIVE_REVEAL_CHARS).collect();
+    suffix.reverse();
+    let suffix: String = suffix.into_iter().collect();
+    let stars = "*".repeat(hidden.min(star_budget));
+    format!("{prefix}{stars}{suffix}")
 }
 
 /// Detect image format from first bytes
@@ -582,6 +617,27 @@ mod tests {
     }
 
     #[test]
+    fn test_strip_rtf_uc_is_scoped_to_its_group() {
+        // Word sets \uc0 inside fields. Outside, \'e9 is a fallback again and
+        // must not be printed next to the character it stands for.
+        let rtf = r"{\rtf1\ansi{\uc0 a\u233 b} caf\u233\'e9 au lait}";
+        assert_eq!(strip_rtf(rtf), "a\u{e9}b caf\u{e9} au lait");
+        // The count reaches into the groups below the one that sets it.
+        let nested = r"{\rtf1\ansi\uc2 {\b caf\u233 e?} au lait}";
+        assert_eq!(strip_rtf(nested), "caf\u{e9} au lait");
+    }
+
+    #[test]
+    fn test_strip_rtf_leaves_out_embedded_pictures() {
+        let rtf = r"{\rtf1\ansi Before{\pict\pngblip\picw16 89504e470d0a1a0a} after}";
+        assert_eq!(strip_rtf(rtf), "Before after");
+        // Word adds a second copy for older readers.
+        let word =
+            r"{\rtf1\ansi A{\*\shppict{\pict\pngblip 8950}}{\nonshppict{\pict\wmetafile8 0100}}B}";
+        assert_eq!(strip_rtf(word), "AB");
+    }
+
+    #[test]
     fn test_strip_rtf_unicode_hex_fallback() {
         // \uc1 (default): the \'e9 hex escape is the fallback and is skipped.
         let rtf = r"{\rtf1\ansi caf\u233\'e9 au lait}";
@@ -589,20 +645,54 @@ mod tests {
     }
 
     #[test]
-    fn test_mask_sensitive() {
+    fn test_mask_sensitive_reveals_endpoints_and_hidden_length() {
+        // 16 characters: 4 + 8 hidden + 4.
+        assert_eq!(mask_sensitive("abcd12345678wxyz", 20), "abcd********wxyz");
+        // 19 characters: the star count is the hidden length.
         assert_eq!(
-            mask_sensitive("sk-1234567890", 20),
-            "sk-\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+            mask_sensitive("sk-1234567890abcdef", 20),
+            "sk-1***********cdef"
         );
     }
 
     #[test]
-    fn test_mask_sensitive_short() {
-        assert_eq!(mask_sensitive("ab", 20), "ab");
+    fn test_mask_sensitive_short_values_show_only_stars() {
+        // Revealing 4 + 4 of a 13-character value would expose most of it.
+        assert_eq!(mask_sensitive("sk-1234567890", 20), "*************");
+        // 15 characters is still below the hidden minimum.
+        assert_eq!(mask_sensitive("abcd1234567wxyz", 20), "***************");
+        assert_eq!(mask_sensitive("ab", 20), "**");
+    }
+
+    #[test]
+    fn test_mask_sensitive_trims_before_masking() {
+        assert_eq!(
+            mask_sensitive("  abcd12345678wxyz  ", 20),
+            "abcd********wxyz"
+        );
+    }
+
+    #[test]
+    fn test_mask_sensitive_counts_characters_not_bytes() {
+        let masked = mask_sensitive(&"é".repeat(16), 20);
+        assert_eq!(masked, "éééé********éééé");
+        assert_eq!(masked.chars().count(), 16);
+    }
+
+    #[test]
+    fn test_mask_sensitive_respects_max_len() {
+        let masked = mask_sensitive(&"a".repeat(1_000), 20);
+        assert_eq!(masked, "aaaa************aaaa");
+        assert_eq!(masked.chars().count(), 20);
+    }
+
+    #[test]
+    fn test_mask_sensitive_tiny_max_len_falls_back_to_stars() {
+        assert_eq!(mask_sensitive("abcd12345678wxyz", 4), "****");
     }
 
     #[test]
     fn test_mask_sensitive_empty() {
-        assert_eq!(mask_sensitive("", 20), "");
+        assert_eq!(mask_sensitive("", 20), "[Sensitive]");
     }
 }

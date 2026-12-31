@@ -87,3 +87,23 @@ export function imageMimeFromBase64(base64: string): string {
 	if (/^Qk[0-3]/.test(base64)) return 'image/bmp';
 	return 'image/*';
 }
+
+/**
+ * Format the two timestamps shown in Entry Preview.
+ *
+ * `updated_at` moves when a clip is starred too, not only when it is copied,
+ * so it is labelled "Last changed" and omitted when it formats to the same
+ * value as the first copy (which is the common case for new clips).
+ */
+export interface PreviewTimestamps {
+	first: string;
+	lastChanged: string | null;
+}
+
+export function previewTimestamps(createdAt: string, updatedAt: string): PreviewTimestamps {
+	const firstDate = new Date(createdAt);
+	const lastDate = new Date(updatedAt);
+	const first = Number.isNaN(firstDate.getTime()) ? 'Unknown date' : firstDate.toLocaleString();
+	const last = Number.isNaN(lastDate.getTime()) ? 'Unknown date' : lastDate.toLocaleString();
+	return { first, lastChanged: last === first ? null : last };
+}

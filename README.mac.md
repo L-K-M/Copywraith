@@ -116,11 +116,16 @@ Inside the list:
 - `Space` on a focused row: open entry preview dialog
 - `Enter` on a focused row: paste
 
-Shortcuts can be changed in Settings.
+To change them, open Settings with `Cmd+,`, click a shortcut and press the keys
+you want. The close box next to it turns the shortcut off. A letter or symbol
+needs Command, Control or Option next to it; the function keys F1 to F24,
+Insert, Print Screen and Scroll Lock work on their own. The keys must be free:
+when another app already uses them, Settings says so and the previous shortcut
+keeps working.
 
 ## Clipboard And Paste Behavior
 
-Clipboard access is owned by the Rust `NativeClipboard` adapter (clipboard-rs 0.3). Its macOS watcher detects pasteboard `changeCount` changes; capture reads content in this priority order:
+Clipboard access is owned by the Rust `NativeClipboard` adapter (clipboard-rs 0.3). Its macOS watcher detects pasteboard `changeCount` changes. When an app publishes copied text beside a rendered image of it (spreadsheets, some office apps), the text flavours win, except for image copies whose markup is only an `<img>` wrapper or whose only plain text is the picture's address (browser "Copy Image"). Otherwise capture prefers:
 
 ```text
 Image > File > Text/HTML/RTF bundle

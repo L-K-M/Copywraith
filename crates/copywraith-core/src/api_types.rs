@@ -70,7 +70,7 @@ const MAX_LIMIT: u32 = 200;
 pub fn bearer_password_problem(password: &str) -> Option<&'static str> {
     if !password.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
         return Some(
-            "Passwords can only contain ASCII letters, digits, punctuation and spaces, because clients send them in an HTTP header.",
+            "Passwords can only contain the letters a to z and A to Z, digits, punctuation and spaces, because clients send them in an HTTP header. Accents and umlauts are not possible.",
         );
     }
     if password.starts_with(' ') || password.ends_with(' ') {
@@ -86,12 +86,20 @@ pub fn clamp_limit(limit: u32) -> u32 {
 
 // --- Response types ---
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct EntryResponse {
     #[serde(flatten)]
     pub entry: ClipboardEntry,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blob_url: Option<String>,
+    /// True when the stored ciphertext could not be decrypted so the entry's
+    /// text fields were withheld. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
