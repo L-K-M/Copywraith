@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.5.0 - 2026-12-31
+
+Upgrade the server before the desktop and Android clients. The new typed clipboard identities are accepted by servers from this release on; an older server can still treat markup and file lists as their plain-text spelling.
+
+### Added
+
+- Restore deleted clips for 24 hours and undo a deletion; permanent deletion is still available. (#293)
+- Export and import local history as a streaming JSONL file. Clips that look sensitive are left out, and imported clips stay on the device until you star them. (#327)
+- Optional local history limits by age, entry count and size. They are off by default and never remove starred clips. Settings also shows local storage use and blob health. (#312, #322)
+- Correct automatic sensitivity detection per clip on this device: mark a clip as sensitive or not sensitive. A sensitive clip needs a temporary reveal before it can be marked safe. (#335)
+- Type-to-filter in the popup, search snippets with highlighted matches, and a one-character typo fallback for local search. (#280, #288, #309)
+- End-to-end sync tests against the real server. (#275)
+- Show why a shortcut could not be registered and record shortcuts with the pressed keys, including the number pad and function keys. (#331)
+- On Windows, pasting a chosen entry now simulates Ctrl+V in the target application. (#319)
+- On Android, shared files can be materialised and pasted on the desktop, Back closes open dialogs, failed share batches are reported and cleaned up, and controls have proper labels and 44px touch targets. Sync progress is labelled, and the Shizuku helper reports its status correctly. (#302, #314, #318, #320, #323, #324, #325)
+
+### Changed
+
+- Rich clipboard entries carry a typed identity for text, markup and file lists. Plain text and images keep their existing identities, and the server accepts legacy digests while clients upgrade. (#270)
+- Long pulls resume from the last completed page instead of starting over. Clips the server refuses are remembered until they change, unreadable 2xx push replies keep entries queued, remote entries without content are skipped, and a slow push no longer blocks pulls. (#281, #296, #298, #299, #310)
+- Sync keeps a star made on another device when a duplicate clip arrives, and imported clips do not overwrite server stars or timestamps. (#276, #327)
+- Server blob writes are atomic, encryption maintenance records completion markers and cleans old plaintext remnants once after upgrading, and every authorized request uses its own key snapshot. Encrypted search streams rows and the entry count is cached. (#283, #287, #315)
+- Entry creation validates content hashes, base64 and payload size; list pagination handles cursor formats and large offsets. (#317)
+- Text that looks encrypted is stored and encrypted like any other text, and file clips return decrypted names. (#277, #329)
+- Local blob writes are atomic and verify existing files, replacing corrupt or truncated blobs. (#285)
+- Clipboard capture retries an empty or locked read, waits for late X11 private markers, and keeps plain text when a spreadsheet cell or office document also offers a bitmap. (#286, #289, #307, #332)
+- Rich text extraction drops picture data and keeps letters with accents correct. (#274)
+- Credentials are stripped from server URLs and sync diagnostics, and the popup WebView and its capabilities are restricted. (#282, #291)
+- On Linux, the single-instance socket binds before startup and the fallback socket lives in a private 0700 directory with owner checks. Starting Copywraith from the application menu or without a command opens the popup, and automatic paste explains why it did not run. (#297, #304, #308, #334)
+- On macOS, the popup no longer polls osascript while it has focus; plaintext paste fires after the shortcut keys are released. (#290, #292)
+- The admin page has a phone layout with keyboard-accessible controls, reliable search, errors, deletes, downloads, lazy images and entry details, and clears the browser session before locking. (#284, #303, #311, #321, #326)
+- The popup list has clear empty, filtered and failed states; Entry Preview fits small windows, and phone rows show more text. (#294, #300, #301)
+
+### Fixed
+
+- Sensitive-data detection recognises more password and secret formats across languages, including modern token prefixes, wallet recovery phrases and credential URLs, while ignoring ordinary file paths. (#295, #330)
+- The server sends restrictive security headers with admin and API responses, including CSP, nosniff, frame and referrer protection, and safe download dispositions. (#278)
+- Windows clips marked not to leave the device stay local and are not uploaded. (#313)
+- Android honours the system sensitive-clipboard marker when capturing and pasting. (#306)
+- Android focus changes no longer repeat a full sync, the page resolves the platform before mounting, and the clipboard helper uses its own package identity. (#316, #323, #328)
+- File clip names decrypt correctly when rebuilding `file_list`, and entries from an older server upgrade stay compatible. (#270, #329)
+
+### Security
+
+- The popup WebView has a strict content security policy and no longer exposes unused clipboard, shortcut or Shizuku commands to the frontend. (#282)
+- Server API and admin responses add CSP, `X-Content-Type-Options`, frame, referrer and download protections. (#278)
+- Server encryption migration and blob writes are crash-safe, authorization pins each request to a key snapshot, and unlock request bodies are bounded. (#283, #287)
+- Server payload and cursor validation rejects malformed hashes, base64 and oversized or invalid list requests. (#317)
+
+Earlier history lives in the commit log and any GitHub releases.
+
 ## 0.4.1 - 2026-12-28
 
 ### Fixed
