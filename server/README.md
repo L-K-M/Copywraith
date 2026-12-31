@@ -159,6 +159,18 @@ The upgrade only affects the live data directory. Earlier backups and snapshots
 can still contain plaintext clips and files. Restrict access to them and keep
 a verified, protected backup during the upgrade.
 
+### Upgrading clients with text, markup and file lists
+
+Upgrade the server first. It accepts the old and new identities for HTML, RTF
+and file lists. The client upgrades local identities once on startup. The server
+updates older encrypted rows when a matching clip arrives. IDs, stars and
+timestamps stay attached to the existing clip during migration.
+
+An older client or server can still treat markup or a file list as its literal
+text. An upgraded client keeps a mismatched upload pending. Upgrade both peers
+to keep both versions of a clip. An upgrade cannot recover a clip that an
+older version already discarded as a duplicate.
+
 ## Docker Notes
 
 The server Docker builder image must use Rust 1.98 or newer. If a build fails with ``feature `edition2024` is required``, rebuild with the current Dockerfile:
