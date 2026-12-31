@@ -628,6 +628,43 @@ impl Storage {
     ) -> anyhow::Result<(ClipboardEntry, bool)> {
         let db = self.db.lock().unwrap();
 
+        // A rich row stored by v1 may occupy the incoming plain text's
+        // digest. Move it under the DB lock, after verifying the decrypted
+        // flavors. A new rich upload must find that same row by its old key.
+        let legacy = if blob_base64.is_none() {
+            flavors.legacy_rich_hash(content_type, None)
+        } else {
+            None
+        };
+        let lookup = legacy.as_deref().unwrap_or(content_hash);
+        let previous = db
+            .query_row(
+                &format!(
+                    "SELECT {ENTRY_SELECT_COLUMNS} FROM entries WHERE content_hash = ?1
+                      AND blob_hash IS NULL AND content_type IN ('html','rtf','file')"
+                ),
+                [lookup],
+                row_to_entry,
+            )
+            .optional()?;
+        if let Some(mut old) = previous {
+            if let Some(key) = dek {
+                decrypt_entry_text_fields(&mut old, key)?;
+            }
+            if old
+                .flavors
+                .legacy_rich_hash(old.content_type, None)
+                .as_deref()
+                == Some(lookup)
+            {
+                let hash = old.flavors.payload_hash(old.content_type, None);
+                db.execute(
+                    "UPDATE entries SET content_hash = ?1 WHERE id = ?2",
+                    params![hash, old.id],
+                )?;
+            }
+        }
+
         // Check for existing entry with same content hash
         let existing: Option<ClipboardEntry> = db
             .query_row(
@@ -756,11 +793,11 @@ impl Storage {
         Ok((entry, true))
     }
 
-    pub fn has_content_hash(&self, content_hash: &str) -> anyhow::Result<bool> {
+    pub fn has_blob_entry(&self, content_hash: &str, kind: ContentType) -> anyhow::Result<bool> {
         let db = self.db.lock().unwrap();
         let exists: i64 = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM entries WHERE content_hash = ?1)",
-            params![content_hash],
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE content_hash = ?1 AND content_type = ?2 AND blob_hash IS NOT NULL)",
+            params![content_hash, kind.as_str()],
             |row| row.get(0),
         )?;
         Ok(exists != 0)
@@ -1630,6 +1667,51 @@ mod crash_safety_tests {
             let stored = std::fs::read(&path).unwrap();
             assert_eq!(crypto::decrypt_blob(&dek, &stored).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn encrypted_legacy_markup_is_rekeyed_before_inserting_plain_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Storage::new(dir.path()).unwrap();
+        let dek = test_dek();
+        let source = "<b>hello</b>";
+        let html = ClipboardFlavors::from_legacy(ContentType::Html, Some(source));
+        let legacy = copywraith_core::content::hash_text(source);
+        let typed = html.payload_hash(ContentType::Html, None);
+        let (old, _) = db
+            .create_entry(
+                ContentType::Html,
+                &html,
+                None,
+                None,
+                Some(true),
+                &typed,
+                Some(&dek),
+            )
+            .unwrap();
+        db.db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET content_hash = ?1 WHERE id = ?2",
+                params![legacy, old.id],
+            )
+            .unwrap();
+        let text_id = text_entry(&db, source, &legacy, Some(&dek));
+        assert_ne!(text_id, old.id);
+        let (same, created) = db
+            .create_entry(
+                ContentType::Html,
+                &html,
+                None,
+                None,
+                None,
+                &typed,
+                Some(&dek),
+            )
+            .unwrap();
+        assert!(!created && same.starred);
+        assert_eq!(old.id, same.id);
     }
 
     #[test]

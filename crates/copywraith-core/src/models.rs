@@ -133,7 +133,21 @@ impl ClipboardFlavors {
             ContentType::File => self
                 .file_list
                 .as_ref()
-                .map(|paths| paths.join("\n"))
+                .map(|paths| {
+                    // A NUL cannot occur in a filename. Keep ordinary v1 lists
+                    // readable, escaping only ambiguous file boundaries.
+                    if paths
+                        .iter()
+                        .any(|p| p.contains('\n') || p.ends_with('\r') || p.is_empty())
+                    {
+                        format!(
+                            "{FILE_LIST_PREFIX}{}",
+                            serde_json::to_string(paths).expect("string list")
+                        )
+                    } else {
+                        paths.join("\n")
+                    }
+                })
                 .filter(|s| !s.is_empty()),
             ContentType::Image => None,
         }
@@ -175,6 +189,25 @@ impl ClipboardFlavors {
             .clone()
             .filter(|text| !text.trim().is_empty())
             .or_else(|| self.best_plain_text())
+    }
+
+    /// A v1 peer hashes solitary rich flavors the same way as their plain
+    /// source. Use that value only for compatibility on the v1 wire and
+    /// when recognizing pre-upgrade database rows.
+    pub fn legacy_rich_hash(&self, kind: ContentType, blob: Option<&str>) -> Option<String> {
+        if blob.is_some() || self.text_plain.is_some() {
+            return None;
+        }
+        let value = match (kind, &self.text_html, &self.text_rtf, &self.file_list) {
+            (ContentType::Html, Some(s), None, None) | (ContentType::Rtf, None, Some(s), None) => {
+                s.as_str()
+            }
+            (ContentType::File, None, None, Some(files)) => {
+                return Some(crate::content::hash_text(&files.join("\n")));
+            }
+            _ => return None,
+        };
+        Some(crate::content::hash_text(value))
     }
 
     pub fn payload_hash(&self, content_type: ContentType, blob_hash: Option<&str>) -> String {
@@ -227,8 +260,13 @@ fn non_empty_text(text: Option<&str>) -> Option<String> {
     text.filter(|t| !t.trim().is_empty()).map(|t| t.to_string())
 }
 
+const FILE_LIST_PREFIX: &str = "\0copywraith-files:";
+
 fn parse_file_list(text: Option<&str>) -> Option<Vec<String>> {
     let value = text?;
+    if let Some(encoded) = value.strip_prefix(FILE_LIST_PREFIX) {
+        return serde_json::from_str(encoded).ok();
+    }
     let files: Vec<String> = value
         .split('\n')
         .map(|line| line.trim_end_matches('\r'))
@@ -403,6 +441,11 @@ mod tests {
             file_list: text.text_plain.clone().map(|name| vec![name]),
             ..ClipboardFlavors::default()
         };
+        let stored = single.to_legacy_text_content(ContentType::File);
+        assert_eq!(
+            ClipboardFlavors::from_legacy(ContentType::File, stored.as_deref()).file_list,
+            single.file_list
+        );
         let identity = files.payload_hash(ContentType::File, None);
         assert_ne!(identity, text.payload_hash(ContentType::Text, None));
         assert_ne!(identity, single.payload_hash(ContentType::File, None));

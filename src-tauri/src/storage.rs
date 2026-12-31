@@ -665,6 +665,41 @@ fn ensure_star_changed_column(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Change only verified v1 rich hashes. Row IDs and pending changes stay
+/// attached to the original entries, including those in the graveyard.
+fn upgrade_rich_hashes(db: &Connection) -> anyhow::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO settings(key,value) VALUES ('typed_payloads_v1','1')",
+        [],
+    )? != 0
+    {
+        let mut query = tx.prepare(&format!(
+            "SELECT {ENTRY_SELECT_COLUMNS}, content_hash FROM entries
+             WHERE blob_hash IS NULL AND content_type IN ('html','rtf','file') ORDER BY id"
+        ))?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let entry = row_to_entry(row)?;
+            let old: String = row.get(14)?;
+            if entry
+                .flavors
+                .legacy_rich_hash(entry.content_type, None)
+                .as_ref()
+                == Some(&old)
+            {
+                let hash = entry.flavors.payload_hash(entry.content_type, None);
+                tx.execute(
+                    "UPDATE entries SET content_hash = ?1 WHERE id = ?2",
+                    params![hash, entry.id],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn backfill_flavor_columns(conn: &Connection) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE entries
@@ -882,6 +917,7 @@ impl LocalStorage {
         )?;
 
         backfill_flavor_columns(&conn)?;
+        upgrade_rich_hashes(&conn)?;
         cleanup_paste_files(&paste_files_dir, &blob_dir, std::time::SystemTime::now());
 
         let storage = Self {
@@ -5353,6 +5389,47 @@ mod tests {
             .insert_entry_with_local_only(ContentType::Text, &e.flavors, None, &hash, None, true)
             .unwrap();
         assert!(!storage.can_push(&e).unwrap());
+    }
+
+    #[test]
+    fn reopening_legacy_history_preserves_ids_stars_and_typed_identity() {
+        let (dir, db) = temp_storage();
+        for (kind, value) in [
+            (ContentType::File, "/foo\n/bar"),
+            (ContentType::Html, "<i>a</i>"),
+            (ContentType::Rtf, "rtf"),
+        ] {
+            let flavors = ClipboardFlavors::from_legacy(kind, Some(value));
+            let old_hash = copywraith_core::content::hash_text(value);
+            let row = db
+                .insert_entry(kind, &flavors, None, &old_hash, None)
+                .unwrap()
+                .unwrap();
+            db.toggle_star(&row.id).unwrap();
+            db.db
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM settings WHERE key = 'typed_payloads_v1'", [])
+                .unwrap();
+            let upgraded = LocalStorage::new(dir.path()).unwrap();
+            let typed = flavors.payload_hash(kind, None);
+            assert!(upgraded
+                .insert_entry(kind, &flavors, None, &typed, None)
+                .unwrap()
+                .is_none());
+            assert!(upgraded.get_entry(&row.id).unwrap().unwrap().starred);
+            assert!(upgraded
+                .insert_entry(
+                    ContentType::Text,
+                    &text_flavors(value),
+                    None,
+                    &old_hash,
+                    None
+                )
+                .unwrap()
+                .is_some());
+        }
+        assert_eq!(db.get_entries(20, 0, false, None).unwrap().len(), 6);
     }
 
     #[test]

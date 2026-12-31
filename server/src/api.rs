@@ -440,17 +440,26 @@ async fn create_entry(
         .as_deref()
         .map(copywraith_core::content::hash_bytes);
     let expected_hash = flavors.payload_hash(req.content_type, blob_hash.as_deref());
-    if req.content_hash != expected_hash {
+    // Always index by canonical identity, even when an older device
+    // supplies the v1 digest for a single HTML, RTF or file-list clip.
+    let legacy = flavors.legacy_rich_hash(req.content_type, blob_hash.as_deref());
+    let mut identity = &expected_hash;
+    if req.content_hash != expected_hash && legacy.as_ref() != Some(&req.content_hash) {
         // A device that no longer has a picture or file can still push a star
         // change for the entry already on the server. Text payloads always
         // carry their content, so a mismatched text hash stays an error.
         let missing_blob_on_blob_type = blob_bytes.is_none()
             && matches!(req.content_type, ContentType::Image | ContentType::File);
-        if !(missing_blob_on_blob_type && state.storage.has_content_hash(&req.content_hash)?) {
+        if !(missing_blob_on_blob_type
+            && state
+                .storage
+                .has_blob_entry(&req.content_hash, req.content_type)?)
+        {
             return Err(AppError::BadRequest(
                 "content_hash does not match the uploaded payload".to_string(),
             ));
         }
+        identity = &req.content_hash;
     }
 
     let (entry, created) = state.storage.create_entry(
@@ -459,7 +468,7 @@ async fn create_entry(
         req.blob_base64.as_deref(),
         req.source_app.as_deref(),
         req.starred,
-        &req.content_hash,
+        identity,
         Some(&dek),
     )?;
 

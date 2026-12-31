@@ -228,6 +228,42 @@ async fn text_and_image_entries_arrive_once_on_another_device() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn legacy_and_typed_devices_keep_markup_and_plain_text_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = ServerProcess::start(dir.path()).await;
+    let a = Device::new(&server);
+    let mut b = Device::new(&server);
+    let source = "<b>two clips</b>";
+    let rich = ClipboardFlavors::from_legacy(ContentType::Html, Some(source));
+    let typed = rich.payload_hash(ContentType::Html, None);
+    let legacy = copywraith_core::content::hash_text(source);
+    assert_ne!(typed, legacy);
+    let client = reqwest::Client::new();
+    for (hash, status) in [(&legacy, StatusCode::CREATED), (&typed, StatusCode::OK)] {
+        let response = client.post(format!("{}/api/entries", server.url))
+            .bearer_auth(PASSWORD)
+            .json(&json!({"content_type":"html", "text_content":source, "content_hash":hash, "starred":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), status);
+    }
+    a.capture_text(source);
+    a.sync().await;
+    b.sync().await;
+    b.restart();
+    b.sync().await;
+    for device in [&a, &b] {
+        let rows = device.entries();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row.content_type == ContentType::Html && row.starred));
+        assert!(rows
+            .iter()
+            .any(|row| row.content_type == ContentType::Text && !row.starred));
+    }
+}
+
+#[tokio::test]
 async fn copying_a_starred_clip_during_pull_preserves_the_star() {
     let server_dir = tempfile::tempdir().unwrap();
     let server = ServerProcess::start(server_dir.path()).await;

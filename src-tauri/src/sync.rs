@@ -595,7 +595,13 @@ impl SyncClient {
     ) -> PushOutcome {
         let flavors = entry.resolved_flavors();
 
-        let content_hash = flavors.payload_hash(entry.content_type, entry.blob_hash.as_deref());
+        // Older servers check the v1 hash. Upgraded servers verify it and
+        // store the typed hash. Local lookups always use the typed hash.
+        let content_hash = flavors
+            .legacy_rich_hash(entry.content_type, entry.blob_hash.as_deref())
+            .unwrap_or_else(|| {
+                flavors.payload_hash(entry.content_type, entry.blob_hash.as_deref())
+            });
 
         let blob_base64 = if let Some(ref hash) = entry.blob_hash {
             storage
@@ -1303,6 +1309,12 @@ impl SyncClient {
                         // Only acknowledge the row after reading a valid
                         // created-entry reply.
                         match response.json::<CreateEntryResponse>().await {
+                            Ok(reply) if reply.entry.entry.content_type != req.content_type => {
+                                // A v1 server may have conflated markup and its
+                                // plain source. Never acknowledge the wrong row.
+                                rejection = Some(Rejection::UnreadableResponse.outrank(rejection));
+                                every_endpoint_refused_clip = false;
+                            }
                             Ok(_) => {
                                 self.note_responding_endpoint(endpoint);
                                 return (PushOutcome::Synced, None);
@@ -2142,6 +2154,34 @@ mod tests {
         });
 
         (url, bodies)
+    }
+
+    #[tokio::test]
+    async fn legacy_wire_hash_cannot_acknowledge_a_different_flavor() {
+        let (url, bodies) = recording_server().await;
+        let (_dir, storage) = storage_with_servers(&url, "");
+        let source = "<i>accepted</i>";
+        let kind = ContentType::Html;
+        let flavors = ClipboardFlavors::from_legacy(kind, Some(source));
+        storage
+            .insert_entry(
+                kind,
+                &flavors,
+                None,
+                &flavors.payload_hash(kind, None),
+                None,
+            )
+            .unwrap();
+        SyncClient::new(&storage)
+            .sync_unsynced_entries(&storage)
+            .await;
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(
+            bodies[0]["content_hash"],
+            copywraith_core::content::hash_text(source)
+        );
+        // This v1 fixture always answers with a plain-text entry.
+        assert_eq!(storage.get_unsynced_entries().unwrap().len(), 1);
     }
 
     #[tokio::test]
